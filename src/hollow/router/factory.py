@@ -21,13 +21,17 @@ Schema (every key optional; an empty/missing section or ``kind: none`` -> no rou
         timeout: 10.0               # HTTP timeout
       llm:
         enabled: true
-        provider: anthropic
+        provider: auto              # auto | anthropic | claude_cli
         model: claude-haiku-5-5
         threshold: 0.5
         effort: low
         max_tokens: 4096
         api_key_env: ANTHROPIC_API_KEY
-        timeout: 30.0
+        timeout: 30.0               # seconds (claude_cli is slower; 30 is sensible)
+        cli_path_env: HOLLOW_CLAUDE_CLI   # claude_cli only: env var naming the claude binary
+
+``provider: auto`` uses the Anthropic API when ``api_key_env`` is set, else the Claude CLI
+(subscription login) when ``cli_path_env`` names an executable, else the backend is disabled.
 
 A backend whose API key env var is unset is disabled with a warning (never a crash). The
 trigger layer is always present in ``layered``. Requesting a single backend whose key is
@@ -73,25 +77,47 @@ def _build_jev(cfg: Mapping[str, Any], default_threshold: float) -> Router | Non
 def _build_llm(cfg: Mapping[str, Any], default_threshold: float) -> Router | None:
     if not cfg.get("enabled", True):
         return None
-    provider = cfg.get("provider", "anthropic")
-    if provider != "anthropic":
+    provider = cfg.get("provider", "auto")
+    if provider not in ("auto", "anthropic", "claude_cli"):
         log.warning("router: unknown llm provider %r, LLM backend disabled", provider)
         return None
     env = cfg.get("api_key_env", "ANTHROPIC_API_KEY")
     key = os.environ.get(env, "").strip()
-    if not key:
-        log.warning("router: LLM backend disabled, %s is not set", env)
-        return None
-    from hollow.router.llm import AnthropicClassifier, LLMRouter
+    cli_env = cfg.get("cli_path_env", "HOLLOW_CLAUDE_CLI")
+    cli = os.environ.get(cli_env, "").strip()
+    cli_ok = bool(cli) and os.access(cli, os.X_OK) and os.path.isfile(cli)
+    if provider == "auto":
+        provider = "anthropic" if key else "claude_cli" if cli_ok else "none"
+    model = cfg.get("model", "claude-haiku-5-5")
+    threshold = float(cfg.get("threshold", default_threshold))
+    from hollow.router.llm import LLMRouter
 
-    classifier = AnthropicClassifier(
-        model=cfg.get("model", "claude-haiku-5-5"),
-        api_key=key,
-        effort=cfg.get("effort", "low"),
-        max_tokens=int(cfg.get("max_tokens", 4096)),
-        timeout=cfg.get("timeout"),
-    )
-    return LLMRouter(classifier, threshold=float(cfg.get("threshold", default_threshold)))
+    if provider == "anthropic":
+        if not key:
+            log.warning("router: LLM backend disabled, %s is not set", env)
+            return None
+        from hollow.router.llm import AnthropicClassifier
+
+        classifier: Any = AnthropicClassifier(
+            model=model,
+            api_key=key,
+            effort=cfg.get("effort", "low"),
+            max_tokens=int(cfg.get("max_tokens", 4096)),
+            timeout=cfg.get("timeout"),
+        )
+    elif provider == "claude_cli":
+        if not cli_ok:
+            log.warning("router: LLM backend disabled, %s is not an executable", cli_env)
+            return None
+        from hollow.router.claude_cli import ClaudeCLIClassifier
+
+        classifier = ClaudeCLIClassifier(
+            model=model, cli_path=cli, timeout=float(cfg.get("timeout", 30.0))
+        )
+    else:
+        log.warning("router: LLM backend disabled, neither %s nor %s is usable", env, cli_env)
+        return None
+    return LLMRouter(classifier, threshold=threshold)
 
 
 def build_router(config: Mapping[str, Any] | None) -> Router | None:

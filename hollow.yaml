@@ -12,9 +12,28 @@ preconditions: []
 # Tools every session may use; skills unlock more via `allowed-tools` when they load.
 base_tools: [Skill, Read, Glob, Grep]
 
-# Router schema is defined in src/hollow/router/factory.py. Placeholder: triggers only.
+# Router schema is defined in src/hollow/router/factory.py.
+# Layered: triggers (always, free) + Jev for small prompts + Haiku for large prompts.
+# Backends degrade gracefully: no TYPESAFE_API_KEY -> Jev is skipped and small prompts fall
+# through to the LLM backend (Haiku); no ANTHROPIC_API_KEY -> Haiku runs via the Claude CLI on
+# the subscription login (HOLLOW_CLAUDE_CLI); neither -> triggers only.
 router:
-  kind: triggers
+  kind: layered
+  threshold: 0.5
+  layered:
+    small_prompt_tokens: 2000
+    jev_timeout: 5.0
+    llm_timeout: 35.0        # must exceed llm.timeout so the backend's own timeout fires first
+  jev:
+    enabled: true            # only active when TYPESAFE_API_KEY is set
+    model: jev-latest
+    strategy: per_skill
+    timeout: 10.0
+  llm:
+    enabled: true
+    provider: auto           # anthropic if ANTHROPIC_API_KEY, else claude_cli, else disabled
+    model: claude-haiku-5-5
+    timeout: 30.0            # the CLI path is slower (~seconds of startup)
 
 # Claude SDK adapter settings (see ClaudeSDKAdapter.from_config).
 harness:

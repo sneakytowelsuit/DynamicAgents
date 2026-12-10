@@ -174,7 +174,7 @@ async def test_layered_jev_skipped_when_too_large(skills, ctx):
 
 
 def test_factory(monkeypatch):
-    for k in ("TYPESAFE_API_KEY", "ANTHROPIC_API_KEY"):
+    for k in ("TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "HOLLOW_CLAUDE_CLI"):
         monkeypatch.delenv(k, raising=False)
     assert build_router(None) is None and build_router({}) is None
     assert build_router({"kind": "none"}) is None
@@ -190,3 +190,103 @@ def test_factory(monkeypatch):
     assert isinstance(r, Router)
     with pytest.raises(ValueError):
         build_router({"kind": "bogus"})
+
+
+# ---- Claude CLI classifier -------------------------------------------------------------
+
+
+def _fake_query(result=None, *, delay=0.0, seen=None):
+    from claude_agent_sdk import ResultMessage
+
+    async def q(*, prompt, options=None, **_):
+        if seen is not None:
+            seen.append((prompt, options))
+        if delay:
+            await asyncio.sleep(delay)
+        yield result or ResultMessage(
+            subtype="success",
+            duration_ms=5,
+            duration_api_ms=4,
+            is_error=False,
+            num_turns=1,
+            session_id="s",
+            total_cost_usd=0.001,
+            usage={"input_tokens": 3},
+            structured_output={"skills": [{"skill": "deploy", "probability": 0.9}]},
+        )
+
+    return q
+
+
+async def test_cli_classifier(skills, ctx):
+    from hollow.router import ClaudeCLIClassifier
+
+    seen: list = []
+    c = ClaudeCLIClassifier(cli_path="/bin/claude", query_fn=_fake_query(seen=seen))
+    r = await LLMRouter(c).route("ship it", skills, ctx)
+    assert [p.skill for p in r.predictions] == ["deploy"]
+    assert r.detail["usage"]["cost_usd"] == 0.001 and r.detail["usage"]["input_tokens"] == 3
+    o = seen[0][1]
+    assert o.tools == [] and o.setting_sources == [] and o.skills == []
+    assert o.strict_mcp_config and o.model == "claude-haiku-5-5" and o.cli_path == "/bin/claude"
+    assert (
+        "deploy"
+        in o.output_format["schema"]["properties"]["skills"]["items"]["properties"]["skill"]["enum"]
+    )
+
+
+async def test_cli_text_fallback_and_errors(skills):
+    from claude_agent_sdk import ResultMessage
+
+    from hollow.router import ClaudeCLIClassifier
+
+    def res(**kw):
+        base = dict(
+            subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
+            num_turns=1, session_id="s",
+        )  # fmt: skip
+        return ResultMessage(**{**base, **kw})
+
+    txt = res(result='{"skills": [{"skill": "sql", "probability": 0.7}]}')
+    out = await ClaudeCLIClassifier(query_fn=_fake_query(txt)).classify("x", skills)
+    assert out.scores == [("sql", 0.7)]
+    for bad in (res(result="not json"), res(is_error=True, subtype="error_max_turns")):
+        with pytest.raises(RuntimeError):
+            await ClaudeCLIClassifier(query_fn=_fake_query(bad)).classify("x", skills)
+    with pytest.raises(TimeoutError):
+        await ClaudeCLIClassifier(timeout=0.01, query_fn=_fake_query(delay=1)).classify("x", skills)
+
+
+async def test_layered_falls_back_when_cli_fails(skills, ctx):
+    from hollow.router import ClaudeCLIClassifier
+
+    c = ClaudeCLIClassifier(timeout=0.01, query_fn=_fake_query(delay=1))
+    r = await LayeredRouter(llm=LLMRouter(c), llm_timeout=1).route("hello", skills, ctx)
+    assert "llm" in r.detail["errors"] and r.detail["backend_used"] is None
+
+
+def test_factory_llm_provider(monkeypatch, tmp_path):
+    from hollow.router import ClaudeCLIClassifier
+
+    fake = tmp_path / "claude"
+    fake.write_text("#!/bin/sh\n")
+    fake.chmod(0o755)
+    for k in ("TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "HOLLOW_CLAUDE_CLI"):
+        monkeypatch.delenv(k, raising=False)
+    cfg = {"kind": "llm"}
+    assert isinstance(build_router(cfg), TriggerRouter)  # auto, nothing available
+    monkeypatch.setenv("HOLLOW_CLAUDE_CLI", str(fake))
+    r = build_router(cfg)
+    assert isinstance(r, LLMRouter) and isinstance(r.classifier, ClaudeCLIClassifier)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    assert isinstance(build_router(cfg).classifier, AnthropicClassifier)  # key wins in auto
+    forced = build_router({"kind": "llm", "llm": {"provider": "claude_cli"}})
+    assert isinstance(forced.classifier, ClaudeCLIClassifier)
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    assert isinstance(
+        build_router({"kind": "llm", "llm": {"provider": "anthropic"}}), TriggerRouter
+    )
+    monkeypatch.setenv("HOLLOW_CLAUDE_CLI", "/nonexistent")
+    assert isinstance(
+        build_router({"kind": "llm", "llm": {"provider": "claude_cli"}}), TriggerRouter
+    )
