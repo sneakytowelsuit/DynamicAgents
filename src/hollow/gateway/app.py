@@ -18,8 +18,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-import hashlib
-import json
 import logging
 import time
 import uuid
@@ -37,6 +35,10 @@ from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
 from hollow.core import problems as P
+from hollow.core import toolgate
+from hollow.core.gates import GateEngine
+from hollow.core.runtime import decision_summary
+from hollow.core.toolgate import args_digest
 from hollow.core.types import (
     PROBLEM_MEDIA_TYPE,
     ApprovalState,
@@ -45,9 +47,12 @@ from hollow.core.types import (
     Credential,
     CredentialBroker,
     CredentialUnavailable,
+    Decision,
     IdentityMode,
     McpServerSpec,
     Problem,
+    ToolCall,
+    Verdict,
 )
 from hollow.gateway import skilltools
 from hollow.gateway.downstream import (
@@ -76,11 +81,6 @@ _SCOPE_KEY = "hollow.gateway"
 WaitHook = Callable[[str, str, str, Problem], None]
 
 
-def args_digest(args: Mapping[str, Any] | None) -> str:
-    canon = json.dumps(args or {}, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(canon.encode()).hexdigest()
-
-
 def tool_full_name(server: str, tool: str) -> str:
     return f"mcp__{server}__{tool}"
 
@@ -98,6 +98,7 @@ class Gateway:
         connector: Connector = http_connector,
         catalog_ttl_s: float = 300.0,
         on_wait_for_user: WaitHook | None = None,
+        engine: GateEngine | None = None,
     ):
         self.servers: dict[str, McpServerSpec] = {s.name: s for s in servers}
         if SKILLS in self.servers:
@@ -110,6 +111,9 @@ class Gateway:
         self.connector = connector
         self.catalog = ToolCatalog(ttl_s=catalog_ttl_s)
         self.on_wait_for_user = on_wait_for_user
+        # TOOL-stage gates (docs/wave4.md section 3). None = no per-tool gating (tests, tools-only
+        # embedders); the host always passes its engine.
+        self.engine = engine
         self._server = Server(
             "hollow-gateway", on_list_tools=self._on_list_tools, on_call_tool=self._on_call_tool
         )
@@ -272,8 +276,17 @@ class Gateway:
                 handle, cap, name, tool, args, "denied", prob, None, ids, approvers, t0
             )
             return self._error(prob)
+        decision: Decision | None = None
+        if self.engine is not None:
+            decision, refused = await self._tool_gate(
+                handle, cap, name, tool, full, args, skill, ids, approvers, t0
+            )
+            if refused is not None:
+                return refused
         if name == SKILLS:
-            return await self._call_skill(handle, cap, tool, args, skill, ids, approvers, t0)
+            return await self._call_skill(
+                handle, cap, tool, args, skill, ids, approvers, t0, decision, full
+            )
         spec = self.servers[name]
         req = dataclasses.replace(
             handle.request, extra={**handle.request.extra, "approval_ids": list(ids)}
@@ -295,6 +308,15 @@ class Gateway:
                 handle, cap, name, tool, args, "error", prob, None, ids, approvers, t0
             )
             return self._error(prob)
+        # Consume a `call`-scope grant only now: the credential lookup above can fail without
+        # side effects, and that must not burn the approval.
+        refused = await self._consume(
+            handle, cap, name, tool, full, args, skill, decision, ids, approvers, t0
+        )
+        if refused is not None:
+            return refused
+        if decision is not None:
+            ids = tuple(sorted({*ids, *decision.consume}))
         try:
             async with self.connector(spec, cred) as client:
                 result = await client.call_tool(tool, args or None)
@@ -338,6 +360,8 @@ class Gateway:
         ids: tuple[str, ...],
         approvers: tuple[str, ...],
         t0: float,
+        decision: Decision | None = None,
+        full: str = "",
     ) -> types.CallToolResult:
         tools = skilltools.discover(handle.skills_dir, [skill] if skill else [])
         st = tools.get(tool)
@@ -360,6 +384,13 @@ class Gateway:
                 handle, cap, SKILLS, tool, args, "error", prob, None, ids, approvers, t0
             )
             return self._error(prob)
+        refused = await self._consume(
+            handle, cap, SKILLS, tool, full, args, skill, decision, ids, approvers, t0
+        )
+        if refused is not None:
+            return refused
+        if decision is not None:
+            ids = tuple(sorted({*ids, *decision.consume}))
         run = await skilltools.run(st, args, handle.workspace)
         if run.ok:
             await self._audit(
@@ -399,6 +430,101 @@ class Gateway:
             handle, cap, spec.name, tool, args, "denied", prob, None, ids, approvers, t0, spec=spec
         )
         return self._error(prob, waiting=e.wait_for_user)
+
+    # -- TOOL stage -----------------------------------------------------------------------
+
+    async def _tool_gate(
+        self,
+        handle: SessionHandle,
+        cap: Capability,
+        name: str,
+        tool: str,
+        full: str,
+        args: dict[str, Any],
+        skill: str | None,
+        ids: tuple[str, ...],
+        approvers: tuple[str, ...],
+        t0: float,
+    ) -> tuple[Decision | None, types.CallToolResult | None]:
+        """Evaluate the TOOL-stage gates (operator tool_gates union the loaded skill's
+        `hollow-tool-requires`). (decision, None) to go on; (None, error result) when refused.
+        Nothing is consumed here, see `_consume`."""
+        assert self.engine is not None
+        call = ToolCall(full, args, args_digest(args), name)
+        manifest = toolgate.skill_for_tool(handle.ledger, handle.visible, full)
+        skill = manifest.name if manifest else skill
+        try:
+            d = await self.engine.evaluate_tool(handle.request, manifest, call)
+        except Exception:  # fail closed
+            log.exception("tool gate evaluation failed for %s", full)
+            prob = problem(
+                P.PROBLEM_INTERNAL,
+                "tool gate evaluation failed (blocked: fail closed)",
+                base_uri=self.base_uri,
+                tool=full,
+            )
+            await self._audit(
+                handle, cap, name, tool, args, "denied", prob, None, ids, approvers, t0
+            )
+            return None, self._error(prob)
+        if d.allowed:
+            return d, None
+        return None, await self._tool_refused(
+            handle, cap, name, tool, full, args, skill, d, call, ids, approvers, t0
+        )
+
+    async def _consume(
+        self,
+        handle: SessionHandle,
+        cap: Capability,
+        name: str,
+        tool: str,
+        full: str,
+        args: dict[str, Any],
+        skill: str | None,
+        decision: Decision | None,
+        ids: tuple[str, ...],
+        approvers: tuple[str, ...],
+        t0: float,
+    ) -> types.CallToolResult | None:
+        """Use up the call-scope grants right before the downstream call. None = go ahead."""
+        if decision is None or not decision.consume or self.engine is None:
+            return None
+        denied = await self.engine.consume(decision, handle.request)
+        if denied is None:
+            return None
+        call = ToolCall(full, args, args_digest(args), name)
+        return await self._tool_refused(
+            handle, cap, name, tool, full, args, skill, denied, call, ids, approvers, t0
+        )
+
+    async def _tool_refused(
+        self,
+        handle: SessionHandle,
+        cap: Capability,
+        name: str,
+        tool: str,
+        full: str,
+        args: dict[str, Any],
+        skill: str | None,
+        d: Decision,
+        call: ToolCall,
+        ids: tuple[str, ...],
+        approvers: tuple[str, ...],
+        t0: float,
+    ) -> types.CallToolResult:
+        """Event + audit + model text for a denied or pending tool call. Pending is audited as
+        outcome "denied" whose problem is `approval-required` (the audit table has no pending)."""
+        text, prob = toolgate.refusal(full, d)
+        try:
+            handle.emit("gate", **decision_summary(d), server=name, tool=full, kind="tool")
+            if d.verdict is Verdict.PENDING:
+                for data in toolgate.approval_events(d, call):
+                    handle.emit("approval_requested", **data)
+        except Exception:
+            log.exception("could not emit tool gate events")
+        await self._audit(handle, cap, name, tool, args, "denied", prob, None, ids, approvers, t0)
+        return types.CallToolResult(content=[types.TextContent(text=text)], is_error=True)
 
     # -- helpers -----------------------------------------------------------------------
 

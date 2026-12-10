@@ -1,8 +1,9 @@
 """Gates for the ticket demo skills (hollow.yaml `gate_modules: [gates.example, gates.tickets]`).
 
-Gates are per skill, not per tool, so the demo splits by blast radius:
-`ticket-desk` (whoami, list, create) needs `ticket_writer`; `ticket-admin` (bulk close) is an ASK
-gate approved by manager and above.
+`ticket-desk` (whoami, list, create) needs `ticket_writer` to load. `ticket-admin` loads freely;
+its one dangerous tool, `close_stale_tickets`, is gated per tool (hollow.yaml
+`mcp_servers.tickets.tool_gates`) by `bulk_close_approved`: an ASK gate approved by manager and
+above, scoped to the exact call (used once).
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ gate("ticket_writer", message="Creating tickets needs level senior or above.")(
 @gate(
     "bulk_close_approved",
     on_deny="ask",
+    scope="call",  # an approval covers these exact arguments, once
     # Not the requester, even if they are a manager.
     approvers=ApproverPolicy(roles=frozenset(), min_level="manager", allow_self=False),
 )

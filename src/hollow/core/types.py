@@ -246,7 +246,7 @@ class ToolCall:
     """The call a TOOL-stage gate is judging. `args` are visible to predicates but are never
     shown to approvers (they see a summary, like prompts)."""
 
-    name: str  # full harness name: mcp__<server>__<tool>, mcp__hollow_skills__<x>, or "Bash"
+    name: str  # full harness name: mcp__<server>__<tool>, mcp__skills__<skill>__<script>, or "Bash"
     args: Mapping[str, Any] = field(default_factory=dict)
     args_digest: str = ""  # sha256 of canonical JSON args (gateway.app.args_digest)
     server: str | None = None  # MCP server name; None for harness built-ins
@@ -301,6 +301,9 @@ class Decision:
     verdict: Verdict
     halt: bool
     outcomes: tuple[GateOutcome, ...]
+    # TOOL stage, ALLOW: ids of `call`-scope grants this decision relies on. The enforcement
+    # point consumes them right before acting (GateEngine.consume); see docs/wave4.md section 3.
+    consume: tuple[str, ...] = ()
 
     @property
     def allowed(self) -> bool:
@@ -899,7 +902,19 @@ class Summarizer(Protocol):
     """Writes the 1-2 sentence description approvers see INSTEAD of the raw prompt. Must not
     quote the prompt or include personal data, credentials or content details."""
 
-    async def summarize(self, *, prompt: str, skill: str | None, gate: str, reason: str) -> str: ...
+    async def summarize(
+        self,
+        *,
+        prompt: str,
+        skill: str | None,
+        gate: str,
+        reason: str,
+        tool: str | None = None,
+        tool_args: Mapping[str, Any] | None = None,
+    ) -> str:
+        """`tool`/`tool_args` are passed only for TOOL-stage approvals: describe the intended
+        call under the same rules (no quoting, no PII, no values from the arguments)."""
+        ...
 
 
 # ---------------------------------------------------------------------------

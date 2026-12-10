@@ -74,6 +74,10 @@ mcp_servers:
     tool_identity:
       create_ticket: agent_for_user      # sub=user, act=hollow-agent (signed attestation)
       close_stale_tickets: agent         # the agent's own identity; who-for lives in the audit log
+    # Per-tool gates (docs/wave4.md section 3): glob over the bare tool name -> gate names.
+    # Always enforced; skills can add more (metadata hollow-tool-requires), never remove these.
+    tool_gates:
+      close_stale_tickets: [bulk_close_approved]
     description: Demo ticket desk
 
 # Credential broker (hollow.identity). Secrets are env var NAMES; dev defaults apply unless

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { fmtIn, fmtTime, type Api, type Approval } from '../api/types'
-import { Chain, StateBadges } from './ApprovalParts'
+import { Chain, StateBadges, ToolScope } from './ApprovalParts'
 import { toastError, useToast } from './Toasts'
 
 /** What the requester can do with their own approval: review and send the summary to approvers,
@@ -25,9 +25,12 @@ export function RequesterCard({ a, api, onChanged }: { a: Approval; api: Api; on
     }
   }
   const head = (
-    <div className="card-title">
-      <code>{a.skill ?? '(no skill)'}</code> · gate <code>{a.gate}</code> <StateBadges a={a} />
-    </div>
+    <>
+      <div className="card-title">
+        <code>{a.skill ?? '(no skill)'}</code> · gate <code>{a.gate}</code> <StateBadges a={a} />
+      </div>
+      <ToolScope a={a} />
+    </>
   )
 
   if (a.state === 'requested') {

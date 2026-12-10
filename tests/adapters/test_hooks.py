@@ -49,6 +49,13 @@ class FakeEngine:
     async def preconditions(self, ctx, names):
         return self.pre or decision(Verdict.ALLOW, skill=None)
 
+    async def evaluate_tool(self, ctx, skill, call):
+        self.tool_calls = [*getattr(self, "tool_calls", []), (skill.name if skill else None, call)]
+        return decision(Verdict.ALLOW, skill=None)
+
+    async def consume(self, d, ctx):
+        return None
+
 
 def make(tmp_path: Path, skills, engine=None, **kw):
     ctx = RequestContext("sess", "req", Principal("u"), "hi")

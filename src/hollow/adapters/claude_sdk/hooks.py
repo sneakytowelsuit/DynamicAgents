@@ -20,9 +20,18 @@ from typing import Any
 
 from hollow.adapters.claude_sdk.session import SessionState
 from hollow.core import problems as P
+from hollow.core import toolgate
 from hollow.core.gates import GateEngine
 from hollow.core.runtime import decision_summary, halted_data
-from hollow.core.types import CapabilityLedger, Decision, SkillManifest, Stage, Verdict
+from hollow.core.toolgate import args_digest
+from hollow.core.types import (
+    CapabilityLedger,
+    Decision,
+    SkillManifest,
+    Stage,
+    ToolCall,
+    Verdict,
+)
 
 SKILL_TOOL = "Skill"
 FILE_TOOLS = frozenset({"Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS"})
@@ -30,6 +39,10 @@ _PATH_KEYS = ("file_path", "path", "notebook_path")
 _NO_BYPASS = (
     " Do not try to read the skill's files or work around this; tell the user what was blocked."
 )
+
+
+def _is_allow(result: Mapping[str, Any]) -> bool:
+    return result.get("hookSpecificOutput", {}).get("permissionDecision") == "allow"
 
 
 def pre_decision(
@@ -74,13 +87,47 @@ class HookLogic:
         try:
             if name == SKILL_TOOL:
                 return await self._on_skill(tool_input)
-            return self._on_tool(name, tool_input)
+            result = self._on_tool(name, tool_input)
+            if _is_allow(result) and not name.startswith("mcp__"):
+                # Harness built-ins: TOOL-stage gates. MCP tools are gated at the gateway
+                # (their call does not reach it twice), so they are not judged here.
+                return await self._tool_gates(name, tool_input)
+            return result
         except Exception as e:  # fail closed
             return pre_decision(
                 False,
                 f"hollow hook error ({type(e).__name__}: {e}); blocked.",
                 self._tool_problem(P.PROBLEM_INTERNAL, "hook error; blocked (fail closed)"),
             )
+
+    async def _tool_gates(self, name: str, tool_input: Mapping[str, Any]) -> dict[str, Any]:
+        """TOOL-stage gates for a harness built-in (operator `tool_gates` union the loaded
+        skill's `hollow-tool-requires`). Same engine method and problem payloads as the
+        gateway. A `call`-scope grant is consumed here, at the last point before the harness
+        runs the tool."""
+        st = self.state
+        assert st.plan is not None
+        ctx = st.plan.request
+        call = ToolCall(name, dict(tool_input), args_digest(tool_input))
+        skill = toolgate.skill_for_tool(st.ledger, st.visible, name)
+        d = await self.engine.evaluate_tool(ctx, skill, call)
+        if d.allowed:
+            denied = await self.engine.consume(d, ctx) if d.consume else None
+            if denied is None:
+                return pre_decision(True)
+            d = denied
+        st.emit("gate", **decision_summary(d), tool=name, kind="tool")
+        if d.verdict is Verdict.PENDING:
+            for data in toolgate.approval_events(d, call):
+                st.emit("approval_requested", **data)
+        elif d.halt:
+            reasons = d.reasons or ["a gate halted the request"]
+            st.halt_reasons = reasons
+            st.emit("halted", **halted_data(reasons, [d]))
+            if st.interrupt is not None:
+                asyncio.create_task(st.interrupt())
+        text, prob = toolgate.refusal(name, d)
+        return pre_decision(False, text)
 
     def _tool_problem(self, slug: str, detail: str, **ext: Any) -> Any:
         req = self.state.plan.request if self.state.plan else None

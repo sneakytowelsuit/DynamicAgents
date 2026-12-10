@@ -173,6 +173,8 @@ RESERVED = frozenset(Problem.STANDARD) | frozenset(
         "session_id",
         "request_id",
         "problems",
+        "tool",
+        "scope",
     }
 )
 
@@ -318,8 +320,11 @@ def gate_problem(
     request_id: str | None = None,
     approvers: ApproverPolicy | None = None,
     category: str | None = None,
+    tool: str | None = None,
+    scope: str | None = None,
 ) -> Problem:
-    """The Problem for one non-ALLOW gate outcome. `category` defaults to what the outcome
+    """The Problem for one non-ALLOW gate outcome (TOOL stage: `tool` names the tool; `scope`
+    is what an approval would cover, "call" or "tool"). `category` defaults to what the outcome
     itself shows (the engine passes error/timeout, which an outcome cannot show)."""
     res = outcome.result
     cat = category or gate_category(outcome)
@@ -346,6 +351,10 @@ def gate_problem(
         "session_id": session_id,
         "request_id": request_id,
     }
+    if tool is not None:
+        ext["tool"] = tool
+        if cat == "approval_required":
+            ext["scope"] = scope
     if cat == "approval_required":
         ext["approval_id"] = res.approval_id
         if approvers is not None:

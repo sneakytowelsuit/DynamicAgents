@@ -109,6 +109,8 @@ class AgentHost:
             sources = [LocalSkillSource(s.path) for s in config.skills if s.type == "local"]
         factory = getattr(adapter, "factory", None) or (lambda plan: adapter)
         self.runtime = HollowRuntime(config, sources, engine, router, factory)
+        # Operator tool gates (docs/wave4.md section 3) come from the config the host serves.
+        engine.configure_tools(config.tool_gates, [m.to_spec() for m in config.mcp_servers])
         self.hierarchy = config.rbac.hierarchy()
         self._tasks: set[asyncio.Task[None]] = set()
         bind = getattr(adapter, "bind_stores", None)
@@ -135,6 +137,7 @@ class AgentHost:
             audit=stores.audit,
             base_uri=config.problems.base_uri,
             on_wait_for_user=self._on_wait_for_user,
+            engine=engine,
             **gw_kw,
         )
 

@@ -62,3 +62,28 @@ describe('requester card', () => {
     expect(x).toContain('continues automatically')
   })
 })
+
+describe('per-tool approvals', () => {
+  const t: Approval = {
+    ...base, skill: 'ticket-admin', gate: 'bulk_close_approved', tool: 'mcp__tickets__close_stale_tickets',
+    scope: 'call', can_decide: true, summary: 'Requests closing many stale tickets.', shared: true,
+  }
+  it('approver row shows the tool and "this exact call, once"', () => {
+    const out = html(<ApprovalRow a={t} api={api} onDone={() => {}} />)
+    expect(out).toContain('mcp__tickets__close_stale_tickets')
+    expect(out).toContain('this exact call, once')
+    expect(out).not.toContain('this tool for the session')
+  })
+  it('tool scope reads "this tool for the session"', () => {
+    const out = html(<ApprovalRow a={{ ...t, scope: 'tool' }} api={api} onDone={() => {}} />)
+    expect(out).toContain('this tool for the session')
+  })
+  it('requester card shows the tool and scope', () => {
+    const out = html(<RequesterCard a={{ ...t, needs_review: true, shared: false, summary_editable: true }} api={api} onChanged={() => {}} />)
+    expect(out).toContain('mcp__tickets__close_stale_tickets')
+    expect(out).toContain('this exact call, once')
+  })
+  it('load-gate approvals show no tool line', () => {
+    expect(html(<ApprovalRow a={base} api={api} onDone={() => {}} />)).not.toContain('tool-scope')
+  })
+})

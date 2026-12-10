@@ -39,6 +39,59 @@ harness (Claude CLI, ...)  ──MCP/HTTP──▶  hollow gateway (in the runti
 * **Skill to server references.** `metadata: hollow-mcp: "tickets"` declares which servers a
   skill needs, so the adapter registers only those (plus `skills`) for the session.
 
+## Per-tool gating (wave 4, `Stage.TOOL`)
+
+The capability ledger decides whether a tool may be used at all. A **TOOL-stage gate** decides
+whether *this call* may go ahead. Gating a skill's load is too coarse when one skill holds both a
+harmless tool (`whoami`) and a dangerous one (`close_stale_tickets`).
+
+* **Declaration (union).** For a call the engine collects, then evaluates, the union of:
+  * operator gates: `mcp_servers[].tool_gates` (fnmatch globs over the *bare* tool name, e.g.
+    `close_stale_tickets`) and, for harness built-ins and the `skills` server, the top-level
+    `tool_gates` (globs over the full name: `Bash`, `mcp__skills__*`);
+  * skill gates: `metadata.hollow-tool-requires: "<tool>=<gate>[,<gate>] ..."` of the loaded skill
+    that unlocks the tool (preferring one that declares gates for it; none loaded means operator
+    gates only). Keys are full names (`mcp__tickets__close_stale_tickets`, `Bash`) or globs.
+  A skill can only add gates. An unknown gate name fails closed (`gate-error`).
+* **Enforcement points, one engine method** (`GateEngine.evaluate_tool`, returning an ordinary
+  `Decision` with `stage="tool"`):
+  1. `Gateway._on_call_tool`, after `ledger.permits` and **before** the credential broker: MCP
+     tools and `skills` script tools;
+  2. the Claude SDK `PreToolUse` hook, for harness built-ins (`Bash`, `Read`, ...). Tools named
+     `mcp__*` are not judged by the hook, so a grant is never consumed twice.
+* **Approval scope** is chosen by the gate (`GateSpec.scope`, `@gate(..., scope="call"|"tool")`,
+  default `"call"`). The approval key is `(session, skill, gate, tool[, args_digest])`:
+  * `call`: includes `args_digest` (sha256 of canonical JSON args, the same digest the audit log
+    keeps). The grant is **consumed** with `ApprovalStore.consume` and counts as absent afterwards.
+    A retry with different arguments needs a new approval.
+  * `tool`: key has the tool only; any arguments until the grant expires; never consumed.
+  Standing approvals, re-requests (the chain is per key), scheduled grants, deadlines, reminders
+  and the stale-skill-digest rule apply unchanged. A standing approval at a `call` gate still
+  produces one real, single-use grant per call.
+* **When a `call` grant is consumed.** Evaluation never consumes. The enforcement point calls
+  `GateEngine.consume(decision, ctx)` immediately before it performs the call: in the gateway that
+  is after the credential lookup (a failed lookup, e.g. `waiting-for-user`, must not burn an
+  approval) and just before the downstream `call_tool` / script run; in the hook it is at the
+  allow, the last point before the harness runs the tool. `consume` is atomic: of two concurrent
+  identical calls exactly one proceeds, the other gets a `gate-denied` problem ("already used")
+  and fails closed. If the downstream call then fails the grant is spent (at-most-once; the
+  requester asks again).
+* **Pending.** The model gets `WAITING FOR APPROVAL ... then stop` text (the same shape as a
+  pending LOAD gate) and the turn ends when the model stops. The session emits a `gate` event
+  (`stage: "tool"`) and an `approval_requested` event with `tool`, `scope` and `tool_args`. On
+  grant the resume continuation says "Approval to run tool X was granted by N. Retry that exact
+  tool call ... with exactly the same arguments" (`call` scope) or "Retry that tool call" (`tool`).
+* **Privacy.** The approval row stores `tool` and `args_digest` only. `tool_args` appear solely
+  in the owner-only event log (like `user_prompt`) and are handed to the summarizer, which
+  describes the call under the same no-quote/no-PII rules (output is also rejected if it quotes
+  the args). Approver and requester views show `tool` and `scope` (`call` = "this exact call,
+  once", `tool` = "this tool for the session"), never the arguments or the digest.
+* **Problem members** (RFC 9457 extensions on tool-stage gate problems): `tool` (full tool name)
+  and, when approval is required, `scope` (`call` | `tool`). `stage` is `"tool"`.
+* **Audit.** Every TOOL-stage outcome writes an `AuditRecord`: allowed (with the consumed grant in
+  `approval_ids`), denied, and pending. The audit table has no `pending` outcome, so a pending call
+  is recorded as `denied` with the `approval-required` problem (`approval_id`, `approvable`).
+
 ## Identity modes (per server, overridable per tool, operator-controlled)
 
 | Mode | Token sent downstream | How it is obtained | Without `user_token` (an approver resumed the session) |

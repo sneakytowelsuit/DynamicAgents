@@ -142,3 +142,17 @@ from the page itself. If a server does not advertise the extension, fall back to
 * **Demo change.** `ticket-admin` loads freely and `mcp__tickets__whoami` is free;
   `close_stale_tickets` requires `bulk_close_approved` (scope `call`), declared in `hollow.yaml`
   under `mcp_servers.tickets.tool_gates`.
+
+### Built (notes where behaviour is more specific than the text above)
+
+* A `call` grant is consumed by the enforcement point right before the downstream call (gateway:
+  after the credential lookup; hook: at the allow), not inside evaluation. See
+  `docs/phase3-gateway-identity.md`.
+* Pending tool calls are audited as outcome `denied` with an `approval-required` problem (the audit
+  table's CHECK has no `pending`; no migration was added).
+* The `PreToolUse` hook only judges harness built-ins; `mcp__*` tools are gated at the gateway.
+* The server for skill-script tools is `skills` (`mcp__skills__<skill>__<script>`); operator
+  `tool_gates` globs match their full name.
+* `Summarizer.summarize` gains optional `tool` / `tool_args` keywords (passed only for tool
+  approvals); the args come from the owner-only `approval_requested` event, never the approval row.
+* `Decision.consume` (tuple of grant ids) and `GateEngine.consume()` were added to the contract.

@@ -199,14 +199,23 @@ async def make_rig(downstream: Downstream, tmp_path: Path):  # type: ignore[no-u
         *,
         identity: IdentityMode = IdentityMode.USER,
         tool_identity: dict[str, IdentityMode] | None = None,
+        engine: Any = None,  # a GateEngine: enables TOOL-stage gating
+        tool_gates: dict[str, tuple[str, ...]] | None = None,  # operator gates on server "fake"
         **handle_kw: Any,
     ) -> Rig:
         events: list[tuple[str, dict[str, Any]]] = []
         handle = make_handle(tmp_path, events, **handle_kw)
         sessions = FakeSessions(handle, events)
         spec = McpServerSpec(
-            "fake", "http://down/mcp", identity, "fake-aud", tool_identity=tool_identity or {}
+            "fake",
+            "http://down/mcp",
+            identity,
+            "fake-aud",
+            tool_identity=tool_identity or {},
+            tool_gates=tool_gates or {},
         )
+        if engine is not None:
+            engine.configure_tools(engine.tool_gates, [spec])
         audit = MemoryAuditLog()
         tokens = CapabilityTokens(SECRET)
         broker = AttestingBroker()
@@ -225,6 +234,7 @@ async def make_rig(downstream: Downstream, tmp_path: Path):  # type: ignore[no-u
             audit=audit,
             connector=connector,
             on_wait_for_user=lambda s, srv, t, p: waits.append((s, srv, t)),
+            engine=engine,
         )
         gateways.append(gw)
         return Rig(gw, audit, sessions, tokens, downstream, broker, waits)

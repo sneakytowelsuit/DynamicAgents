@@ -10,7 +10,7 @@ import asyncio
 import inspect
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from fnmatch import fnmatchcase
 from typing import Any
@@ -25,6 +25,7 @@ from hollow.core.problems import (
 )
 from hollow.core.types import (
     Approval,
+    ApprovalScope,
     ApprovalState,
     ApprovalStore,
     ApproverPolicy,
@@ -34,12 +35,14 @@ from hollow.core.types import (
     GatePredicate,
     GateResult,
     GateSpec,
+    McpServerSpec,
     OnDeny,
     Policy,
     RequestContext,
     SkillManifest,
     Stage,
     StandingApprovalStore,
+    ToolCall,
     Verdict,
 )
 
@@ -77,11 +80,15 @@ class GateRegistry:
         message: str | None = None,
         description: str | None = None,
         approvers: ApproverPolicy | None = None,
+        scope: ApprovalScope = "call",
     ) -> Callable[[GatePredicate], GatePredicate]:
         """Decorator: `@registry.gate("business_hours", on_deny="ask", message="Closed")`.
 
         `approvers` (ASK mode) says who may approve, e.g.
-        `ApproverPolicy(roles=frozenset({"release-manager"}), min_level="director")`."""
+        `ApproverPolicy(roles=frozenset({"release-manager"}), min_level="director")`.
+
+        `scope` (ASK mode at the TOOL stage only): "call" (default) = a grant covers these exact
+        arguments, once; "tool" = any arguments until the grant expires."""
 
         def decorate(fn: GatePredicate) -> GatePredicate:
             self.register(
@@ -92,6 +99,7 @@ class GateRegistry:
                     message=message,
                     description=description or inspect.getdoc(fn),
                     approvers=approvers,
+                    scope=scope,
                 )
             )
             return fn
@@ -126,6 +134,8 @@ class GateEngine:
         base_uri: str = DEFAULT_BASE_URI,
         standing: StandingApprovalStore | None = None,
         approvals_config: ApprovalsConfig | None = None,
+        tool_gates: Mapping[str, Sequence[str]] | None = None,
+        servers: Sequence[McpServerSpec] = (),
     ):
         self.registry = registry or default_registry
         self.approvals = approvals
@@ -138,6 +148,10 @@ class GateEngine:
         # holds unreviewed approvals back from approvers (summary_review), see server/sessions.
         self.approvals_config = approvals_config or ApprovalsConfig(summary_review="optional")
         self.base_uri = base_uri  # RFC 9457 problem type base (config: problems.base_uri)
+        # Operator tool gates (docs/wave4.md section 3): `tool_gates` globs over harness
+        # built-ins ("Bash"); each MCP server's own `tool_gates` globs over its bare tool names.
+        self.tool_gates = {k: tuple(v) for k, v in (tool_gates or {}).items()}
+        self.servers = {s.name: s for s in servers}
 
     async def preconditions(self, ctx: RequestContext, names: Sequence[str]) -> Decision:
         return await self._decide(Stage.PRECONDITION, ctx, None, names, override=None)
@@ -152,6 +166,114 @@ class GateEngine:
             )
             return _aggregate(stage, skill.name, [outcome])
         return await self._decide(stage, ctx, skill, skill.requires, override=skill.on_deny)
+
+    # -- TOOL stage (docs/wave4.md section 3) ---------------------------------------------
+
+    def configure_tools(
+        self, tool_gates: Mapping[str, Sequence[str]], servers: Sequence[McpServerSpec]
+    ) -> None:
+        """Set the operator tool gates after construction (the host does this from its config)."""
+        self.tool_gates = {k: tuple(v) for k, v in tool_gates.items()}
+        self.servers = {s.name: s for s in servers}
+
+    def gates_for_tool(self, call: ToolCall, skill: SkillManifest | None) -> tuple[str, ...]:
+        """Operator gates UNION the skill's `hollow-tool-requires` for this call. A skill can
+        only add gates; there is no way to subtract the operator's. Order: operator first, no
+        duplicates."""
+        names: list[str] = []
+        spec = self.servers.get(call.server) if call.server else None
+        if spec is not None:
+            prefix = f"mcp__{spec.name}__"
+            bare = call.name[len(prefix) :] if call.name.startswith(prefix) else call.name
+            for pat, gates in spec.tool_gates.items():
+                if fnmatchcase(bare, pat):
+                    names.extend(gates)
+        else:
+            # Harness built-ins, and gateway-local tools (skill scripts): globs over the full name.
+            for pat, gates in self.tool_gates.items():
+                if fnmatchcase(call.name, pat):
+                    names.extend(gates)
+        if skill is not None:
+            for pat, gates in skill.tool_requires.items():
+                if pat == call.name or fnmatchcase(call.name, pat):
+                    names.extend(gates)
+        return tuple(dict.fromkeys(names))
+
+    async def evaluate_tool(
+        self, ctx: RequestContext, skill: SkillManifest | None, call: ToolCall
+    ) -> Decision:
+        """Judge one tool call. ALLOW with no gates applying (the common case: costs nothing).
+
+        Skill-level policy (allow/deny globs) is NOT re-checked here; the ledger already
+        decided the tool may be used. Gates run through the same machinery as the other stages
+        (on-deny modes, problems, approvals, standing approvals, re-request limits), except
+        that a skill's `hollow-on-deny` does not override a tool gate's own mode.
+
+        For ASK gates the approval key is (session, skill, gate, tool[, args_digest]) where
+        args_digest is part of it only for scope "call". A valid `call`-scope grant makes the
+        decision ALLOW but is NOT used up here: its id is in `Decision.consume`, and the
+        enforcement point must call `consume()` immediately before it performs the call."""
+        names = self.gates_for_tool(call, skill)
+        if not names:
+            return Decision(Stage.TOOL, skill.name if skill else None, Verdict.ALLOW, False, ())
+        gctx = GateContext(stage=Stage.TOOL, request=ctx, skill=skill, tool=call)
+        outcomes = await asyncio.gather(*(self._run(n, gctx, None) for n in names))
+        d = _aggregate(Stage.TOOL, skill.name if skill else None, list(outcomes))
+        if not d.allowed:
+            return d
+        ids = []
+        for o in outcomes:
+            spec = self.registry.get(o.gate)
+            if o.result.approval_id and spec is not None and spec.scope == "call":
+                ids.append(o.result.approval_id)
+        return replace(d, consume=tuple(sorted(set(ids))))
+
+    async def consume(self, decision: Decision, ctx: RequestContext) -> Decision | None:
+        """Use up the `call`-scope grants an ALLOW decision relies on. Call it at the
+        enforcement point, immediately before the downstream call and after anything that can
+        fail without side effects (credential lookup), so a failed lookup does not burn the
+        approval. None = consumed (go ahead); otherwise a DENY Decision to return instead.
+
+        `ApprovalStore.consume` is atomic: of two concurrent calls on one grant exactly one
+        wins, the other is denied (fail closed). Once consumed the grant counts as absent, so
+        the next identical call needs a new approval. Trade-off: if the downstream call then
+        fails, the grant is spent (at-most-once beats at-least-once for an irreversible
+        action); the requester can ask again."""
+        if not decision.consume:
+            return None
+        store = self.approvals or ctx.approvals
+        if store is None:
+            return self._consume_denied(decision, ctx, "no approval store configured")
+        for aid in decision.consume:
+            try:
+                await store.consume(aid, at=time.time())
+            except (ValueError, KeyError):
+                return self._consume_denied(
+                    decision, ctx, "it was already used or is no longer valid"
+                )
+            except Exception as e:  # store down: fail closed
+                log.exception("approval consume failed")
+                return self._consume_denied(
+                    decision, ctx, f"approval store error ({type(e).__name__})"
+                )
+        return None
+
+    def _consume_denied(self, decision: Decision, ctx: RequestContext, why: str) -> Decision:
+        res = EngineGateResult(
+            Verdict.DENY,
+            f"the approval for this call could not be used: {why}",
+            None,
+            None,
+            {
+                "next_steps": [
+                    "Approvals for a single call are used once. Retry the call to request a "
+                    "new approval; do not repeat it without asking the user."
+                ]
+            },
+        )
+        out = GateOutcome("approval", res, OnDeny.DENY)
+        out = self._with_problem(out, GateContext(Stage.TOOL, ctx, None), category="denied")
+        return Decision(Stage.TOOL, decision.skill, Verdict.DENY, False, (out,))
 
     async def _decide(
         self,
@@ -207,8 +329,14 @@ class GateEngine:
             request_id=req.request_id,
             approvers=approvers,
             category=category,
+            tool=gctx.tool.name if gctx.tool else None,
+            scope=self._scope_of(outcome.gate) if gctx.tool else None,
         )
         return replace(outcome, problem=problem)
+
+    def _scope_of(self, gate_name: str) -> str | None:
+        spec = self.registry.get(gate_name)
+        return spec.scope if spec is not None else None
 
     async def _call(self, spec: GateSpec, gctx: GateContext) -> tuple[GateResult, str | None]:
         """Run the predicate. Returns (result, failure) where failure is None, "error" or
@@ -251,18 +379,23 @@ class GateEngine:
             return GateResult.deny(f"{reason} (approval required but no approval store configured)")
         req = gctx.request
         skill = gctx.skill.name if gctx.skill else None
-        key = {"session_id": req.session_id, "skill": skill, "gate": spec.name}
+        key: dict[str, Any] = {"session_id": req.session_id, "skill": skill, "gate": spec.name}
+        if gctx.tool is not None:  # TOOL stage: the grant is for this tool (and these args)
+            key["tool"] = gctx.tool.name
+            key["args_digest"] = gctx.tool.args_digest if spec.scope == "call" else None
         found: Approval | None = await store.find(**key)
         digest = gctx.skill.digest if gctx.skill else None
         cfg = self.approvals_config
         now = time.time()
         if found is not None:
             stale = _stale_reason(found, digest)
-            if found.state is ApprovalState.GRANTED and stale is None:
+            if found.state is ApprovalState.GRANTED and found.consumed_at is not None:
+                reason = f"{reason} (the earlier approval was already used; a new one is required)"
+            elif found.state is ApprovalState.GRANTED and stale is None:
                 if found.effective_at is not None and found.effective_at > now:
                     return _scheduled(found)
-                return GateResult.allow()
-            if found.state is ApprovalState.GRANTED:
+                return _grant_result(spec, gctx, found.id)
+            elif found.state is ApprovalState.GRANTED:
                 reason = f"{reason} ({stale}; a new approval is required)"
             elif found.state is ApprovalState.REJECTED:
                 return await self._rejected(store, found, key, now)
@@ -304,7 +437,7 @@ class GateEngine:
                     expires_at=now + self.approval_ttl_s,
                     via_standing=standing.id,
                 )
-                return GateResult.allow()
+                return _grant_result(spec, gctx, created.id)
             except ValueError:  # decided by someone else in the meantime: fall through
                 pass
         if not created.shared:
@@ -326,7 +459,8 @@ class GateEngine:
         history = [
             a
             for a in await store.list_for_session(key["session_id"])
-            if a.skill == key["skill"] and a.gate == key["gate"]
+            if (a.skill, a.gate, a.tool, a.args_digest)
+            == (key["skill"], key["gate"], key.get("tool"), key.get("args_digest"))
         ]
         can, after, why = rerequest_status(
             history,
@@ -363,6 +497,14 @@ class GateEngine:
 
 
 REVIEW_STEP = "Review the summary and send it to approvers."
+
+
+def _grant_result(spec: GateSpec, gctx: GateContext, approval_id: str) -> GateResult:
+    """ALLOW from a grant. At the TOOL stage with scope "call" the grant's id rides along so
+    `evaluate_tool` can list it in `Decision.consume`."""
+    if gctx.tool is not None and spec.scope == "call":
+        return GateResult(Verdict.ALLOW, None, approval_id)
+    return GateResult.allow()
 
 
 def _fmt(ts: float) -> str:
