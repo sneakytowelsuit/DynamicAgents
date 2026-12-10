@@ -367,6 +367,7 @@ class Plan:
 
 
 EventType = Literal[
+    "user_prompt",  # first event of every turn: {prompt, principal: subject, continuation: bool}
     "plan",  # preflight finished (payload: Plan summary)
     "text",  # assistant text delta or block
     "tool_use",

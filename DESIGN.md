@@ -142,7 +142,8 @@ If it was granted and the session is idle, the API automatically starts a contin
 The `hollow.auto_resume_on_grant` setting controls this and defaults to true. In phase 3
 Temporal takes over this responsibility.
 
-Event `data` payloads come from the runtime and the adapter: `plan`, `text`, `tool_use`,
+Event `data` payloads come from the runtime and the adapter. Each turn starts with `user_prompt`
+(`prompt`, `principal`, `continuation`), which the API emits. The rest are `plan`, `text`, `tool_use`,
 `tool_result`, `gate` (`verdict`, `skill`, `stage`, `reasons[]`, `halt`), `skill_loaded`,
 `approval_requested` (`approval_id`, `skill`, `gate`, `reason`), `approval_decided`, `halted`
 (`reasons[]`), `error`, and `done`. The web app renders `gate` and approval events as cards.
