@@ -1,10 +1,12 @@
+import type { ReactNode } from 'react'
 import type { Me } from '../api/types'
 
-export function Header({ me, onLogout }: { me: Me | null; onLogout: () => void }) {
+export function Header({ me, onLogout, children }: { me: Me | null; onLogout: () => void; children?: ReactNode }) {
   return (
     <header className="header">
       <strong className="brand">hollow</strong>
       <div className="spacer" />
+      {children}
       {me && (
         <>
           <span className="user">{me.name ?? me.subject}</span>

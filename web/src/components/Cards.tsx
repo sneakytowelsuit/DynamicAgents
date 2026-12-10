@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { approverText, problemKind, type Problem } from '../api/types'
+import { approverText, fmtTime, problemKind, type Problem } from '../api/types'
 import type { ChatItem } from '../state/reducer'
 
 function Card({ tone, title, children }: { tone: string; title: ReactNode; children?: ReactNode }) {
@@ -141,7 +141,10 @@ export function ChatRow({ item }: { item: ChatItem }) {
       )
     case 'approval_decided':
       return (
-        <Card tone={item.granted ? 'ok' : 'bad'} title={<>Approval {item.granted === null ? 'decided' : item.granted ? 'granted' : 'rejected'}{item.decidedBy && <> by <strong>{item.decidedBy}</strong></>}</>}>
+        <Card tone={item.granted ? 'ok' : 'bad'} title={<>Approval {item.expired ? 'expired' : item.granted === null ? 'decided' : item.granted ? 'granted' : 'rejected'}{item.decidedBy && <> by <strong>{item.decidedBy}</strong></>}</>}>
+          {item.granted && item.effectiveAt !== null && (
+            <p>Scheduled: takes effect at {fmtTime(item.effectiveAt)}; the session continues automatically then.</p>
+          )}
           <p className="muted small">{item.skill && <>Skill <code>{item.skill}</code> · </>}{item.approvalId && <code>{item.approvalId}</code>}</p>
           {item.note && <p>“{item.note}”</p>}
         </Card>

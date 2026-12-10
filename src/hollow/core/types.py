@@ -431,6 +431,10 @@ class ApprovalStore(Protocol):
         """Per-approver snooze ("decide later"). Replaces that approver's previous reminder."""
         ...
 
+    async def list_reminders(self, approver: str) -> Mapping[str, float]:
+        """approval_id -> remind_at for this approver's pending reminders ('snoozed until …')."""
+        ...
+
     async def due_reminders(self, now: float) -> Sequence[tuple[str, str, float]]:
         """(approval_id, approver, remind_at) that are due; each returned once (then cleared)."""
         ...
@@ -515,6 +519,7 @@ EventType = Literal[
     "skill_loaded",
     "approval_requested",
     "approval_decided",  # emitted onto the owning session's stream when an approver decides
+    "approval_extended",  # an approver extended a pending approval's decision deadline
     "halted",
     "error",
     "done",

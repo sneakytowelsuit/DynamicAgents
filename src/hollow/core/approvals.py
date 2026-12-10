@@ -7,6 +7,7 @@ import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import replace
+from typing import Literal
 
 from hollow.core.types import Approval, ApprovalState, ApproverPolicy
 
@@ -19,6 +20,7 @@ class InMemoryApprovalStore:
     def __init__(self) -> None:
         self._approvals: dict[str, Approval] = {}
         self._events: dict[str, asyncio.Event] = {}
+        self._reminders: dict[tuple[str, str], float] = {}
         self._lock = asyncio.Lock()
 
     async def request(
@@ -32,6 +34,12 @@ class InMemoryApprovalStore:
         approvers: ApproverPolicy | None = None,
         skill_digest: str | None = None,
         expires_at: float | None = None,
+        decision_deadline: float | None = None,
+        supersedes: str | None = None,
+        justification: str | None = None,
+        summary: str | None = None,
+        summary_source: Literal["model", "requester", "template"] | None = None,
+        shared: bool = True,
     ) -> Approval:
         async with self._lock:
             existing = self._find(session_id, skill, gate)
@@ -48,6 +56,12 @@ class InMemoryApprovalStore:
                 skill_digest=skill_digest,
                 created_at=time.time(),
                 expires_at=expires_at,
+                decision_deadline=decision_deadline,
+                supersedes=supersedes,
+                justification=justification,
+                summary=summary,
+                summary_source=summary_source,
+                shared=shared,
             )
             self._approvals[approval.id] = approval
             self._events[approval.id] = asyncio.Event()
@@ -66,7 +80,15 @@ class InMemoryApprovalStore:
         return match
 
     async def decide(
-        self, approval_id: str, *, granted: bool, decided_by: str, note: str | None = None
+        self,
+        approval_id: str,
+        *,
+        granted: bool,
+        decided_by: str,
+        note: str | None = None,
+        effective_at: float | None = None,
+        expires_at: float | None = None,
+        via_standing: str | None = None,
     ) -> Approval:
         async with self._lock:
             current = self._approvals.get(approval_id)
@@ -79,25 +101,83 @@ class InMemoryApprovalStore:
                 state=ApprovalState.GRANTED if granted else ApprovalState.REJECTED,
                 decided_by=decided_by,
                 note=note,
+                effective_at=effective_at,
+                expires_at=expires_at if expires_at is not None else current.expires_at,
+                via_standing=via_standing,
             )
             self._approvals[approval_id] = decided
             self._events[approval_id].set()
             return decided
 
     async def expire_due(self, now: float) -> Sequence[Approval]:
-        """Mark REQUESTED approvals whose expires_at <= now as EXPIRED; return them."""
+        """Mark REQUESTED approvals past their decision_deadline (pre-v2 rows: expires_at) as
+        EXPIRED; return them."""
         async with self._lock:
             out = []
             for aid, a in list(self._approvals.items()):
-                if (
-                    a.state is ApprovalState.REQUESTED
-                    and a.expires_at is not None
-                    and a.expires_at <= now
-                ):
+                due = a.decision_deadline if a.decision_deadline is not None else a.expires_at
+                if a.state is ApprovalState.REQUESTED and due is not None and due <= now:
                     self._approvals[aid] = replace(a, state=ApprovalState.EXPIRED)
                     self._events[aid].set()
                     out.append(self._approvals[aid])
             return out
+
+    async def update_summary(
+        self,
+        approval_id: str,
+        *,
+        summary: str,
+        source: Literal["model", "requester", "template"],
+        shared: bool,
+    ) -> Approval:
+        async with self._lock:
+            current = self._approvals.get(approval_id)
+            if current is None:
+                raise KeyError(f"unknown approval {approval_id!r}")
+            if current.state is not ApprovalState.REQUESTED:
+                raise ValueError(f"approval {approval_id} already {current.state.value}")
+            updated = replace(current, summary=summary, summary_source=source, shared=shared)
+            self._approvals[approval_id] = updated
+            return updated
+
+    async def extend_deadline(self, approval_id: str, *, deadline: float, by: str) -> Approval:
+        async with self._lock:
+            current = self._approvals.get(approval_id)
+            if current is None:
+                raise KeyError(f"unknown approval {approval_id!r}")
+            if current.state is not ApprovalState.REQUESTED:
+                raise ValueError(f"approval {approval_id} already {current.state.value}")
+            cur = (
+                current.decision_deadline
+                if current.decision_deadline is not None
+                else current.expires_at
+            )
+            if cur is not None and deadline <= cur:
+                raise ValueError("the new deadline must be later than the current one")
+            updated = replace(current, decision_deadline=deadline)
+            self._approvals[approval_id] = updated
+            return updated
+
+    async def set_reminder(self, approval_id: str, *, approver: str, remind_at: float) -> None:
+        async with self._lock:
+            if approval_id not in self._approvals:
+                raise KeyError(f"unknown approval {approval_id!r}")
+            self._reminders[(approval_id, approver)] = remind_at
+
+    async def due_reminders(self, now: float) -> Sequence[tuple[str, str, float]]:
+        async with self._lock:
+            due = sorted(
+                ((a, who, t) for (a, who), t in self._reminders.items() if t <= now),
+                key=lambda r: r[2],
+            )
+            for a, who, _ in due:
+                del self._reminders[(a, who)]
+            return due
+
+    async def list_reminders(self, approver: str) -> dict[str, float]:
+        """approval id -> remind_at for this approver's pending (undelivered) reminders."""
+        async with self._lock:
+            return {a: t for (a, who), t in self._reminders.items() if who == approver}
 
     async def list_for_session(self, session_id: str) -> Sequence[Approval]:
         async with self._lock:
@@ -126,3 +206,24 @@ class InMemoryApprovalStore:
         except TimeoutError:
             pass
         return self._approvals[approval_id]
+
+
+def rerequest_status(
+    chain: Sequence[Approval], *, now: float, cooldown_s: float, max_rerequests: int
+) -> tuple[bool, float | None, str]:
+    """(can_rerequest, rerequest_after, reason) for one (session, skill, gate) history, oldest
+    first. Pure. `rerequest_after` is the epoch time the cooldown ends (None when the cap is
+    reached or the latest approval is not REJECTED/EXPIRED). The cooldown runs from when the
+    latest request was made."""
+    if not chain:
+        return False, None, "there is no approval to request again"
+    latest = chain[-1]
+    if latest.state not in (ApprovalState.REJECTED, ApprovalState.EXPIRED):
+        return False, None, f"the latest approval is {latest.state.value}"
+    used = sum(1 for a in chain if a.supersedes is not None)
+    if used >= max_rerequests:
+        return False, None, f"the limit of {max_rerequests} re-requests has been reached"
+    after = (latest.created_at or 0.0) + cooldown_s
+    if now < after:
+        return False, after, "please wait before requesting again"
+    return True, after, "ok"

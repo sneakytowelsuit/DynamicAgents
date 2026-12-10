@@ -16,6 +16,7 @@ from hollow.store.postgres import (
     PostgresOutbox,
     PostgresSessionLease,
     PostgresSessionStore,
+    PostgresStandingApprovalStore,
     PostgresTranscriptStore,
     create_pool,
     decide_in,
@@ -40,14 +41,18 @@ async def open_postgres(dsn: str, *, run_migrations: bool = True) -> Stores:
         key: str,
         payload: Mapping[str, Any],
         dedupe_key: str,
+        effective_at: float | None = None,
+        expires_at: float | None = None,
+        not_before: float | None = None,
     ) -> Approval:
         # ONE connection, ONE transaction: any exception below (unknown/already-decided
         # approval, unserialisable payload, ...) rolls back both the decision and the outbox row.
         async with pool.acquire() as conn, conn.transaction():
             approval = await decide_in(
-                conn, approval_id, granted=granted, decided_by=decided_by, note=note
-            )
-            await enqueue_in(conn, topic, key, payload, dedupe_key)
+                conn, approval_id, granted=granted, decided_by=decided_by, note=note,
+                effective_at=effective_at, expires_at=expires_at,
+            )  # fmt: skip
+            await enqueue_in(conn, topic, key, payload, dedupe_key, not_before)
             return approval
 
     async def close() -> None:
@@ -62,6 +67,7 @@ async def open_postgres(dsn: str, *, run_migrations: bool = True) -> Stores:
         leases=PostgresSessionLease(pool),
         outbox=PostgresOutbox(pool),
         audit=PostgresAuditLog(pool),
+        standing=PostgresStandingApprovalStore(pool),
         _decide_and_enqueue=decide_and_enqueue,
         _closer=close,
     )

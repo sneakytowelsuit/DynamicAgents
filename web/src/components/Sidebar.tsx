@@ -1,6 +1,6 @@
 import type { SessionSummary } from '../api/types'
 
-export type View = { kind: 'session'; id: string } | { kind: 'approvals' } | { kind: 'none' }
+export type View = { kind: 'session'; id: string } | { kind: 'approvals' } | { kind: 'standing' } | { kind: 'none' }
 
 export function Sidebar(props: {
   sessions: SessionSummary[] | null
@@ -21,6 +21,13 @@ export function Sidebar(props: {
       >
         Approvals
         {props.approvalCount > 0 && <span className="badge count" aria-label={`${props.approvalCount} actionable`}>{props.approvalCount}</span>}
+      </button>
+      <button
+        className={`navitem ${view.kind === 'standing' ? 'active' : ''}`}
+        onClick={() => props.onSelect({ kind: 'standing' })}
+        aria-current={view.kind === 'standing' ? 'page' : undefined}
+      >
+        Standing approvals
       </button>
       <h2>My sessions</h2>
       {sessions === null && <p className="muted">Loading…</p>}

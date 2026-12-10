@@ -21,6 +21,7 @@ from hollow.core.types import (
     HollowEvent,
     OutboxMessage,
     SessionRecord,
+    StandingApproval,
     StoredEvent,
 )
 
@@ -32,6 +33,7 @@ __all__ = [
     "MemoryOutbox",
     "MemorySessionLease",
     "MemorySessionStore",
+    "MemoryStandingApprovalStore",
     "MemoryTranscriptStore",
 ]
 
@@ -151,7 +153,13 @@ class MemoryOutbox:
         self._dedupe: dict[str, str] = {}
 
     async def enqueue(
-        self, topic: str, key: str, payload: Mapping[str, Any], *, dedupe_key: str
+        self,
+        topic: str,
+        key: str,
+        payload: Mapping[str, Any],
+        *,
+        dedupe_key: str,
+        not_before: float | None = None,
     ) -> None:
         if dedupe_key in self._dedupe:
             return
@@ -160,7 +168,11 @@ class MemoryOutbox:
         self._dedupe[dedupe_key] = mid
         self._rows[mid] = {
             "id": mid, "topic": topic, "key": key, "payload": body, "attempts": 0,
-            "visible_at": 0.0, "done": False, "seq": len(self._rows), "dedupe_key": dedupe_key,
+            "visible_at": (
+                0.0 if not_before is None
+                else time.monotonic() + max(0.0, not_before - time.time())
+            ),
+            "done": False, "seq": len(self._rows), "dedupe_key": dedupe_key,
         }  # fmt: skip
 
     def _discard(self, dedupe_key: str) -> None:
@@ -223,3 +235,48 @@ class MemoryAuditLog:
         ]
         found = sorted(found, key=lambda r: r.ts)  # stable: insertion order breaks ties
         return found[-limit:] if limit > 0 else []
+
+
+class MemoryStandingApprovalStore:
+    def __init__(self) -> None:
+        self._rows: dict[str, StandingApproval] = {}
+
+    async def create(self, standing: StandingApproval) -> StandingApproval:
+        return self._rows.setdefault(standing.id, standing)
+
+    async def get(self, standing_id: str) -> StandingApproval | None:
+        return self._rows.get(standing_id)
+
+    async def find_active(
+        self, *, requester: str, gate: str, skill: str | None, now: float
+    ) -> StandingApproval | None:
+        match = [
+            s
+            for s in self._rows.values()
+            if s.requester == requester
+            and s.gate == gate
+            and s.active(now)
+            and (s.skill is None or s.skill == skill)
+        ]
+        # most specific first (skill-scoped before gate-wide), then the longest-lived
+        match.sort(key=lambda s: (s.skill is None, -s.ends_at))
+        return match[0] if match else None
+
+    async def list(
+        self, *, created_by: str | None = None, active_at: float | None = None
+    ) -> Sequence[StandingApproval]:
+        return [
+            s
+            for s in self._rows.values()
+            if (created_by is None or s.created_by == created_by)
+            and (active_at is None or s.active(active_at))
+        ]
+
+    async def revoke(self, standing_id: str, *, by: str, at: float) -> StandingApproval:
+        cur = self._rows.get(standing_id)
+        if cur is None:
+            raise KeyError(f"unknown standing approval {standing_id!r}")
+        if cur.revoked_at is not None:
+            return cur  # idempotent: first revocation wins
+        self._rows[standing_id] = replace(cur, revoked_at=at, revoked_by=by)
+        return self._rows[standing_id]

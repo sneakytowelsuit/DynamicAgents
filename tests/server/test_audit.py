@@ -64,9 +64,10 @@ def test_owner_reads_session_audit(api: TestClient) -> None:
     rows = r.json()
     assert [x["id"] for x in rows] == ["a1", "a3"]
     assert rows[0]["identity_mode"] == "agent_for_user" and rows[0]["approval_ids"] == ["ap1"]
-    assert api.get("/api/sessions/s-alice/audit?since=102", headers=hdr("alice")).json()[
-        0
-    ]["id"] == "a3"
+    assert (
+        api.get("/api/sessions/s-alice/audit?since=102", headers=hdr("alice")).json()[0]["id"]
+        == "a3"
+    )
     assert len(api.get("/api/sessions/s-alice/audit?limit=1", headers=hdr("alice")).json()) == 1
 
 

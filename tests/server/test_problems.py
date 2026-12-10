@@ -68,6 +68,7 @@ def test_approval_forbidden_and_already_decided(server: Server):
     say(alice, sid, "please deploy")
     wait_for(lambda: bool(alice.get("/api/approvals").json()))
     aid = alice.get("/api/approvals").json()[0]["id"]
+    alice.patch(f"/api/approvals/{aid}/summary", json={"share": True})
     r = alice.post(f"/api/approvals/{aid}/decision", json={"granted": True})
     b = assert_problem(r, 403, "forbidden", approval_id=aid)
     assert "self-approval" in b["detail"] and "roles" in b["approvers"]

@@ -20,6 +20,7 @@ import json
 import re
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from hollow.core.types import (
@@ -32,6 +33,7 @@ from hollow.core.types import (
     PROBLEM_POLICY_DENIED,
     ApproverPolicy,
     GateOutcome,
+    GateResult,
     Problem,
     Stage,
     Verdict,
@@ -214,6 +216,12 @@ def make(
     )
 
 
+@dataclass(frozen=True)
+class EngineGateResult(GateResult):
+    """A GateResult built by the gate engine itself (approval state: scheduled, rejected,
+    awaiting review). Unlike a gate author's result its `next_steps` extension is honoured."""
+
+
 # -- gates ------------------------------------------------------------------------------
 
 _CATEGORY_SLUG = {
@@ -318,9 +326,14 @@ def gate_problem(
     slug = _CATEGORY_SLUG[cat]
     title, status, _ = CATALOG[slug]
     type_uri = problem_type_uri(base_uri, slug)
+    trusted = isinstance(res, EngineGateResult)  # engine-built (approvals v2): may set next_steps
     if res.problem_type:
         type_uri = problem_type_uri(base_uri, res.problem_type)
-        title = f"Gate '{outcome.gate}' failed"  # stable per gate; type is gate-specific
+        title = (
+            CATALOG[res.problem_type][0]
+            if trusted and res.problem_type in CATALOG
+            else f"Gate '{outcome.gate}' failed"  # stable per gate; type is gate-specific
+        )
     ext: dict[str, Any] = {
         "category": cat,
         "gate": outcome.gate,
@@ -345,6 +358,8 @@ def gate_problem(
         if k not in RESERVED:
             ext[k] = v
     ext["next_steps"] = _next_steps(cat, ext.get("required"), approvers)
+    if trusted and res.problem_extensions.get("next_steps"):
+        ext["next_steps"] = list(res.problem_extensions["next_steps"])
     ext = {k: v for k, v in ext.items() if v is not None}
     return Problem(type_uri, title, status, res.reason, new_instance(), ext)
 
@@ -450,7 +465,9 @@ def model_headline(p: Problem) -> str:
     x = p.extensions
     detail = (p.detail or p.title or "denied").rstrip(". ")
     steps = " ".join(str(s) for s in x.get("next_steps") or ())
-    if x.get("category") == "approval_required" or x.get("approvable") is True:
+    if x.get("rejected"):
+        head = f"REJECTED by an approver: {detail}."
+    elif x.get("category") == "approval_required" or x.get("approvable") is True:
         head = f"WAITING FOR APPROVAL (approval id {x.get('approval_id', 'unknown')}): {detail}."
     elif x.get("category") in ("error", "timeout"):
         head = f"BLOCKED (cannot be approved; system problem): {detail}."

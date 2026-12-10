@@ -31,6 +31,7 @@ export type EventType =
   | 'skill_loaded'
   | 'approval_requested'
   | 'approval_decided'
+  | 'approval_extended'
   | 'halted'
   | 'error'
   | 'done'
@@ -64,6 +65,25 @@ export interface ApproverPolicy {
   allow_self?: boolean
 }
 
+export interface ChainEntry {
+  id: string
+  state: ApprovalState
+  decided_by?: string | null
+  note?: string | null
+  justification?: string | null
+  created_at?: number | null
+}
+
+/** Whether (and when) the requester may ask again after a rejection or expiry. */
+export interface RerequestInfo {
+  can: boolean
+  after: number | null
+  reason: string | null
+  cooldown_s: number
+  max: number
+  used: number
+}
+
 export interface Approval {
   id: string
   session_id: string
@@ -77,12 +97,93 @@ export interface Approval {
   decided_by?: string | null
   decided_by_name?: string | null
   note?: string | null
+  // approvals v2: approvers never see the prompt, only this summary
+  summary?: string | null
+  summary_source?: 'model' | 'requester' | 'template' | null
+  shared?: boolean
+  justification?: string | null
+  supersedes?: string | null
+  via_standing?: string | null
+  created_at?: number | null
+  expires_at?: number | null
+  decision_deadline?: number | null
+  effective_at?: number | null
+  scheduled?: boolean
+  chain?: ChainEntry[]
   // enrichment on GET /api/approvals
   session_title?: string
-  prompt_excerpt?: string
   can_decide?: boolean
   why?: string | null
+  released?: boolean
+  /** approver view: this caller's pending snooze */
+  my_reminder_at?: number | null
+  /** requester view */
+  needs_review?: boolean
+  summary_editable?: boolean
+  rerequest?: RerequestInfo | null
+  /** set on a decision response that also created a standing approval */
+  standing_id?: string
 }
+
+export interface DecisionOptions {
+  /** epoch seconds: grant now, effective later */
+  effective_at?: number
+  valid_for_s?: number
+  /** also auto-approve this requester's requests for this gate for this long */
+  auto_approve_s?: number
+}
+
+export interface ReminderWarning {
+  code: string
+  message: string
+  decision_deadline: number
+  suggested_deadline: number
+  max_deadline: number
+}
+
+export interface ReminderResult {
+  approval_id: string
+  remind_at: number
+  decision_deadline: number | null
+  warning: ReminderWarning | null
+}
+
+export interface Notification {
+  id: string
+  type: string
+  approval_id: string
+  skill: string | null
+  gate: string
+  summary: string | null
+  remind_at: number
+  created_at: number
+}
+
+export interface StandingApproval {
+  id: string
+  requester: string
+  requester_name?: string | null
+  gate: string
+  skill: string | null
+  created_by: string
+  created_by_name?: string | null
+  starts_at: number
+  ends_at: number
+  note: string | null
+  revoked_at: number | null
+  revoked_by: string | null
+  active: boolean
+}
+
+export interface StandingInput {
+  requester: string
+  gate: string
+  skill?: string
+  duration_s: number
+  note?: string
+}
+
+export type StandingScope = 'mine' | 'covering' | 'all'
 
 export type StreamStatus = 'connecting' | 'open' | 'reconnecting' | 'closed'
 
@@ -99,7 +200,18 @@ export interface Api {
   getSession(id: string): Promise<SessionDetail>
   sendMessage(id: string, prompt: string, policy?: PolicyInput): Promise<{ request_id: string }>
   listApprovals(state?: ApprovalState): Promise<Approval[]>
-  decide(id: string, granted: boolean, note?: string): Promise<Approval>
+  decide(id: string, granted: boolean, note?: string, opts?: DecisionOptions): Promise<Approval>
+  /** The caller's own session's approvals (requester view: summary review, re-request). */
+  sessionApprovals(sessionId: string): Promise<Approval[]>
+  rerequest(id: string, justification?: string): Promise<Approval>
+  updateSummary(id: string, summary: string | undefined, share: boolean): Promise<Approval>
+  setReminder(id: string, remindAt: number): Promise<ReminderResult>
+  extendDeadline(id: string, deadline: number): Promise<Approval>
+  listNotifications(): Promise<Notification[]>
+  clearNotifications(): Promise<{ cleared: number }>
+  listStanding(scope?: StandingScope): Promise<StandingApproval[]>
+  createStanding(input: StandingInput): Promise<StandingApproval>
+  revokeStanding(id: string): Promise<StandingApproval>
   /** Stream events until `signal` aborts. Resumes from `lastEventId` and reconnects with backoff. */
   stream(
     sessionId: string,
@@ -168,6 +280,21 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object
 /** Narrow unknown event data to a Problem (must at least carry a string `type`). */
 export function asProblem(v: unknown): Problem | undefined {
   return isObj(v) && typeof v.type === 'string' ? (v as Problem) : undefined
+}
+
+/** Seconds-since-epoch to a short local date and time. */
+export function fmtTime(epoch: number | null | undefined): string {
+  return epoch ? new Date(epoch * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : ''
+}
+
+/** "in 5 min" / "2 h" style span for a future instant. */
+export function fmtIn(epoch: number, now = Date.now() / 1000): string {
+  const s = Math.round(epoch - now)
+  if (s <= 0) return 'now'
+  if (s < 90) return `${s}s`
+  if (s < 5400) return `${Math.round(s / 60)} min`
+  if (s < 129600) return `${Math.round(s / 3600)} h`
+  return `${Math.round(s / 86400)} d`
 }
 
 export type ProblemKind = 'blocked' | 'waiting' | 'system' | 'other'

@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { HttpApi } from './api/client'
 import { MockApi } from './api/mock'
-import type { Api, Me, SessionSummary } from './api/types'
+import type { Api, Me, Notification, SessionSummary } from './api/types'
 import { useAuthApi } from './auth'
 import { config } from './config'
 import { ApprovalsInbox } from './components/ApprovalsInbox'
 import { ChatView } from './components/ChatView'
 import { Header } from './components/Header'
+import { Notifications } from './components/Notifications'
+import { StandingPage } from './components/StandingPage'
 import { Sidebar, type View } from './components/Sidebar'
 import { ToastProvider, toastError, useToast } from './components/Toasts'
 
@@ -15,6 +17,7 @@ function Shell({ api, onLogout }: { api: Api; onLogout: () => void }) {
   const [sessions, setSessions] = useState<SessionSummary[] | null>(null)
   const [view, setView] = useState<View>({ kind: 'none' })
   const [count, setCount] = useState(0)
+  const [notes, setNotes] = useState<Notification[]>([])
   const [refreshKey, setRefreshKey] = useState(0)
   const [creating, setCreating] = useState(false)
   const [fatal, setFatal] = useState<string | null>(null)
@@ -38,6 +41,7 @@ function Shell({ api, onLogout }: { api: Api; onLogout: () => void }) {
     try {
       const list = await api.listApprovals('requested')
       setCount(list.filter((a) => a.can_decide === true).length)
+      setNotes(await api.listNotifications())
     } catch {
       /* transient; next poll retries */
     }
@@ -65,7 +69,9 @@ function Shell({ api, onLogout }: { api: Api; onLogout: () => void }) {
 
   return (
     <div className="app">
-      <Header me={me} onLogout={onLogout} />
+      <Header me={me} onLogout={onLogout}>
+        <Notifications api={api} items={notes} onOpen={() => setView({ kind: 'approvals' })} onChanged={() => void pollApprovals()} />
+      </Header>
       <div className="body">
         <Sidebar sessions={sessions} view={view} approvalCount={count} onSelect={setView} onCreate={() => void create()} creating={creating} />
         <main className="main">
@@ -74,6 +80,7 @@ function Shell({ api, onLogout }: { api: Api; onLogout: () => void }) {
           {view.kind === 'approvals' && (
             <ApprovalsInbox api={api} refreshKey={refreshKey} onChanged={() => { setRefreshKey((k) => k + 1); void pollApprovals() }} />
           )}
+          {view.kind === 'standing' && <StandingPage api={api} />}
           {view.kind === 'none' && <p className="muted pad">{sessions === null ? 'Loading…' : 'Create a session to get started.'}</p>}
         </main>
       </div>

@@ -15,6 +15,7 @@ from hollow.core.types import (
     Outbox,
     SessionLease,
     SessionStore,
+    StandingApprovalStore,
     TranscriptStore,
 )
 
@@ -30,6 +31,7 @@ class Stores:
     leases: SessionLease
     outbox: Outbox
     audit: AuditLog
+    standing: StandingApprovalStore
     # Backend-specific pieces, filled in by open_stores (not part of the public surface).
     _decide_and_enqueue: Callable[..., Awaitable[Approval]] = field(repr=False, default=None)  # type: ignore[assignment]
     _closer: _Closer | None = field(repr=False, default=None)
@@ -45,6 +47,9 @@ class Stores:
         key: str,
         payload: Mapping[str, Any],
         dedupe_key: str,
+        effective_at: float | None = None,
+        expires_at: float | None = None,
+        not_before: float | None = None,
     ) -> Approval:
         """Decide an approval AND enqueue an outbox message atomically (DESIGN: "same
         transaction"). If either fails neither happens: KeyError (unknown approval) /
@@ -53,6 +58,7 @@ class Stores:
         return await self._decide_and_enqueue(
             approval_id, granted=granted, decided_by=decided_by, note=note,
             topic=topic, key=key, payload=payload, dedupe_key=dedupe_key,
+            effective_at=effective_at, expires_at=expires_at, not_before=not_before,
         )  # fmt: skip
 
     async def aclose(self) -> None:
@@ -103,6 +109,7 @@ def _open_memory() -> Stores:
         MemoryOutbox,
         MemorySessionLease,
         MemorySessionStore,
+        MemoryStandingApprovalStore,
         MemoryTranscriptStore,
     )
 
@@ -118,17 +125,21 @@ def _open_memory() -> Stores:
         key: str,
         payload: Mapping[str, Any],
         dedupe_key: str,
+        effective_at: float | None = None,
+        expires_at: float | None = None,
+        not_before: float | None = None,
     ) -> Approval:
         # Emulated transaction: enqueue first (it can fail on a bad payload, before anything
         # is decided), then decide; if decide fails, undo the enqueue.
         if await approvals.get(approval_id) is None:
             raise KeyError(f"unknown approval {approval_id!r}")
         fresh = dedupe_key not in outbox._dedupe
-        await outbox.enqueue(topic, key, payload, dedupe_key=dedupe_key)
+        await outbox.enqueue(topic, key, payload, dedupe_key=dedupe_key, not_before=not_before)
         try:
             return await approvals.decide(
-                approval_id, granted=granted, decided_by=decided_by, note=note
-            )
+                approval_id, granted=granted, decided_by=decided_by, note=note,
+                effective_at=effective_at, expires_at=expires_at,
+            )  # fmt: skip
         except BaseException:
             if fresh:
                 outbox._discard(dedupe_key)
@@ -142,5 +153,6 @@ def _open_memory() -> Stores:
         leases=MemorySessionLease(),
         outbox=outbox,
         audit=MemoryAuditLog(),
+        standing=MemoryStandingApprovalStore(),
         _decide_and_enqueue=decide_and_enqueue,
     )

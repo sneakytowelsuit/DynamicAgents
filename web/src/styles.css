@@ -88,3 +88,19 @@ pre.wrap { white-space: pre-wrap; }
 
 .problem .next-step { font-weight: 500; }
 .problem .chips .chip { display: inline-block; margin: 0 0.35em 0 0.25em; padding: 0 0.5em; border: 1px solid currentColor; border-radius: 999px; opacity: 0.85; }
+
+.summary { font-weight: 500; margin: .35rem 0; }
+.badges { margin-left: .35rem; }
+.badge.sched { background: var(--infobg); color: var(--info); margin-left: .35rem; }
+.badge.snoozed { background: var(--warnbg); color: var(--warn); margin-left: .35rem; }
+.approval .panel, .panel { border: 1px dashed var(--border); border-radius: 8px; padding: .5rem .75rem; margin-top: .5rem; display: flex; flex-direction: column; gap: .4rem; align-items: flex-start; }
+.panel label { display: block; width: 100%; font-size: .85rem; }
+.panel select { max-width: 14rem; }
+label.inline { display: inline-flex; width: auto; align-items: center; gap: .35rem; } label.inline input { width: 6rem; }
+.warn-box { border: 1px solid var(--warn); background: var(--warnbg); border-radius: 6px; padding: .4rem .6rem; }
+.chain { font-size: .85rem; margin: .25rem 0; } .chain ol { margin: .25rem 0; padding-left: 1.2rem; }
+.tabs { display: flex; gap: .35rem; margin: .5rem 0; }
+.notifs { position: relative; }
+.notif-panel { position: absolute; right: 0; top: 2.2rem; z-index: 20; width: 22rem; max-width: 90vw; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: .6rem; box-shadow: 0 4px 16px #0004; }
+.notif-panel ul { list-style: none; margin: 0 0 .5rem; padding: 0; display: flex; flex-direction: column; gap: .4rem; }
+.messages .cards { margin-top: .5rem; }

@@ -29,7 +29,7 @@ from hollow.core import problems as P
 from hollow.core.config import HollowConfig, import_gate_modules, load_config
 from hollow.core.gates import GateRegistry, default_registry
 from hollow.core.rbac import ApprovalForbidden
-from hollow.core.types import OnDeny, Policy, Principal, RuntimeClient, SkillSource
+from hollow.core.types import ApproverPolicy, OnDeny, Policy, Principal, RuntimeClient, SkillSource
 from hollow.host import AgentHost, HttpRuntimeClient, LocalRuntimeClient
 from hollow.host.problem_http import (
     ProblemError,
@@ -38,10 +38,12 @@ from hollow.host.problem_http import (
     install_problem_handlers,
 )
 from hollow.host.stores import Stores, open_stores
+from hollow.server.approvals_api import install_approvals_v2, problem_for
 from hollow.server.auth import Authenticator, AuthSettings
 from hollow.server.sessions import (
     Conflict,
     ControlPlane,
+    Invalid,
     InvalidId,
     NotFound,
     OutboxWorker,
@@ -50,6 +52,7 @@ from hollow.server.sessions import (
     envelope,
     public,
 )
+from hollow.summarize import build_summarizer
 
 log = logging.getLogger(__name__)
 KEEPALIVE_S = 15.0
@@ -74,6 +77,10 @@ class MessageBody(BaseModel):
 class DecisionBody(BaseModel):
     granted: bool
     note: str | None = None
+    # approvals v2
+    effective_at: float | str | None = None  # grant now, effective later (ISO 8601 or epoch)
+    valid_for_s: float | None = None  # grant validity from effective_at (<= approval TTL)
+    auto_approve_s: float | None = None  # also create a standing approval for this requester
 
 
 @dataclass
@@ -101,6 +108,7 @@ def create_app(
     cors_origins: list[str] | None = None,
     sweep_interval_s: float | None = None,
     outbox_poll_s: float = 1.0,
+    summary_poll_s: float = 1.0,
 ) -> FastAPI:
     """With no args everything is built from env (HOLLOW_CONFIG, HOLLOW_DATABASE_URL,
     HOLLOW_RUNTIME_URL, AUTH_MODE, ...). Tests inject a host (fake adapter) or stores+client."""
@@ -133,6 +141,25 @@ def create_app(
         local = [LocalSkillSource(x.path) for x in cfg.skills if x.type == "local"]
         return Catalog(CompositeSkillSource(local, on_conflict=cfg.on_conflict), default_registry)
 
+    def make_cp(st: Stores, cl: RuntimeClient) -> ControlPlane:
+        default_approvers = cfg.rbac.default_approvers.to_policy()
+
+        def gate_approvers(name: str) -> ApproverPolicy | None:
+            spec = holder["catalog"].registry.get(name)
+            return None if spec is None else (spec.approvers or default_approvers)
+
+        return ControlPlane(
+            st,
+            cl,
+            hierarchy,
+            auto_resume_on_grant=auto_resume_on_grant,
+            approvals_config=cfg.approvals,
+            approval_ttl_s=cfg.rbac.approval_ttl_s,
+            summarizer=build_summarizer(cfg.approvals.summarizer),
+            default_approvers=default_approvers,
+            gate_approvers=gate_approvers,
+        )
+
     async def setup() -> None:
         """Late wiring for env-built apps (store pools need the running loop)."""
         nonlocal stores, client, host, owns_stores
@@ -150,18 +177,19 @@ def create_app(
 
             host = build_host(cfg_path, stores, config=cfg)
             client = LocalRuntimeClient(host)
+            # In-process runtime: the harness reaches the MCP gateway (and tickets reaches the
+            # actor JWKS) on THIS server, so mount them here (HOLLOW_RUNTIME_SELF_URL -> :8000).
+            from hollow.host.mount import mount_gateway
+
+            mount_gateway(app, host)
         holder["catalog"] = make_catalog(host)
-        holder["cp"] = ControlPlane(
-            stores, client, hierarchy, auto_resume_on_grant=auto_resume_on_grant
-        )
+        holder["cp"] = make_cp(stores, client)
         holder["worker"] = OutboxWorker(stores, client, poll_s=outbox_poll_s)
 
     if stores is not None and client is not None:
         # Fully injected: wire synchronously so tests may use the app without lifespan.
         holder["catalog"] = make_catalog(host)
-        holder["cp"] = ControlPlane(
-            stores, client, hierarchy, auto_resume_on_grant=auto_resume_on_grant
-        )
+        holder["cp"] = make_cp(stores, client)
         holder["worker"] = OutboxWorker(stores, client, poll_s=outbox_poll_s)
 
     @asynccontextmanager
@@ -182,8 +210,18 @@ def create_app(
                 except Exception:
                     log.exception("approval sweep failed")
 
+        async def summary_loop() -> None:
+            while True:  # approvals are created by the runtime; summarise them promptly
+                await asyncio.sleep(summary_poll_s)
+                try:
+                    await cp.ensure_summaries()
+                except Exception:
+                    log.exception("approval summary loop failed")
+
         if sweep_interval_s > 0:
             tasks.append(asyncio.create_task(sweeper()))
+        if summary_poll_s > 0:
+            tasks.append(asyncio.create_task(summary_loop()))
         try:
             yield
         finally:
@@ -217,7 +255,10 @@ def create_app(
         return holder["cp"]  # type: ignore[no-any-return]
 
     async def me(request: Request) -> Principal:
-        return await auth.authenticate(request)
+        p = await auth.authenticate(request)
+        if "cp" in holder:
+            holder["cp"].remember(p)  # standing approvals resolve users by name/email/subject
+        return p
 
     Me = Annotated[Principal, Depends(me)]  # noqa: N806
 
@@ -391,7 +432,17 @@ def create_app(
     @app.post("/api/approvals/{approval_id}/decision")
     async def decision(approval_id: str, body: DecisionBody, p: Me) -> dict[str, Any]:
         try:
-            return await get_cp().decide(p, approval_id, body.granted, body.note)
+            return await get_cp().decide(
+                p,
+                approval_id,
+                body.granted,
+                body.note,
+                effective_at=body.effective_at,
+                valid_for_s=body.valid_for_s,
+                auto_approve_s=body.auto_approve_s,
+            )
+        except Invalid as e:
+            raise problem_for(e, base) from None
         except NotFound:
             raise ProblemError(P.not_found("approval not found", base_uri=base)) from None
         except ApprovalForbidden as e:
@@ -402,6 +453,9 @@ def create_app(
             raise ProblemError(P.forbidden(str(e), base_uri=base, **ext)) from None
         except Conflict as e:
             raise ProblemError(P.conflict(str(e), base_uri=base, approval_id=approval_id)) from None
+
+    # --- approvals v2 (docs/approvals-v2.md): re-request, summary review, snooze, standing ---
+    install_approvals_v2(app, get_cp=get_cp, me=me, base=base)
 
     return app
 

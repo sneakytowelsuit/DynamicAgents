@@ -13,8 +13,16 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from fnmatch import fnmatchcase
+from typing import Any
 
-from hollow.core.problems import DEFAULT_BASE_URI, gate_problem
+from hollow.core.approvals import rerequest_status
+from hollow.core.config import ApprovalsConfig
+from hollow.core.problems import (
+    DEFAULT_BASE_URI,
+    PROBLEM_APPROVAL_SCHEDULED,
+    EngineGateResult,
+    gate_problem,
+)
 from hollow.core.types import (
     Approval,
     ApprovalState,
@@ -31,6 +39,7 @@ from hollow.core.types import (
     RequestContext,
     SkillManifest,
     Stage,
+    StandingApprovalStore,
     Verdict,
 )
 
@@ -115,6 +124,8 @@ class GateEngine:
         default_approvers: ApproverPolicy | None = None,
         approval_ttl_s: float = 7 * 24 * 3600.0,
         base_uri: str = DEFAULT_BASE_URI,
+        standing: StandingApprovalStore | None = None,
+        approvals_config: ApprovalsConfig | None = None,
     ):
         self.registry = registry or default_registry
         self.approvals = approvals
@@ -122,6 +133,10 @@ class GateEngine:
         # Used for ASK gates that don't declare `approvers`. Fail-safe default: admins only.
         self.default_approvers = default_approvers or ApproverPolicy(min_level="admin")
         self.approval_ttl_s = approval_ttl_s
+        self.standing = standing  # approvals v2: matching standing approvals auto-grant
+        # Unwired (None): v1 behaviour, approvals are shared at once. The control plane still
+        # holds unreviewed approvals back from approvers (summary_review), see server/sessions.
+        self.approvals_config = approvals_config or ApprovalsConfig(summary_review="optional")
         self.base_uri = base_uri  # RFC 9457 problem type base (config: problems.base_uri)
 
     async def preconditions(self, ctx: RequestContext, names: Sequence[str]) -> Decision:
@@ -239,26 +254,137 @@ class GateEngine:
         key = {"session_id": req.session_id, "skill": skill, "gate": spec.name}
         found: Approval | None = await store.find(**key)
         digest = gctx.skill.digest if gctx.skill else None
+        cfg = self.approvals_config
+        now = time.time()
         if found is not None:
             stale = _stale_reason(found, digest)
             if found.state is ApprovalState.GRANTED and stale is None:
+                if found.effective_at is not None and found.effective_at > now:
+                    return _scheduled(found)
                 return GateResult.allow()
             if found.state is ApprovalState.GRANTED:
                 reason = f"{reason} ({stale}; a new approval is required)"
             elif found.state is ApprovalState.REJECTED:
-                note = f": {found.note}" if found.note else ""
-                return GateResult.deny(f"approval rejected by {found.decided_by}{note}")
+                return await self._rejected(store, found, key, now)
             elif found.state is ApprovalState.REQUESTED:
+                if not found.shared:
+                    return EngineGateResult(
+                        Verdict.PENDING,
+                        f"awaiting approval: {reason}",
+                        found.id,
+                        None,
+                        {"next_steps": [REVIEW_STEP], "shared": False},
+                    )
                 return GateResult.pending(f"awaiting approval: {reason}", found.id)
+        standing = None
+        if self.standing is not None:
+            standing = await self.standing.find_active(
+                requester=req.principal.subject, gate=spec.name, skill=skill, now=now
+            )
         created = await store.request(
             **key,
             reason=reason,
             requested_by=req.principal.subject,
             approvers=spec.approvers or self.default_approvers,
             skill_digest=digest,
-            expires_at=time.time() + self.approval_ttl_s,
+            expires_at=now + self.approval_ttl_s,
+            decision_deadline=now + cfg.decision_deadline_s,
+            supersedes=found.id
+            if found is not None and found.state is ApprovalState.EXPIRED
+            else None,
+            shared=standing is not None or cfg.summary_review == "optional",
         )
+        if standing is not None and created.state is ApprovalState.REQUESTED:
+            try:
+                await store.decide(
+                    created.id,
+                    granted=True,
+                    decided_by=standing.created_by,
+                    note=f"standing approval {standing.id}",
+                    expires_at=now + self.approval_ttl_s,
+                    via_standing=standing.id,
+                )
+                return GateResult.allow()
+            except ValueError:  # decided by someone else in the meantime: fall through
+                pass
+        if not created.shared:
+            return EngineGateResult(
+                Verdict.PENDING,
+                f"awaiting approval: {reason}",
+                created.id,
+                None,
+                {"next_steps": [REVIEW_STEP], "shared": False},
+            )
         return GateResult.pending(f"awaiting approval: {reason}", created.id)
+
+    async def _rejected(
+        self, store: ApprovalStore, found: Approval, key: dict[str, Any], now: float
+    ) -> GateResult:
+        """A rejection belongs to one approval: DENY, and say whether the requester may ask again
+        (never the model: it may only suggest it)."""
+        cfg = self.approvals_config
+        history = [
+            a
+            for a in await store.list_for_session(key["session_id"])
+            if a.skill == key["skill"] and a.gate == key["gate"]
+        ]
+        can, after, why = rerequest_status(
+            history,
+            now=now,
+            cooldown_s=cfg.rerequest_cooldown_s,
+            max_rerequests=cfg.max_rerequests,
+        )
+        note = f": {found.note}" if found.note else ""
+        if can:
+            step = (
+                "The requester can use 'Request again' on the rejected approval and add a "
+                "justification for the approvers; you may suggest this but cannot do it."
+            )
+        elif after is not None:
+            step = (
+                f"The requester can use 'Request again' after {_fmt(after)} (cooldown); you may "
+                "suggest this but cannot do it."
+            )
+        else:
+            step = f"This cannot be requested again: {why}. Ask an admin."
+        return EngineGateResult(
+            Verdict.DENY,
+            f"approval rejected by {found.decided_by}{note}",
+            None,
+            None,
+            {
+                "rejected": True,
+                "can_rerequest": can,
+                "rerequest_after": after,
+                "next_steps": [step],
+                "approval_id": found.id,
+            },
+        )
+
+
+REVIEW_STEP = "Review the summary and send it to approvers."
+
+
+def _fmt(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+
+
+def _scheduled(a: Approval) -> GateResult:
+    assert a.effective_at is not None
+    when = _fmt(a.effective_at)
+    return EngineGateResult(
+        Verdict.PENDING,
+        f"approved by {a.decided_by}; takes effect at {when}",
+        a.id,
+        PROBLEM_APPROVAL_SCHEDULED,
+        {
+            "effective_at": a.effective_at,
+            "next_steps": [
+                f"Approved by {a.decided_by} — takes effect at {when}; "
+                "the session continues automatically then."
+            ],
+        },
+    )
 
 
 def _stale_reason(a: Approval, current_digest: str | None) -> str | None:

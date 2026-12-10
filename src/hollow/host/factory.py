@@ -36,6 +36,8 @@ def build_host(
         default_approvers=config.rbac.default_approvers.to_policy(),
         approval_ttl_s=config.rbac.approval_ttl_s,
         base_uri=config.problems.base_uri,
+        standing=stores.standing,  # approvals v2: standing approvals auto-grant
+        approvals_config=config.approvals,  # deadlines, summary review, re-request limits
     )
     overrides: dict[str, Any] = dict(adapter_overrides)
     if os.environ.get("HOLLOW_MODEL") and "model" not in overrides:

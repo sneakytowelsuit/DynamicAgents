@@ -13,7 +13,7 @@ import httpx
 import pytest
 import uvicorn
 
-from hollow.core.config import HollowConfig
+from hollow.core.config import ApprovalsConfig, HollowConfig
 from hollow.core.gates import GateEngine, GateRegistry
 from hollow.core.types import ApproverPolicy, HollowEvent, Plan, Stage, Verdict
 from hollow.host import AgentHost
@@ -92,13 +92,23 @@ class Server:
 
 
 @pytest.fixture
-def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Server]:
+def approvals_cfg() -> dict:
+    """Override per test module/test to change `approvals:` config (e.g. cooldown 0)."""
+    return {"rerequest_cooldown_s": 0.0}
+
+
+@pytest.fixture
+def server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approvals_cfg: dict
+) -> Iterator[Server]:
     monkeypatch.setenv("AUTH_MODE", "dev")
     monkeypatch.setenv("HOLLOW_ALLOW_DEV_AUTH", "1")
     skills = tmp_path / "skills" / "deploy-prod"
     skills.mkdir(parents=True)
     (skills / "SKILL.md").write_text(SKILL)
-    config = HollowConfig(workspace_root=tmp_path / "ws")
+    config = HollowConfig(
+        workspace_root=tmp_path / "ws", approvals=ApprovalsConfig(**approvals_cfg)
+    )
     registry = GateRegistry()
     registry.gate(
         "release_ok",
@@ -111,12 +121,14 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Server]:
         registry,
         stores.approvals,
         default_approvers=config.rbac.default_approvers.to_policy(),
+        standing=stores.standing,
+        approvals_config=config.approvals,
     )
     adapter = FakeAdapter(engine)
     host = AgentHost(
         config, stores, engine, None, adapter, sources=[LocalSkillSource(tmp_path / "skills")]
     )
-    app = create_app(host=host, outbox_poll_s=0.05)
+    app = create_app(host=host, outbox_poll_s=0.05, sweep_interval_s=0.1)
     srv = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="on")
     )

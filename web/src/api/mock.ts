@@ -2,12 +2,18 @@ import type {
   Api,
   Approval,
   ApprovalState,
+  DecisionOptions,
   EventType,
   HollowEventEnvelope,
   Me,
+  Notification,
   PolicyInput,
+  ReminderResult,
   SessionDetail,
   SessionSummary,
+  StandingApproval,
+  StandingInput,
+  StandingScope,
   StreamHandlers,
 } from './types'
 import { ApiError } from './types'
@@ -40,7 +46,11 @@ export class MockApi implements Api {
       requested_by: 'bob',
       state: 'requested',
       session_title: "Bob's release",
-      prompt_excerpt: 'Deploy build 1423 to production',
+      summary: 'Requests to deploy a build to production.',
+      summary_source: 'model',
+      shared: true,
+      released: true,
+      decision_deadline: Date.now() / 1000 + 6 * 86400,
       can_decide: true,
       why: null,
     })
@@ -93,7 +103,9 @@ export class MockApi implements Api {
       const ap: Approval = {
         id: `ap${Date.now()}`, session_id: s.id, skill: 'deploy-prod', gate: 'change_window',
         reason: 'Needs approval from manager (roles: release-manager; min level: manager)',
-        requested_by: ME.name ?? ME.subject, state: 'requested', session_title: s.title, prompt_excerpt: prompt.slice(0, 120),
+        requested_by: ME.name ?? ME.subject, state: 'requested', session_title: s.title,
+        summary: 'Requests use of the deploy-prod skill (gate change_window).', summary_source: 'template',
+        shared: false, needs_review: true, summary_editable: true, decision_deadline: Date.now() / 1000 + 6 * 86400,
         can_decide: false, why: 'Self-approval is not allowed',
       }
       this.approvals.push(ap)
@@ -117,7 +129,7 @@ export class MockApi implements Api {
 
   listApprovals = async (state?: ApprovalState) => this.approvals.filter((a) => !state || a.state === state)
 
-  decide = async (id: string, granted: boolean, note?: string) => {
+  decide = async (id: string, granted: boolean, note?: string, opts?: DecisionOptions) => {
     const a = this.approvals.find((x) => x.id === id)
     if (!a) throw new ApiError(404, 'approval not found')
     if (a.state !== 'requested') throw new ApiError(409, 'already decided')
@@ -125,9 +137,86 @@ export class MockApi implements Api {
     a.state = granted ? 'granted' : 'rejected'
     a.decided_by = ME.name
     a.note = note ?? null
+    if (granted && opts?.effective_at) {
+      a.effective_at = opts.effective_at
+      a.scheduled = opts.effective_at > Date.now() / 1000
+    }
     const s = this.sessions.get(a.session_id)
     if (s) this.emit(s, 'approval_decided', '', { approval_id: a.id, skill: a.skill, granted, decided_by: ME.name, note: note ?? null })
     return a
+  }
+
+  sessionApprovals = async (sessionId: string) => this.approvals.filter((a) => a.session_id === sessionId)
+
+  private find(id: string) {
+    const a = this.approvals.find((x) => x.id === id)
+    if (!a) throw new ApiError(404, 'approval not found')
+    return a
+  }
+
+  rerequest = async (id: string, justification?: string) => {
+    const old = this.find(id)
+    if (old.state !== 'rejected' && old.state !== 'expired') throw new ApiError(409, 'only a rejected or expired approval can be requested again')
+    const a: Approval = {
+      ...old, id: `ap${Date.now()}`, state: 'requested', supersedes: old.id, justification: justification ?? null,
+      shared: false, needs_review: true, can_decide: false, rerequest: null,
+      chain: [...(old.chain ?? []), { id: old.id, state: old.state, decided_by: old.decided_by, note: old.note }],
+    }
+    old.rerequest = { can: false, after: null, reason: 'this approval was already requested again', cooldown_s: 300, max: 3, used: 1 }
+    this.approvals.push(a)
+    return a
+  }
+
+  updateSummary = async (id: string, summary: string | undefined, share: boolean) => {
+    const a = this.find(id)
+    if (a.state !== 'requested') throw new ApiError(409, 'already decided')
+    if (summary !== undefined) { a.summary = summary; a.summary_source = 'requester' }
+    a.shared = share
+    a.needs_review = !share
+    return a
+  }
+
+  setReminder = async (id: string, remindAt: number): Promise<ReminderResult> => {
+    const a = this.find(id)
+    a.my_reminder_at = remindAt
+    const dl = a.decision_deadline ?? null
+    const warning = dl !== null && remindAt > dl
+      ? { code: 'reminder-after-deadline', message: 'Your reminder is after this request\'s decision deadline.', decision_deadline: dl, suggested_deadline: remindAt + 3600, max_deadline: dl * 2 }
+      : null
+    return { approval_id: id, remind_at: remindAt, decision_deadline: dl, warning }
+  }
+
+  extendDeadline = async (id: string, deadline: number) => {
+    const a = this.find(id)
+    a.decision_deadline = deadline
+    return a
+  }
+
+  listNotifications = async (): Promise<Notification[]> => []
+  clearNotifications = async () => ({ cleared: 0 })
+
+  private standing: StandingApproval[] = []
+  listStanding = async (_scope?: StandingScope) => {
+    void _scope
+    return this.standing.filter((s) => s.active)
+  }
+  createStanding = async (input: StandingInput) => {
+    const now = Date.now() / 1000
+    const s: StandingApproval = {
+      id: `st${Date.now()}`, requester: input.requester, gate: input.gate, skill: input.skill ?? null,
+      created_by: ME.subject, created_by_name: ME.name, starts_at: now, ends_at: now + input.duration_s,
+      note: input.note ?? null, revoked_at: null, revoked_by: null, active: true,
+    }
+    this.standing.push(s)
+    return s
+  }
+  revokeStanding = async (id: string) => {
+    const s = this.standing.find((x) => x.id === id)
+    if (!s) throw new ApiError(404, 'not found')
+    s.active = false
+    s.revoked_at = Date.now() / 1000
+    s.revoked_by = ME.subject
+    return s
   }
 
   async stream(sessionId: string, lastEventId: number | null, h: StreamHandlers, signal: AbortSignal) {

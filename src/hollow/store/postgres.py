@@ -20,7 +20,7 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import asyncpg
 
@@ -33,6 +33,7 @@ from hollow.core.types import (
     IdentityMode,
     OutboxMessage,
     SessionRecord,
+    StandingApproval,
     StoredEvent,
 )
 from hollow.store._codec import (
@@ -230,6 +231,14 @@ def _approval(r: asyncpg.Record) -> Approval:
         skill_digest=r["skill_digest"],
         created_at=r["created_at"],
         expires_at=r["expires_at"],
+        decision_deadline=r["decision_deadline"],
+        effective_at=r["effective_at"],
+        supersedes=r["supersedes"],
+        justification=r["justification"],
+        via_standing=r["via_standing"],
+        summary=r["summary"],
+        summary_source=r["summary_source"],
+        shared=r["shared"],
     )
 
 
@@ -240,13 +249,18 @@ async def decide_in(
     granted: bool,
     decided_by: str,
     note: str | None,
+    effective_at: float | None = None,
+    expires_at: float | None = None,
+    via_standing: str | None = None,
 ) -> Approval:
     """The decide statement on a caller-supplied connection, so it can share a transaction
     with an outbox insert (see PostgresStores.decide_and_enqueue)."""
     row = await conn.fetchrow(
-        "UPDATE approvals SET state = $2, decided_by = $3, note = $4, decided_at = $5"
+        "UPDATE approvals SET state = $2, decided_by = $3, note = $4, decided_at = $5,"
+        " effective_at = $6, expires_at = coalesce($7, expires_at), via_standing = $8"
         " WHERE id = $1 AND state = 'requested' RETURNING *",
         approval_id, "granted" if granted else "rejected", decided_by, note, time.time(),
+        effective_at, expires_at, via_standing,
     )  # fmt: skip
     if row is not None:
         return _approval(row)
@@ -271,17 +285,26 @@ class PostgresApprovalStore:
         approvers: ApproverPolicy | None = None,
         skill_digest: str | None = None,
         expires_at: float | None = None,
+        decision_deadline: float | None = None,
+        supersedes: str | None = None,
+        justification: str | None = None,
+        summary: str | None = None,
+        summary_source: Literal["model", "requester", "template"] | None = None,
+        shared: bool = True,
     ) -> Approval:
         # The partial unique index approvals_one_open_idx enforces "one open request per
         # (session, skill, gate)"; ON CONFLICT DO NOTHING + re-select makes this idempotent.
         for _ in range(5):
             await self._pool.execute(
                 "INSERT INTO approvals (id, session_id, skill, gate, reason, requested_by,"
-                " approvers, skill_digest, created_at, expires_at)"
-                " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING",
+                " approvers, skill_digest, created_at, expires_at, decision_deadline,"
+                " supersedes, justification, summary, summary_source, shared)"
+                " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)"
+                " ON CONFLICT DO NOTHING",
                 uuid.uuid4().hex, session_id, skill, gate, reason, requested_by,
                 approvers_to_json(approvers or ApproverPolicy()), skill_digest, time.time(),
-                expires_at,
+                expires_at, decision_deadline, supersedes, justification, summary,
+                summary_source, shared,
             )  # fmt: skip
             row = await self._pool.fetchrow(
                 "SELECT * FROM approvals WHERE session_id = $1 AND skill IS NOT DISTINCT FROM $2"
@@ -304,12 +327,82 @@ class PostgresApprovalStore:
         return _approval(r) if r else None
 
     async def decide(
-        self, approval_id: str, *, granted: bool, decided_by: str, note: str | None = None
+        self,
+        approval_id: str,
+        *,
+        granted: bool,
+        decided_by: str,
+        note: str | None = None,
+        effective_at: float | None = None,
+        expires_at: float | None = None,
+        via_standing: str | None = None,
     ) -> Approval:
         async with self._pool.acquire() as conn:
             return await decide_in(
-                conn, approval_id, granted=granted, decided_by=decided_by, note=note
-            )
+                conn, approval_id, granted=granted, decided_by=decided_by, note=note,
+                effective_at=effective_at, expires_at=expires_at, via_standing=via_standing,
+            )  # fmt: skip
+
+    async def _requested_or_raise(self, approval_id: str, row: asyncpg.Record | None) -> Approval:
+        if row is not None:
+            return _approval(row)
+        current = await self._pool.fetchval(
+            "SELECT state FROM approvals WHERE id = $1", approval_id
+        )
+        if current is None:
+            raise KeyError(f"unknown approval {approval_id!r}")
+        raise ValueError(f"approval {approval_id} already {current}")
+
+    async def update_summary(
+        self,
+        approval_id: str,
+        *,
+        summary: str,
+        source: Literal["model", "requester", "template"],
+        shared: bool,
+    ) -> Approval:
+        row = await self._pool.fetchrow(
+            "UPDATE approvals SET summary = $2, summary_source = $3, shared = $4"
+            " WHERE id = $1 AND state = 'requested' RETURNING *",
+            approval_id, summary, source, shared,
+        )  # fmt: skip
+        return await self._requested_or_raise(approval_id, row)
+
+    async def extend_deadline(self, approval_id: str, *, deadline: float, by: str) -> Approval:
+        row = await self._pool.fetchrow(
+            "UPDATE approvals SET decision_deadline = $2, deadline_extended_by = $3"
+            " WHERE id = $1 AND state = 'requested'"
+            " AND (coalesce(decision_deadline, expires_at) IS NULL"
+            "      OR $2 > coalesce(decision_deadline, expires_at)) RETURNING *",
+            approval_id, deadline, by,
+        )  # fmt: skip
+        if row is None:
+            cur = await self.get(approval_id)
+            if cur is not None and cur.state is ApprovalState.REQUESTED:
+                raise ValueError("the new deadline must be later than the current one")
+        return await self._requested_or_raise(approval_id, row)
+
+    async def set_reminder(self, approval_id: str, *, approver: str, remind_at: float) -> None:
+        if await self._pool.fetchval("SELECT 1 FROM approvals WHERE id = $1", approval_id) is None:
+            raise KeyError(f"unknown approval {approval_id!r}")
+        await self._pool.execute(
+            "INSERT INTO approval_reminders (approval_id, approver, remind_at) VALUES ($1,$2,$3)"
+            " ON CONFLICT (approval_id, approver) DO UPDATE SET remind_at = EXCLUDED.remind_at",
+            approval_id, approver, remind_at,
+        )  # fmt: skip
+
+    async def due_reminders(self, now: float) -> Sequence[tuple[str, str, float]]:
+        rows = await self._pool.fetch(
+            "DELETE FROM approval_reminders WHERE remind_at <= $1"
+            " RETURNING approval_id, approver, remind_at", now,
+        )  # fmt: skip
+        return sorted(((r[0], r[1], r[2]) for r in rows), key=lambda r: r[2])
+
+    async def list_reminders(self, approver: str) -> dict[str, float]:
+        rows = await self._pool.fetch(
+            "SELECT approval_id, remind_at FROM approval_reminders WHERE approver = $1", approver
+        )
+        return {r[0]: r[1] for r in rows}
 
     async def list_for_session(self, session_id: str) -> Sequence[Approval]:
         rows = await self._pool.fetch(
@@ -326,8 +419,9 @@ class PostgresApprovalStore:
     async def expire_due(self, now: float) -> Sequence[Approval]:
         rows = await self._pool.fetch(
             "UPDATE approvals SET state = 'expired', decided_at = $1"
-            " WHERE state = 'requested' AND expires_at IS NOT NULL AND expires_at <= $1"
-            " RETURNING *", now,
+            " WHERE state = 'requested'"
+            " AND coalesce(decision_deadline, expires_at) IS NOT NULL"
+            " AND coalesce(decision_deadline, expires_at) <= $1 RETURNING *", now,
         )  # fmt: skip
         return sorted((_approval(r) for r in rows), key=lambda a: a.created_at or 0.0)
 
@@ -410,13 +504,22 @@ class PostgresSessionLease:
 
 
 async def enqueue_in(
-    conn: asyncpg.Connection, topic: str, key: str, payload: Mapping[str, Any], dedupe_key: str
+    conn: asyncpg.Connection,
+    topic: str,
+    key: str,
+    payload: Mapping[str, Any],
+    dedupe_key: str,
+    not_before: float | None = None,
 ) -> None:
     dumps(payload)  # fail with a plain TypeError (like the memory outbox), not asyncpg's DataError
+    # visible_at gates claim(): a delayed message is simply invisible until not_before.
     await conn.execute(
-        "INSERT INTO outbox (id, topic, key, payload, dedupe_key) VALUES ($1,$2,$3,$4,$5)"
+        "INSERT INTO outbox (id, topic, key, payload, dedupe_key, not_before, visible_at)"
+        " VALUES ($1,$2,$3,$4,$5,$6::double precision,"
+        " CASE WHEN $6::double precision IS NULL THEN now()"
+        "      ELSE to_timestamp($6::double precision) END)"
         " ON CONFLICT (dedupe_key) DO NOTHING",
-        uuid.uuid4().hex, topic, key, dict(payload), dedupe_key,
+        uuid.uuid4().hex, topic, key, dict(payload), dedupe_key, not_before,
     )  # fmt: skip
 
 
@@ -427,10 +530,16 @@ class PostgresOutbox:
         self._pool = pool
 
     async def enqueue(
-        self, topic: str, key: str, payload: Mapping[str, Any], *, dedupe_key: str
+        self,
+        topic: str,
+        key: str,
+        payload: Mapping[str, Any],
+        *,
+        dedupe_key: str,
+        not_before: float | None = None,
     ) -> None:
         async with self._pool.acquire() as conn:
-            await enqueue_in(conn, topic, key, payload, dedupe_key)
+            await enqueue_in(conn, topic, key, payload, dedupe_key, not_before)
 
     async def claim(self, topic: str, limit: int, lease_s: float) -> Sequence[OutboxMessage]:
         # FOR UPDATE SKIP LOCKED: concurrent claimers skip rows another claimer has locked
@@ -528,3 +637,69 @@ class PostgresAuditLog:
             session_id, requester, since, limit,
         )  # fmt: skip
         return [self._record(r) for r in reversed(rows)]
+
+
+# --------------------------------------------------------------------------- standing approvals
+
+
+def _standing(r: asyncpg.Record) -> StandingApproval:
+    return StandingApproval(
+        id=r["id"], requester=r["requester"], gate=r["gate"], skill=r["skill"],
+        created_by=r["created_by"], starts_at=r["starts_at"], ends_at=r["ends_at"],
+        note=r["note"], revoked_at=r["revoked_at"], revoked_by=r["revoked_by"],
+    )  # fmt: skip
+
+
+class PostgresStandingApprovalStore:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+
+    async def create(self, standing: StandingApproval) -> StandingApproval:
+        await self._pool.execute(
+            "INSERT INTO standing_approvals (id, requester, gate, skill, created_by, starts_at,"
+            " ends_at, note, revoked_at, revoked_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"
+            " ON CONFLICT (id) DO NOTHING",
+            standing.id, standing.requester, standing.gate, standing.skill, standing.created_by,
+            standing.starts_at, standing.ends_at, standing.note, standing.revoked_at,
+            standing.revoked_by,
+        )  # fmt: skip
+        got = await self.get(standing.id)
+        assert got is not None
+        return got
+
+    async def get(self, standing_id: str) -> StandingApproval | None:
+        r = await self._pool.fetchrow("SELECT * FROM standing_approvals WHERE id = $1", standing_id)
+        return _standing(r) if r else None
+
+    async def find_active(
+        self, *, requester: str, gate: str, skill: str | None, now: float
+    ) -> StandingApproval | None:
+        r = await self._pool.fetchrow(
+            "SELECT * FROM standing_approvals WHERE requester = $1 AND gate = $2"
+            " AND revoked_at IS NULL AND starts_at <= $4 AND $4 < ends_at"
+            " AND (skill IS NULL OR skill = $3)"
+            " ORDER BY (skill IS NULL), ends_at DESC, ord LIMIT 1",
+            requester, gate, skill, now,
+        )  # fmt: skip
+        return _standing(r) if r else None
+
+    async def list(
+        self, *, created_by: str | None = None, active_at: float | None = None
+    ) -> Sequence[StandingApproval]:
+        rows = await self._pool.fetch(
+            "SELECT * FROM standing_approvals WHERE ($1::text IS NULL OR created_by = $1)"
+            " AND ($2::double precision IS NULL OR (revoked_at IS NULL AND starts_at <= $2"
+            "      AND $2 < ends_at)) ORDER BY ord",
+            created_by, active_at,
+        )  # fmt: skip
+        return [_standing(r) for r in rows]
+
+    async def revoke(self, standing_id: str, *, by: str, at: float) -> StandingApproval:
+        await self._pool.execute(
+            "UPDATE standing_approvals SET revoked_at = $2, revoked_by = $3"
+            " WHERE id = $1 AND revoked_at IS NULL", standing_id, at, by,
+        )  # fmt: skip
+        got = await self.get(standing_id)
+        if got is None:
+            raise KeyError(f"unknown standing approval {standing_id!r}")
+        return got

@@ -35,6 +35,9 @@ export type ChatItem =
       decidedBy: string | null
       note: string | null
       skill: string | null
+      /** a grant that takes effect later (epoch seconds) */
+      effectiveAt: number | null
+      expired: boolean
     }
   | { kind: 'halted'; id: string; requestId: string; reasons: string[]; problems: Problem[] }
   | { kind: 'error'; id: string; requestId: string; message: string }
@@ -191,6 +194,8 @@ function applyEvent(state: ChatState, ev: HollowEventEnvelope): ChatState {
           decidedBy: str(d.decided_by_name ?? d.decided_by),
           note: str(d.note),
           skill: str(d.skill),
+          effectiveAt: typeof d.effective_at === 'number' ? d.effective_at : null,
+          expired: state2 === 'expired',
         },
       ]
       break

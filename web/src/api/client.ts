@@ -7,6 +7,12 @@ import {
   type Api,
   type Approval,
   type ApprovalState,
+  type DecisionOptions,
+  type Notification,
+  type ReminderResult,
+  type StandingApproval,
+  type StandingInput,
+  type StandingScope,
   type Me,
   type PolicyInput,
   type SessionDetail,
@@ -81,11 +87,34 @@ export class HttpApi implements Api {
     )
   listApprovals = (state?: ApprovalState) =>
     this.request<Approval[]>('GET', `/api/approvals${state ? `?state=${state}` : ''}`)
-  decide = (id: string, granted: boolean, note?: string) =>
+  decide = (id: string, granted: boolean, note?: string, opts?: DecisionOptions) =>
     this.request<Approval>('POST', `/api/approvals/${encodeURIComponent(id)}/decision`, {
       granted,
       ...(note ? { note } : {}),
+      ...(opts ?? {}),
     })
+  sessionApprovals = (sessionId: string) =>
+    this.request<Approval[]>('GET', `/api/sessions/${encodeURIComponent(sessionId)}/approvals`)
+  rerequest = (id: string, justification?: string) =>
+    this.request<Approval>('POST', `/api/approvals/${encodeURIComponent(id)}/rerequest`, {
+      ...(justification ? { justification } : {}),
+    })
+  updateSummary = (id: string, summary: string | undefined, share: boolean) =>
+    this.request<Approval>('PATCH', `/api/approvals/${encodeURIComponent(id)}/summary`, {
+      ...(summary !== undefined ? { summary } : {}),
+      share,
+    })
+  setReminder = (id: string, remindAt: number) =>
+    this.request<ReminderResult>('POST', `/api/approvals/${encodeURIComponent(id)}/reminder`, { remind_at: remindAt })
+  extendDeadline = (id: string, deadline: number) =>
+    this.request<Approval>('POST', `/api/approvals/${encodeURIComponent(id)}/extend`, { deadline })
+  listNotifications = () => this.request<Notification[]>('GET', '/api/notifications')
+  clearNotifications = () => this.request<{ cleared: number }>('DELETE', '/api/notifications')
+  listStanding = (scope: StandingScope = 'mine') =>
+    this.request<StandingApproval[]>('GET', `/api/standing-approvals?scope=${scope}`)
+  createStanding = (input: StandingInput) => this.request<StandingApproval>('POST', '/api/standing-approvals', input)
+  revokeStanding = (id: string) =>
+    this.request<StandingApproval>('DELETE', `/api/standing-approvals/${encodeURIComponent(id)}`)
 
   stream(sessionId: string, lastEventId: number | null, handlers: StreamHandlers, signal: AbortSignal) {
     return runStream({

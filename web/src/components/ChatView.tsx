@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState, type FormEvent } from 'react'
-import { ApiError, ProblemError, type Api, type PolicyInput, type StreamStatus } from '../api/types'
+import { ApiError, ProblemError, type Api, type Approval, type PolicyInput, type StreamStatus } from '../api/types'
+import { config } from '../config'
+import { RequesterCard } from './RequesterCard'
 import { chatReducer, initialChatState } from '../state/reducer'
 import { ChatRow } from './Cards'
 import { toastError, useToast } from './Toasts'
@@ -21,6 +23,7 @@ export function ChatView({ api, sessionId }: { api: Api; sessionId: string }) {
   const [allow, setAllow] = useState('')
   const [deny, setDeny] = useState('')
   const [policyError, setPolicyError] = useState<string | null>(null)
+  const [mine, setMine] = useState<Approval[]>([])
   const toast = useToast()
   const bottom = useRef<HTMLDivElement>(null)
 
@@ -44,6 +47,31 @@ export function ChatView({ api, sessionId }: { api: Api; sessionId: string }) {
     })()
     return () => ctl.abort()
   }, [api, sessionId])
+
+  // The requester's own approvals: review & send, request again, scheduled grants.
+  const loadMine = useCallback(async () => {
+    try {
+      setMine(await api.sessionApprovals(sessionId))
+    } catch {
+      /* transient; the next poll retries */
+    }
+  }, [api, sessionId])
+  const approvalEvents = state.items.filter((i) => i.kind === 'approval_requested' || i.kind === 'approval_decided').length
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void loadMine()
+  }, [loadMine, approvalEvents])
+  useEffect(() => {
+    const t = setInterval(() => void loadMine(), config.approvalsPollMs)
+    return () => clearInterval(t)
+  }, [loadMine])
+  // newest approval per (skill, gate) chain that still needs the requester
+  const actionable = mine.filter(
+    (a) =>
+      a.state === 'requested' ||
+      (a.state === 'granted' && a.scheduled === true) ||
+      ((a.state === 'rejected' || a.state === 'expired') && a.rerequest?.reason !== 'this approval was already requested again'),
+  )
 
   useEffect(() => {
     bottom.current?.scrollIntoView?.({ block: 'end' })
@@ -98,6 +126,11 @@ export function ChatView({ api, sessionId }: { api: Api; sessionId: string }) {
         {!loading && !loadError && state.items.length === 0 && <p className="muted pad">No messages yet. Say something to start.</p>}
         {state.items.map((it) => <ChatRow key={it.id} item={it} />)}
         {running && <div className="muted small pad" role="status">Agent is working…</div>}
+        {actionable.length > 0 && (
+          <ul className="cards" aria-label="Your approvals">
+            {actionable.map((a) => <RequesterCard key={a.id} a={a} api={api} onChanged={() => void loadMine()} />)}
+          </ul>
+        )}
         <div ref={bottom} />
       </div>
       {status === 'reconnecting' && <div className="banner warn" role="status">Connection lost. Reconnecting…</div>}

@@ -107,19 +107,29 @@ def test_sse_replay_with_last_event_id(server: Server):
     assert live[0]["seq"] == n + 1 and live[0]["type"] == "user_prompt"
 
 
-def pending_approval(c, sid):
+def pending_approval(c, sid, share=True):
     say(c, sid, "please deploy")
     wait_for(lambda: "done" in types(c, sid))
     (a,) = c.get(f"/api/sessions/{sid}/approvals").json()
     assert a["state"] == "requested"
+    if share:  # summary_review: required, so the requester releases it to approvers
+        r = c.patch(f"/api/approvals/{a['id']}/summary", json={"share": True})
+        assert r.status_code == 200, r.text
+        a = r.json()
     return a
 
 
 def test_approval_rules_and_auto_resume(server: Server):
     alice = server.client("alice", "user")
     sid = new_session(alice, "Ship it")
-    a = pending_approval(alice, sid)
+    a = pending_approval(alice, sid, share=False)
     aid = a["id"]
+    assert a["needs_review"] is True and a["summary"]
+    dave0 = server.client("dave", "director")
+    assert dave0.get("/api/approvals").json() == []  # unreviewed: invisible to approvers
+    assert dave0.post(f"/api/approvals/{aid}/decision", json={"granted": True}).status_code == 404
+    r = alice.patch(f"/api/approvals/{aid}/summary", json={"share": True})
+    a = r.json()
 
     # requester sees it but cannot decide it themselves
     assert a["can_decide"] is False and "self-approval" in a["why"]
@@ -137,8 +147,8 @@ def test_approval_rules_and_auto_resume(server: Server):
     assert [x["id"] for x in alice.get("/api/approvals").json()] == [aid]
     dave = server.client("dave", "director")
     (item,) = dave.get("/api/approvals?state=requested").json()
-    assert item["can_decide"] is True and item["session_title"] == "Ship it"
-    assert item["prompt_excerpt"] == "please deploy"
+    assert item["can_decide"] is True and "session_title" not in item
+    assert "prompt_excerpt" not in item and "please deploy" not in json.dumps(item)
 
     n = len(events(alice, sid))
     r = dave.post(f"/api/approvals/{aid}/decision", json={"granted": True, "note": "ok"})

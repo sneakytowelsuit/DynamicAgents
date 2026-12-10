@@ -166,6 +166,20 @@ class HookLogic:
             )
         prob = decision.problem()
         head = P.model_headline(prob) if prob else f"BLOCKED (cannot be approved): {reasons}."
+        if prob is not None and prob.extensions.get("can_rerequest") is not None:
+            # A REJECTED approval (approvals v2): the user may ask again via the UI.
+            can = bool(prob.extensions.get("can_rerequest"))
+            advice = (
+                "You may suggest they use 'Request again' (optionally with a justification)."
+                if can
+                else "Re-requesting isn't available right now (cooldown or limit reached)."
+            )
+            return pre_decision(
+                False,
+                f"{head} Skill '{skill.name}' was rejected by an approver. Tell the user, "
+                f"and do not retry it yourself. {advice}" + _NO_BYPASS,
+                prob,
+            )
         return pre_decision(
             False,
             f"{head} Skill '{skill.name}' was denied by a gate. Tell the user it was blocked "

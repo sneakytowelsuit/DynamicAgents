@@ -23,9 +23,14 @@ async def decide_and_enqueue(
     hierarchy: RoleHierarchy,
     note: str | None = None,
     enqueue: bool = True,
+    effective_at: float | None = None,
+    expires_at: float | None = None,
 ) -> Approval:
     """Authorized decision plus a `resume` outbox message for the owning session. Raises
     KeyError / rbac.ApprovalForbidden / ValueError as `rbac.decide` does.
+
+    `effective_at` (a grant that takes effect later) delays the resume message to that time
+    (outbox `not_before`); `expires_at` is when the grant stops counting.
 
     The decision and the outbox row are one transaction (`Stores.decide_and_enqueue`)."""
     approval = await stores.approvals.get(approval_id)
@@ -50,7 +55,15 @@ async def decide_and_enqueue(
             key=approval.session_id,
             payload=payload,
             dedupe_key=f"approval:{approval_id}",
+            effective_at=effective_at,
+            expires_at=expires_at,
+            not_before=effective_at if granted and effective_at else None,
         )
     return await stores.approvals.decide(
-        approval_id, granted=granted, decided_by=principal.subject, note=note
+        approval_id,
+        granted=granted,
+        decided_by=principal.subject,
+        note=note,
+        effective_at=effective_at,
+        expires_at=expires_at,
     )

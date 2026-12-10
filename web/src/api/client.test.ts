@@ -35,3 +35,45 @@ describe('HttpApi errors', () => {
     expect(err.problem.status).toBe(404)
   })
 })
+
+describe('HttpApi approvals v2', () => {
+  const calls: { url: string; method: string; body: unknown }[] = []
+  const rec = new HttpApi(tokens, {
+    fetchImpl: (async (url: string, init: RequestInit) => {
+      calls.push({ url, method: init.method ?? 'GET', body: init.body ? JSON.parse(String(init.body)) : undefined })
+      return new Response('{}', { status: 200 })
+    }) as unknown as typeof fetch,
+  })
+
+  it('maps each call to its endpoint and body', async () => {
+    await rec.decide('a1', true, 'ok', { effective_at: 100, auto_approve_s: 3600 })
+    await rec.rerequest('a1', 'urgent')
+    await rec.updateSummary('a1', 'S', true)
+    await rec.updateSummary('a1', undefined, false)
+    await rec.setReminder('a1', 5)
+    await rec.extendDeadline('a1', 9)
+    await rec.listNotifications()
+    await rec.clearNotifications()
+    await rec.listStanding('covering')
+    await rec.createStanding({ requester: 'bob', gate: 'g', duration_s: 60 })
+    await rec.revokeStanding('s 1')
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      'POST /api/approvals/a1/decision',
+      'POST /api/approvals/a1/rerequest',
+      'PATCH /api/approvals/a1/summary',
+      'PATCH /api/approvals/a1/summary',
+      'POST /api/approvals/a1/reminder',
+      'POST /api/approvals/a1/extend',
+      'GET /api/notifications',
+      'DELETE /api/notifications',
+      'GET /api/standing-approvals?scope=covering',
+      'POST /api/standing-approvals',
+      'DELETE /api/standing-approvals/s%201',
+    ])
+    expect(calls[0]?.body).toEqual({ granted: true, note: 'ok', effective_at: 100, auto_approve_s: 3600 })
+    expect(calls[1]?.body).toEqual({ justification: 'urgent' })
+    expect(calls[2]?.body).toEqual({ summary: 'S', share: true })
+    expect(calls[3]?.body).toEqual({ share: false })
+    expect(calls[4]?.body).toEqual({ remind_at: 5 })
+  })
+})

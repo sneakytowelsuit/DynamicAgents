@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from hollow.core import rbac
+from hollow.core.config import ApprovalsConfig
 from hollow.core.types import (
     ApprovalState,
     ApproverPolicy,
@@ -142,7 +143,13 @@ async def test_approval_outbox_resumes_as_owner_without_user_token(env):
     assert adapter.runs[0]["extra"]["user_token"] == "tok-alice"
     (a,) = await env.stores.approvals.list_for_session("s1")
 
-    cp = ControlPlane(env.stores, LocalRuntimeClient(host), env.config.rbac.hierarchy())
+    cp = ControlPlane(
+        env.stores,
+        LocalRuntimeClient(host),
+        env.config.rbac.hierarchy(),
+        approvals_config=ApprovalsConfig(summary_review="optional"),
+    )
+    await cp.ensure_summaries()  # approvers only see approvals that have a released summary
     out = await cp.decide(DAVE, a.id, True, "lgtm")
     assert out["state"] == "granted"
     assert [m["topic"] for m in await pending_outbox(env.stores)] == ["resume"]
@@ -175,7 +182,13 @@ async def test_outbox_retries_when_session_busy(env):
     host, adapter = env.host()
     await host.invoke(msg("s1", "load gated", "r1"))
     (a,) = await env.stores.approvals.list_for_session("s1")
-    cp = ControlPlane(env.stores, LocalRuntimeClient(host), env.config.rbac.hierarchy())
+    cp = ControlPlane(
+        env.stores,
+        LocalRuntimeClient(host),
+        env.config.rbac.hierarchy(),
+        approvals_config=ApprovalsConfig(summary_review="optional"),
+    )
+    await cp.ensure_summaries()
     await cp.decide(DAVE, a.id, True, None)
     await host.submit(msg("s1", "slow", "r2"))  # session busy
     worker = OutboxWorker(env.stores, LocalRuntimeClient(host), max_backoff_s=0.01)
