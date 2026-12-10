@@ -19,6 +19,27 @@ from hollow.core.types import (
     RoleHierarchy,
 )
 
+ROLE_PREFIX = "role:"
+
+
+def recipients_of(principal: Principal, hierarchy: RoleHierarchy) -> frozenset[str]:
+    """Every notification recipient address this principal answers to: their own subject, and
+    `role:<r>` for each role they hold after level expansion (so `role:manager` also reaches
+    directors and admins)."""
+    return frozenset({principal.subject}) | {
+        ROLE_PREFIX + r for r in hierarchy.expand(principal.roles)
+    }
+
+
+def policy_recipients(policy: ApproverPolicy) -> list[str]:
+    """The role addresses that reach exactly the principals `policy` lets decide (ignoring
+    `allow_self`): one per role, plus `role:<min_level>`, which level expansion extends to every
+    higher level. Sorted, without duplicates."""
+    names = set(policy.roles)
+    if policy.min_level:
+        names.add(policy.min_level)
+    return [ROLE_PREFIX + n for n in sorted(names)]
+
 
 class ApprovalForbidden(PermissionError):
     """The principal may not decide this approval. `str(e)` is a user-presentable reason."""

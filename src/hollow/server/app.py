@@ -52,6 +52,7 @@ from hollow.server.sessions import (
     envelope,
     public,
 )
+from hollow.sources.factory import mcp_source_names, review_source_names
 from hollow.summarize import build_summarizer
 
 log = logging.getLogger(__name__)
@@ -158,6 +159,9 @@ def create_app(
             summarizer=build_summarizer(cfg.approvals.summarizer),
             default_approvers=default_approvers,
             gate_approvers=gate_approvers,
+            review_sources=(
+                review_source_names(host.runtime.sources) if host else mcp_source_names(cfg)
+            ),
         )
 
     async def setup() -> None:

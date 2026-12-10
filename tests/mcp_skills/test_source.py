@@ -354,3 +354,26 @@ async def test_reviewers_policy_comes_from_the_source_config(remote, stores) -> 
     await src.list_skills()
     (rev,) = await reviews(stores, ApprovalState.REQUESTED)
     assert rev.approvers == pol
+
+
+async def test_review_notifies_each_policy_recipient_once_and_resolves_on_reconcile(
+    remote, stores
+) -> None:
+    pol = ApproverPolicy(roles=frozenset({"skill-reviewer"}), min_level="manager")
+    src = make_source(remote, stores, reviewers=pol)
+    await src.list_skills()
+    await src.refresh()  # again: dedupe
+    (rev,) = await reviews(stores, ApprovalState.REQUESTED)
+    both = {"role:skill-reviewer", "role:manager"}
+    got = await stores.notifications.list("x", both)
+    assert {n.recipient for n in got} == both and len(got) == 2
+    assert {n.dedupe_key for n in got} == {f"review:{rev.id}:{r}" for r in both}
+    n = got[0]
+    assert n.type == "skill_update" and n.approval_id == rev.id
+    assert n.data["source"] == "mcp:skills" and n.data["skill"] == "text-stats"
+    assert n.data["to_digest"] == rev.skill_digest[:12] and n.data["from_digest"] is None
+    assert "script" in n.data["summary"]
+    # decided outside ControlPlane (approval store only): the next refresh resolves them
+    await stores.approvals.decide(rev.id, granted=True, decided_by="root")
+    await src.refresh()
+    assert await stores.notifications.list("x", both) == []

@@ -241,7 +241,9 @@ class AgentHost:
                 # shown to the user's next turn (resolved); otherwise it is still pending.
                 old = [
                     x
-                    for x in await store.list(rec.owner.subject, include_resolved=True)
+                    for x in await store.list(
+                        rec.owner.subject, {rec.owner.subject}, include_resolved=True
+                    )
                     if x.dedupe_key == key
                 ]
                 if old and all(x.resolved_at is not None for x in old):
@@ -253,7 +255,7 @@ class AgentHost:
         """The tool calls that waited for this user, resolving their notifications."""
         pending = [
             n
-            for n in await self.stores.notifications.list(owner)
+            for n in await self.stores.notifications.list(owner, {owner})
             if n.type == "waiting_for_user" and n.session_id == session_id
         ]
         if not pending:

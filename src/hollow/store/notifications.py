@@ -18,7 +18,7 @@ import asyncio
 import contextlib
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -49,15 +49,16 @@ def reminder_data(skill: str | None, gate: str, remind_at: float) -> dict[str, A
 
 
 class Subscription:
-    """A live feed for one recipient. Registered the moment it is created (so nothing is missed
-    between creating it and reading backlog); iterate it with `async for`; `aclose()` frees it."""
+    """A live feed for a recipient set. Registered the moment it is created (so nothing is
+    missed between creating it and reading backlog); iterate it with `async for`; `aclose()`
+    frees it."""
 
-    def __init__(self, owner: _Fanout, recipient: str) -> None:
+    def __init__(self, owner: _Fanout, recipients: Collection[str]) -> None:
         self._owner = owner
-        self.recipient = recipient
+        self.recipients = frozenset(recipients)
         self._queue: asyncio.Queue[Notification] = asyncio.Queue()
         self._closed = False
-        owner._subs.setdefault(recipient, set()).add(self)
+        owner._subs.add(self)
 
     def _push(self, n: Notification) -> None:
         if not self._closed:
@@ -77,26 +78,24 @@ class Subscription:
 
     async def aclose(self) -> None:
         self._closed = True
-        subs = self._owner._subs.get(self.recipient)
-        if subs is not None:
-            subs.discard(self)
-            if not subs:
-                del self._owner._subs[self.recipient]
+        self._owner._subs.discard(self)
 
 
 class _Fanout:
     def __init__(self) -> None:
-        self._subs: dict[str, set[Subscription]] = {}
+        self._subs: set[Subscription] = set()
 
     async def _ensure_listening(self) -> None:  # memory: nothing to do
         return None
 
     def _publish(self, n: Notification) -> None:
-        for sub in tuple(self._subs.get(n.recipient, ())):
-            sub._push(n)
+        """Every live subscriber whose recipient set contains the notification's recipient."""
+        for sub in tuple(self._subs):
+            if n.recipient in sub.recipients:
+                sub._push(n)
 
-    def subscribe(self, recipient: str) -> Subscription:
-        return Subscription(self, recipient)
+    def subscribe(self, recipients: Collection[str]) -> Subscription:
+        return Subscription(self, recipients)
 
 
 # --------------------------------------------------------------------------- memory
@@ -107,6 +106,7 @@ class MemoryNotificationStore(_Fanout):
         super().__init__()
         self._rows: list[Notification] = []
         self._keys: set[str] = set()
+        self._reads: dict[tuple[str, str], float] = {}  # (notification id, viewer) -> read_at
         self._lock = asyncio.Lock()
 
     async def add(self, n: Notification) -> Notification | None:
@@ -118,6 +118,7 @@ class MemoryNotificationStore(_Fanout):
             if n.dedupe_key in self._keys:
                 return None
             self._keys.add(n.dedupe_key)
+        n = replace(n, read_at=None)  # read state is per viewer (`_reads`)
         self._rows.append(n)
         self._publish(n)
         return n
@@ -147,27 +148,39 @@ class MemoryNotificationStore(_Fanout):
             return n
 
     async def list(
-        self, recipient: str, *, unread_only: bool = False, include_resolved: bool = False
+        self,
+        viewer: str,
+        recipients: Collection[str],
+        *,
+        unread_only: bool = False,
+        include_resolved: bool = False,
     ) -> Sequence[Notification]:
-        return [
-            n
-            for n in self._rows
-            if n.recipient == recipient
-            and (not unread_only or n.read_at is None)
-            and (include_resolved or n.resolved_at is None)
-        ]
+        out = []
+        for n in self._rows:
+            if n.recipient not in recipients:
+                continue
+            seen = self._reads.get((n.id, viewer))
+            if (unread_only and seen is not None) or (
+                n.resolved_at is not None and not include_resolved
+            ):
+                continue
+            out.append(replace(n, read_at=seen))
+        return out
 
-    async def mark_read(self, recipient: str, ids: Sequence[str] | None, *, at: float) -> int:
+    async def mark_read(
+        self, viewer: str, recipients: Collection[str], ids: Sequence[str] | None, *, at: float
+    ) -> int:
         want = None if ids is None else set(ids)
         count = 0
         async with self._lock:
-            for i, n in enumerate(self._rows):
+            for n in self._rows:
+                key = (n.id, viewer)
                 if (
-                    n.recipient == recipient
-                    and n.read_at is None
+                    n.recipient in recipients
+                    and key not in self._reads
                     and (want is None or n.id in want)
                 ):
-                    self._rows[i] = replace(n, read_at=at)
+                    self._reads[key] = at
                     count += 1
         return count
 
@@ -199,7 +212,7 @@ class MemoryNotificationStore(_Fanout):
 # --------------------------------------------------------------------------- postgres
 
 
-def _note(r: asyncpg.Record) -> Notification:
+def _note(r: asyncpg.Record, read_at: float | None = None) -> Notification:
     return Notification(
         id=r["id"],
         recipient=r["recipient"],
@@ -207,7 +220,7 @@ def _note(r: asyncpg.Record) -> Notification:
         data=r["data"],
         created_at=r["created_at"],
         dedupe_key=r["dedupe_key"],
-        read_at=r["read_at"],
+        read_at=read_at,
         resolved_at=r["resolved_at"],
         session_id=r["session_id"],
         approval_id=r["approval_id"],
@@ -224,7 +237,7 @@ _INSERT = (
 async def _insert(conn: asyncpg.Connection, n: Notification) -> Notification | None:
     row = await conn.fetchrow(
         _INSERT, n.id, n.recipient, n.type, dict(n.data), n.created_at, n.dedupe_key,
-        n.read_at, n.resolved_at, n.session_id, n.approval_id,
+        None, n.resolved_at, n.session_id, n.approval_id,
     )  # fmt: skip
     if row is None:
         return None
@@ -285,27 +298,36 @@ class PostgresNotificationStore(_Fanout):
         return n
 
     async def list(
-        self, recipient: str, *, unread_only: bool = False, include_resolved: bool = False
+        self,
+        viewer: str,
+        recipients: Collection[str],
+        *,
+        unread_only: bool = False,
+        include_resolved: bool = False,
     ) -> Sequence[Notification]:
-        sql = "SELECT * FROM notifications WHERE recipient = $1"
+        sql = (
+            "SELECT n.*, r.read_at AS viewer_read_at FROM notifications n"
+            " LEFT JOIN notification_reads r ON r.notification_id = n.id AND r.subject = $1"
+            " WHERE n.recipient = ANY($2::text[])"
+        )
         if unread_only:
-            sql += " AND read_at IS NULL"
+            sql += " AND r.read_at IS NULL"
         if not include_resolved:
-            sql += " AND resolved_at IS NULL"
-        return [_note(r) for r in await self._pool.fetch(sql + " ORDER BY ord", recipient)]
+            sql += " AND n.resolved_at IS NULL"
+        rows = await self._pool.fetch(sql + " ORDER BY n.ord", viewer, list(recipients))
+        return [_note(r, r["viewer_read_at"]) for r in rows]
 
-    async def mark_read(self, recipient: str, ids: Sequence[str] | None, *, at: float) -> int:
-        if ids is None:
-            tag = await self._pool.execute(
-                "UPDATE notifications SET read_at = $2 WHERE recipient = $1 AND read_at IS NULL",
-                recipient, at,
-            )  # fmt: skip
-        else:
-            tag = await self._pool.execute(
-                "UPDATE notifications SET read_at = $2 WHERE recipient = $1 AND read_at IS NULL"
-                " AND id = ANY($3::text[])", recipient, at, list(ids),
-            )  # fmt: skip
-        return int(tag.split()[-1])
+    async def mark_read(
+        self, viewer: str, recipients: Collection[str], ids: Sequence[str] | None, *, at: float
+    ) -> int:
+        rows = await self._pool.fetch(
+            "INSERT INTO notification_reads (notification_id, subject, read_at)"
+            " SELECT id, $1, $2 FROM notifications"
+            " WHERE recipient = ANY($3::text[]) AND ($4::text[] IS NULL OR id = ANY($4::text[]))"
+            " ON CONFLICT DO NOTHING RETURNING 1",
+            viewer, at, list(recipients), None if ids is None else list(ids),
+        )  # fmt: skip
+        return len(rows)
 
     async def resolve(
         self,

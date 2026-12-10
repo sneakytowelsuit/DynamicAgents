@@ -7,7 +7,7 @@ provider import. Change it deliberately: everything else is built against it.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -927,12 +927,14 @@ NotificationType = Literal["reminder", "waiting_for_user", "skill_update"]
 @dataclass(frozen=True)
 class Notification:
     id: str
-    recipient: str  # Principal.subject; a notification is only ever shown to its recipient
+    # A `Principal.subject`, or `role:<name>` for everyone who holds that (expanded) role; a
+    # notification is only ever shown to principals whose recipient set contains it.
+    recipient: str
     type: NotificationType
     data: Mapping[str, Any]  # never raw prompts or tool args
     created_at: float
     dedupe_key: str | None = None  # unique when set: re-delivery is a no-op
-    read_at: float | None = None
+    read_at: float | None = None  # as seen by the viewer it was listed for (per-viewer state)
     resolved_at: float | None = None  # the thing it was about is settled (decided, expired...)
     session_id: str | None = None
     approval_id: str | None = None
@@ -951,11 +953,23 @@ class NotificationStore(Protocol):
         ...
 
     async def list(
-        self, recipient: str, *, unread_only: bool = False, include_resolved: bool = False
-    ) -> Sequence[Notification]: ...
+        self,
+        viewer: str,
+        recipients: Collection[str],
+        *,
+        unread_only: bool = False,
+        include_resolved: bool = False,
+    ) -> Sequence[Notification]:
+        """Notifications addressed to any of `recipients` (the viewer's recipient set: their
+        subject plus `role:<r>` for each expanded role), with `read_at` as THIS viewer has it."""
+        ...
 
-    async def mark_read(self, recipient: str, ids: Sequence[str] | None, *, at: float) -> int:
-        """ids None = all of the recipient's. Only the recipient's own rows are touched."""
+    async def mark_read(
+        self, viewer: str, recipients: Collection[str], ids: Sequence[str] | None, *, at: float
+    ) -> int:
+        """Marks read FOR `viewer` only (per-viewer state: one admin reading a `role:admin`
+        notification does not read it for the others). ids None = all visible to the viewer;
+        ids outside `recipients` are not matched. Returns how many were newly read."""
         ...
 
     async def resolve(
@@ -967,8 +981,9 @@ class NotificationStore(Protocol):
         at: float,
     ) -> int: ...
 
-    def subscribe(self, recipient: str) -> AsyncIterator[Notification]:
-        """Live feed of new notifications for one recipient (Postgres: LISTEN/NOTIFY)."""
+    def subscribe(self, recipients: Collection[str]) -> AsyncIterator[Notification]:
+        """Live feed of notifications addressed to any of `recipients` (Postgres: LISTEN/NOTIFY).
+        Pushed notifications carry no per-viewer read state (new ones are unread)."""
         ...
 
 

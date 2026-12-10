@@ -24,7 +24,7 @@ async def test_turn_gets_capability_token_and_gateway_info(env):
 
 
 async def waiting(env, **kw):
-    return await env.stores.notifications.list("alice", **kw)
+    return await env.stores.notifications.list("alice", {"alice"}, **kw)
 
 
 async def test_wait_for_user_is_noted_when_user_returns(env):
@@ -78,7 +78,7 @@ async def test_wait_for_unknown_session_is_ignored(env):
     host, _ = env.host()
     host._on_wait_for_user("nope", "tickets", "whoami", None)  # type: ignore[arg-type]
     await host.flush_notifications()
-    assert await env.stores.notifications.list("alice") == []
+    assert await env.stores.notifications.list("alice", {"alice"}) == []
 
 
 async def test_mount_serves_gateway_and_jwks(env):
