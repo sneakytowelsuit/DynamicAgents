@@ -39,6 +39,14 @@ Keycloak (users, roles, token exchange)                                         
   * `agent`: the agent's own identity.
 
   Every call is audited.
+* **Per-tool gates.** Gates can also guard single tool calls, declared by the operator
+  (`hollow.yaml`) or added by a skill. A gate's approval covers one exact call (used once) or the
+  tool for the rest of the session. Approvers see a summary of the call, never its arguments.
+* **Skills over MCP** (SEP-2640). Skills can come from remote MCP servers. Text-only updates
+  apply automatically; an update that changes what a skill can do (tools, servers, gates,
+  scripts) is held for an admin's review while the last approved version keeps serving.
+* **Durable notifications.** Reminders, "session needs you" notes and skill-update reviews are
+  stored in Postgres, pushed live, survive restarts, and can be addressed to a role.
 * **Routing** predicts which skills a request needs, before the main model runs. Jev answered 91.9%
   of the labelled cases exactly, with a median of 39 ms. Haiku is the fallback. Bad backend
   configuration shows up on `/healthz`.
@@ -71,6 +79,7 @@ Open http://localhost:5173. The demo users are listed in
 | [`DESIGN.md`](DESIGN.md) | Architecture, request lifecycle, contracts, RBAC, RFC 9457, resumability |
 | [`docs/phase3-gateway-identity.md`](docs/phase3-gateway-identity.md) | MCP gateway, identity modes, audit |
 | [`docs/identity.md`](docs/identity.md) | Token exchange, delegation findings, inspecting tokens |
+| [`docs/wave4.md`](docs/wave4.md) | Per-tool gating, skills over MCP, durable notifications (spec + as-built notes) |
 | [`docs/mcp-skills.md`](docs/mcp-skills.md) | Skills delivered over MCP (SEP-2640): trust modes, reviews, the demo skills server |
 | [`docs/approvals-v2.md`](docs/approvals-v2.md) | Re-request, scheduling, standing approvals, private summaries |
 | [`docs/temporal.md`](docs/temporal.md) | Optional Temporal orchestration behind the transactional outbox |
@@ -79,7 +88,7 @@ Open http://localhost:5173. The demo users are listed in
 ## Tests
 
 ```sh
-uv run pytest -q             # 445 tests; Postgres and Temporal tests use throwaway local servers
+uv run pytest -q             # 601 tests; Postgres and Temporal tests use throwaway local servers
 pnpm -C web test             # web unit tests
 uv run python scripts/router_eval.py --help   # labelled routing eval (live backends)
 ```
