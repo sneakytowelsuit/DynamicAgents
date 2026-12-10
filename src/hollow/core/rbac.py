@@ -51,8 +51,7 @@ def require_level(level: str, message: str | None = None) -> GatePredicate:
         if h.meets(p.roles, level):
             return GateResult.allow()
         return GateResult.deny(
-            message
-            or f"'{who}' must be at least '{level}' (is '{h.level_of(p.roles) or 'none'}')."
+            message or f"'{who}' must be at least '{level}' (is '{h.level_of(p.roles) or 'none'}')."
         )
 
     return predicate

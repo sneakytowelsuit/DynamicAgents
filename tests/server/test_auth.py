@@ -9,13 +9,14 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from hollow.core.approvals import InMemoryApprovalStore
 from hollow.core.config import HollowConfig
 from hollow.core.gates import GateEngine, GateRegistry
-from hollow.core.runtime import HollowRuntime
 from hollow.core.types import RoleHierarchy
+from hollow.host import AgentHost
 from hollow.server.app import create_app
 from hollow.server.auth import Authenticator, AuthSettings
+
+from .conftest import make_stores
 
 ISS, AUD = "http://kc.test/realms/hollow", "hollow-api"
 
@@ -103,10 +104,10 @@ async def test_wrong_signature_rejected():
 def test_me_endpoint_with_bearer(tmp_path):
     priv, jwk = make_key("k1")
     config = HollowConfig(workspace_root=tmp_path)
-    approvals = InMemoryApprovalStore()
-    engine = GateEngine(GateRegistry(), approvals)
-    rt = HollowRuntime(config, [], engine, None, lambda plan: None)
-    app = create_app(runtime=rt, approvals=approvals, authenticator=auth(Jwks(jwk)))
+    stores = make_stores()
+    engine = GateEngine(GateRegistry(), stores.approvals)
+    host = AgentHost(config, stores, engine, None, object(), sources=[])  # type: ignore[arg-type]
+    app = create_app(host=host, authenticator=auth(Jwks(jwk)))
     c = TestClient(app)
     assert c.get("/api/me").status_code == 401
     assert c.get("/api/me", headers={"Authorization": "Bearer junk"}).status_code == 401

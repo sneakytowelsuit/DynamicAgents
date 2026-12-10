@@ -73,8 +73,14 @@ def test_prefix_dir_pattern_rejects_parent_traversal():
     from hollow.core.types import SkillManifest
 
     led = SessionLedger(["Skill"])
-    led.unlock(SkillManifest(name="s", description="d", source="t",
-                             allowed_tools=("Bash(python3 .claude/skills/s/scripts/:*)",)))
+    led.unlock(
+        SkillManifest(
+            name="s",
+            description="d",
+            source="t",
+            allowed_tools=("Bash(python3 .claude/skills/s/scripts/:*)",),
+        )
+    )
     ok = "python3 .claude/skills/s/scripts/run.py 1.0"
     assert led.permits("Bash", {"command": ok})
     assert led.permits("Bash", {"command": ok + " 2>&1"})

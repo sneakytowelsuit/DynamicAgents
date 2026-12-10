@@ -17,8 +17,6 @@ from typing import Any
 
 from hollow.core.approvals import InMemoryApprovalStore
 from hollow.core.types import (
-    Approval,
-    ApprovalState,
     HollowEvent,
     OutboxMessage,
     SessionRecord,
@@ -36,23 +34,8 @@ __all__ = [
 ]
 
 
-class MemoryApprovalStore(InMemoryApprovalStore):
-    """Core's in-memory store plus `expire_due` (until core/approvals.py grows its own)."""
-
-    async def expire_due(self, now: float) -> Sequence[Approval]:
-        async with self._lock:
-            out: list[Approval] = []
-            for aid, a in list(self._approvals.items()):
-                if (
-                    a.state is ApprovalState.REQUESTED
-                    and a.expires_at is not None
-                    and a.expires_at <= now
-                ):
-                    expired = replace(a, state=ApprovalState.EXPIRED)
-                    self._approvals[aid] = expired
-                    self._events[aid].set()  # wake anyone in wait()
-                    out.append(expired)
-            return out
+# Core's store now implements the full protocol (incl. expire_due); kept as an alias.
+MemoryApprovalStore = InMemoryApprovalStore
 
 
 class MemorySessionStore:

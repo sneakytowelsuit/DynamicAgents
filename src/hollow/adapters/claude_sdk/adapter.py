@@ -12,6 +12,7 @@ import contextlib
 import logging
 import os
 import re
+import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -31,9 +32,16 @@ from claude_agent_sdk import (
 
 from hollow.adapters.claude_sdk.hooks import HookLogic
 from hollow.adapters.claude_sdk.session import SessionState
+from hollow.adapters.claude_sdk.transcripts import ClaudeTranscriptBridge
 from hollow.core.gates import GateEngine
 from hollow.core.ledger import SessionLedger
-from hollow.core.types import CapabilityLedger, HollowEvent, Plan
+from hollow.core.types import (
+    CapabilityLedger,
+    HollowEvent,
+    Plan,
+    SessionStore,
+    TranscriptStore,
+)
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +49,7 @@ DEFAULT_BASE_PROMPT = Path(__file__).resolve().parent.parent / "prompts" / "base
 DEFAULT_BASE_TOOLS = ("Skill", "Read", "Glob", "Grep")
 _TOOL_NAME = re.compile(r"^([A-Za-z0-9_*.\-]+)")
 _END = object()
+HARNESS_KEY = "claude_sdk_session"  # SessionRecord.harness key: hollow session -> SDK session id
 
 
 def tool_names(patterns: Sequence[str]) -> list[str]:
@@ -73,6 +82,9 @@ class ClaudeSDKAdapter:
         max_turns: int | None = None,
         sdk_options: Mapping[str, Any] | None = None,
         resume_ids: Mapping[str, str] | None = None,
+        transcripts: TranscriptStore | None = None,
+        sessions: SessionStore | None = None,
+        idle_ttl_s: float = 1800.0,
     ):
         self.engine = engine
         self.base_tools = tuple(dict.fromkeys(("Skill", *base_tools)))
@@ -95,6 +107,10 @@ class ClaudeSDKAdapter:
         self.sdk_options = dict(sdk_options or {})
         self._sessions: dict[str, SessionState] = {}
         self._resume: dict[str, str] = dict(resume_ids or {})
+        self.transcripts = transcripts
+        self.sessions = sessions
+        self.idle_ttl_s = idle_ttl_s
+        self._persisted: dict[str, str] = {}  # hollow session -> sdk id already stored
 
     @classmethod
     def from_config(cls, config: Any, engine: GateEngine, **overrides: Any) -> ClaudeSDKAdapter:
@@ -116,6 +132,31 @@ class ClaudeSDKAdapter:
         )
         kw.update(overrides)
         return cls(engine, **kw)
+
+    def bind_stores(self, stores: Any) -> None:
+        """Back the SDK's transcripts and the hollow->SDK session id mapping with the stores."""
+        self.transcripts = stores.transcripts
+        self.sessions = stores.sessions
+
+    def has_session(self, session_id: str) -> bool:
+        """Warm: this process holds state for the session (False means a cold rebuild)."""
+        return session_id in self._sessions
+
+    async def evict_idle(self, now: float | None = None) -> list[str]:
+        """Drop clients/state of sessions idle longer than `idle_ttl_s` (never mid-turn). The
+        conversation survives: it resumes from the stored transcript on the next turn."""
+        now = time.monotonic() if now is None else now
+        gone = [
+            sid
+            for sid, st in self._sessions.items()
+            if not st.lock.locked() and now - st.last_used > self.idle_ttl_s
+        ]
+        for sid in gone:
+            sdk_id = self._sessions[sid].sdk_session_id
+            if sdk_id:
+                self._resume[sid] = sdk_id  # one short string per evicted session
+            await self.close_session(sid)
+        return gone
 
     def factory(self, plan: Plan) -> ClaudeSDKAdapter:
         """AdapterFactory for HollowRuntime: one shared adapter serves every session."""
@@ -160,7 +201,8 @@ class ClaudeSDKAdapter:
                 workspace=workspace,
                 skills_dir=workspace / self.skills_subdir,
                 ledger=self.ledger_factory(self.base_tools),
-                sdk_session_id=self._resume.get(sid),
+                sdk_session_id=self._resume.get(sid)
+                or (plan.request.extra.get("harness") or {}).get(HARNESS_KEY),
             )
             self._sessions[sid] = st
         return st
@@ -190,6 +232,8 @@ class ClaudeSDKAdapter:
             },
             env={"CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK": "1"},
         )
+        if self.transcripts is not None:
+            kw["session_store"] = ClaudeTranscriptBridge(self.transcripts, st.session_id)
         if self.model:
             kw["model"] = self.model
         if self.cli_path:
@@ -198,7 +242,9 @@ class ClaudeSDKAdapter:
             kw["max_turns"] = self.max_turns
         if st.sdk_session_id:
             kw["resume"] = st.sdk_session_id
-        kw.update(self.sdk_options)
+        opts = dict(self.sdk_options)
+        kw["env"] = {**kw["env"], **opts.pop("env", {})}
+        kw.update(opts)
         return ClaudeAgentOptions(**kw)
 
     def _hooks(self, st: SessionState) -> HookLogic:
@@ -236,9 +282,12 @@ class ClaudeSDKAdapter:
             yield ev("done", halted=True)
             return
 
+        await self.evict_idle()
         st = self._state(plan, workspace)
         async with st.lock:
             st.update_plan(plan)
+            st.last_used = time.monotonic()
+            self._restore_loaded(st, req)
             while not st.queue.empty():  # stale events from a cancelled turn
                 st.queue.get_nowait()
             reader: asyncio.Task[None] | None = None
@@ -248,6 +297,7 @@ class ClaudeSDKAdapter:
                 reader = asyncio.create_task(self._pump(client, st))
                 async for event in self._drain(st, ev):
                     yield event
+                await self._persist_mapping(st)
                 if st.halt_reasons is not None:
                     await self._disconnect(st)  # interrupted client: reconnect (resume) next turn
             except Exception as e:
@@ -255,9 +305,29 @@ class ClaudeSDKAdapter:
                 yield ev("error", message=f"{type(e).__name__}: {e}")
                 await self._disconnect(st)
             finally:
+                st.last_used = time.monotonic()
                 if reader is not None and not reader.done():
                     reader.cancel()
                     await self._disconnect(st)  # abandoned mid-turn: drop the client
+
+    @staticmethod
+    def _restore_loaded(st: SessionState, req: Any) -> None:
+        """Cold start: re-unlock skills whose LOAD gates the runtime re-passed."""
+        for name in req.extra.get("rehydrated_skills") or ():
+            m = st.visible.get(name)
+            if m is not None and name not in st.loaded:
+                st.ledger.unlock(m)
+                st.loaded.add(name)
+
+    async def _persist_mapping(self, st: SessionState) -> None:
+        sid, sdk_id = st.session_id, st.sdk_session_id
+        if self.sessions is None or not sdk_id or self._persisted.get(sid) == sdk_id:
+            return
+        try:
+            await self.sessions.set_harness(sid, HARNESS_KEY, sdk_id)
+            self._persisted[sid] = sdk_id
+        except Exception:
+            log.exception("could not store the SDK session id for %s", sid)
 
     @staticmethod
     async def _pump(client: ClaudeSDKClient, st: SessionState) -> None:

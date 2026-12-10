@@ -477,8 +477,9 @@ class TranscriptStore(Protocol):
     """Opaque, harness-owned conversation transcripts (e.g. Claude SDK JSONL entries), so a
     cold runtime can resume the model conversation. `key` is harness-defined."""
 
-    async def append(self, session_id: str, key: str, entries: Sequence[Mapping[str, Any]]) -> None:
-        ...
+    async def append(
+        self, session_id: str, key: str, entries: Sequence[Mapping[str, Any]]
+    ) -> None: ...
 
     async def load(self, session_id: str, key: str) -> Sequence[Mapping[str, Any]] | None: ...
 

@@ -1,11 +1,22 @@
-"""FastAPI app implementing the Phase 2 service contract (DESIGN.md)."""
+"""FastAPI control plane implementing the Phase 2 service contract (DESIGN.md) over the
+phase-3a stores. Turns run in an agent runtime reached through a RuntimeClient:
 
+* HOLLOW_DATABASE_URL  stores DSN (absent: in-memory stores)
+* HOLLOW_RUNTIME_URL   REST runtime (`POST /invocations`); absent: the runtime runs in-process
+* HOLLOW_RUNTIME_SECRET  HMAC secret shared with the runtime (required with HOLLOW_RUNTIME_URL)
+* HOLLOW_AUTO_RESUME=0 disables the outbox `resume` on approval decisions
+* HOLLOW_APPROVAL_SWEEP_S  expiry sweep interval (default 60)
+"""
+
+import asyncio
+import contextlib
 import json
 import logging
 import os
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -14,20 +25,29 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from hollow.core.approvals import InMemoryApprovalStore
 from hollow.core.config import HollowConfig, import_gate_modules, load_config
-from hollow.core.gates import GateEngine, default_registry
+from hollow.core.gates import GateRegistry, default_registry
 from hollow.core.rbac import ApprovalForbidden
-from hollow.core.runtime import HollowRuntime
-from hollow.core.types import ApprovalStore, OnDeny, Policy, Principal
+from hollow.core.types import OnDeny, Policy, Principal, RuntimeClient, SkillSource
+from hollow.host import AgentHost, HttpRuntimeClient, LocalRuntimeClient
+from hollow.host.stores import Stores, open_stores
 from hollow.server.auth import Authenticator, AuthSettings
-from hollow.server.sessions import Conflict, NotFound, Session, SessionManager
+from hollow.server.sessions import (
+    Conflict,
+    ControlPlane,
+    InvalidId,
+    NotFound,
+    OutboxWorker,
+    envelope,
+    public,
+)
 
 log = logging.getLogger(__name__)
 KEEPALIVE_S = 15.0
 
 
 class CreateSession(BaseModel):
+    id: str | None = None
     title: str | None = None
 
 
@@ -47,70 +67,132 @@ class DecisionBody(BaseModel):
     note: str | None = None
 
 
-def build_runtime(
-    config: HollowConfig, approvals: ApprovalStore, config_dir: Path
-) -> HollowRuntime:
-    """Production wiring: Claude SDK adapter, local skill sources, router from config."""
-    from hollow.adapters.claude_sdk import ClaudeSDKAdapter
-    from hollow.router import build_router
-    from hollow.sources import LocalSkillSource
+@dataclass
+class Catalog:
+    """What /api/skills needs: skill listing and gate registry (no model, no adapter)."""
 
-    if str(config_dir) not in sys.path:  # gate_modules resolve relative to the config dir
-        sys.path.insert(0, str(config_dir))
-    import_gate_modules(config)
-    engine = GateEngine(
-        default_registry,
-        approvals,
-        timeout_s=config.gate_timeout_s,
-        default_approvers=config.rbac.default_approvers.to_policy(),
-    )
-    overrides: dict[str, Any] = {}
-    if os.environ.get("HOLLOW_MODEL"):
-        overrides["model"] = os.environ["HOLLOW_MODEL"]
-    adapter = ClaudeSDKAdapter.from_config(config, engine, **overrides)
-    sources = [LocalSkillSource(s.path) for s in config.skills if s.type == "local"]
-    return HollowRuntime(config, sources, engine, build_router(config.router), adapter.factory)
+    sources: SkillSource
+    registry: GateRegistry
+
+
+def bearer_token(request: Request) -> str | None:
+    h = request.headers.get("authorization", "")
+    scheme, _, tok = h.partition(" ")
+    return tok.strip() if scheme.lower() == "bearer" and tok.strip() else None
 
 
 def create_app(
     *,
-    runtime: HollowRuntime | None = None,
-    approvals: ApprovalStore | None = None,
+    host: AgentHost | None = None,
+    stores: Stores | None = None,
+    client: RuntimeClient | None = None,
+    config: HollowConfig | None = None,
     authenticator: Authenticator | None = None,
     auto_resume_on_grant: bool | None = None,
     cors_origins: list[str] | None = None,
+    sweep_interval_s: float | None = None,
+    outbox_poll_s: float = 1.0,
 ) -> FastAPI:
-    """With no args, everything is built from env (HOLLOW_CONFIG, AUTH_MODE, ...). Tests inject
-    a runtime (with a fake adapter) and the approval store its GateEngine uses."""
-    if runtime is None:
-        cfg_path = Path(os.environ.get("HOLLOW_CONFIG", "hollow.yaml")).resolve()
-        config = load_config(cfg_path)
-        approvals = approvals or InMemoryApprovalStore()
-        runtime = build_runtime(config, approvals, cfg_path.parent)
-    elif approvals is None:
-        approvals = runtime.engine.approvals
-        if approvals is None:
-            raise ValueError("pass `approvals` (the store the runtime's GateEngine uses)")
-    hierarchy = runtime.config.rbac.hierarchy()
-    auth = authenticator or Authenticator(AuthSettings.from_env(), hierarchy)
+    """With no args everything is built from env (HOLLOW_CONFIG, HOLLOW_DATABASE_URL,
+    HOLLOW_RUNTIME_URL, AUTH_MODE, ...). Tests inject a host (fake adapter) or stores+client."""
+    holder: dict[str, Any] = {}
+    owns_stores = False
+    cfg = config or (host.config if host else None)
+    if host is not None:
+        stores = host.stores
+        client = client or LocalRuntimeClient(host)
     if auto_resume_on_grant is None:
         auto_resume_on_grant = os.environ.get("HOLLOW_AUTO_RESUME", "1") != "0"
-    mgr = SessionManager(runtime, approvals, auto_resume_on_grant=auto_resume_on_grant)
+    if sweep_interval_s is None:
+        sweep_interval_s = float(os.environ.get("HOLLOW_APPROVAL_SWEEP_S", "60"))
+
+    cfg_path = Path(os.environ.get("HOLLOW_CONFIG", "hollow.yaml")).resolve()
+    if cfg is None:
+        cfg = load_config(cfg_path)
+    hierarchy = cfg.rbac.hierarchy()
+    auth = authenticator or Authenticator(AuthSettings.from_env(), hierarchy)
+
+    def make_catalog(h: AgentHost | None) -> Catalog:
+        if h is not None:
+            return Catalog(h.runtime.sources, h.runtime.engine.registry)
+        from hollow.sources import CompositeSkillSource, LocalSkillSource
+
+        if str(cfg_path.parent) not in sys.path:
+            sys.path.insert(0, str(cfg_path.parent))
+        import_gate_modules(cfg)
+        local = [LocalSkillSource(x.path) for x in cfg.skills if x.type == "local"]
+        return Catalog(CompositeSkillSource(local, on_conflict=cfg.on_conflict), default_registry)
+
+    async def setup() -> None:
+        """Late wiring for env-built apps (store pools need the running loop)."""
+        nonlocal stores, client, host, owns_stores
+        if stores is None:
+            stores = await open_stores(os.environ.get("HOLLOW_DATABASE_URL"))
+            owns_stores = True
+        runtime_url = os.environ.get("HOLLOW_RUNTIME_URL")
+        if client is None and runtime_url:
+            secret = os.environ.get("HOLLOW_RUNTIME_SECRET")
+            if not secret:
+                raise RuntimeError("HOLLOW_RUNTIME_URL needs HOLLOW_RUNTIME_SECRET")
+            client = HttpRuntimeClient(runtime_url, secret)
+        if client is None:
+            from hollow.host.factory import build_host
+
+            host = build_host(cfg_path, stores, config=cfg)
+            client = LocalRuntimeClient(host)
+        holder["catalog"] = make_catalog(host)
+        holder["cp"] = ControlPlane(
+            stores, client, hierarchy, auto_resume_on_grant=auto_resume_on_grant
+        )
+        holder["worker"] = OutboxWorker(stores, client, poll_s=outbox_poll_s)
+
+    if stores is not None and client is not None:
+        # Fully injected: wire synchronously so tests may use the app without lifespan.
+        holder["catalog"] = make_catalog(host)
+        holder["cp"] = ControlPlane(
+            stores, client, hierarchy, auto_resume_on_grant=auto_resume_on_grant
+        )
+        holder["worker"] = OutboxWorker(stores, client, poll_s=outbox_poll_s)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        yield
-        await mgr.aclose()
-        close = getattr(runtime.adapter_factory, "__self__", None)
-        if close is not None and hasattr(close, "aclose"):
-            await close.aclose()
+        if "cp" not in holder:
+            await setup()
+        worker: OutboxWorker = holder["worker"]
+        cp: ControlPlane = holder["cp"]
+        tasks = [asyncio.create_task(worker.run())]
+
+        async def sweeper() -> None:
+            while True:
+                await asyncio.sleep(sweep_interval_s)
+                try:
+                    await cp.sweep_expired()
+                except Exception:
+                    log.exception("approval sweep failed")
+
+        if sweep_interval_s > 0:
+            tasks.append(asyncio.create_task(sweeper()))
+        try:
+            yield
+        finally:
+            worker.stop()
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if host is not None:
+                await host.aclose()
+            close = getattr(client, "aclose", None)
+            if close is not None and not isinstance(client, LocalRuntimeClient):
+                await close()
+            if owns_stores and stores is not None:
+                await stores.aclose()
 
     app = FastAPI(title="hollow", lifespan=lifespan)
-    app.state.manager = mgr
     app.state.authenticator = auth
-    origins = cors_origins or os.environ.get(
-        "HOLLOW_CORS_ORIGINS", "http://localhost:5173"
-    ).split(",")
+    app.state.holder = holder
+    origins = cors_origins or os.environ.get("HOLLOW_CORS_ORIGINS", "http://localhost:5173").split(
+        ","
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
@@ -118,14 +200,17 @@ def create_app(
         allow_headers=["*"],
     )
 
+    def get_cp() -> ControlPlane:
+        return holder["cp"]  # type: ignore[no-any-return]
+
     async def me(request: Request) -> Principal:
         return await auth.authenticate(request)
 
     Me = Annotated[Principal, Depends(me)]  # noqa: N806
 
-    def owned(session_id: str, p: Principal) -> Session:
+    async def owned(session_id: str, p: Principal) -> Any:
         try:
-            return mgr.get_owned(session_id, p)
+            return await get_cp().get_owned(session_id, p)
         except NotFound:
             raise HTTPException(404, "session not found") from None
 
@@ -146,13 +231,13 @@ def create_app(
     @app.get("/api/skills")
     async def skills(_: Me) -> list[dict[str, Any]]:
         out = []
-        for m in await runtime.sources.list_skills():
+        for m in await holder["catalog"].sources.list_skills():
             mode = m.on_deny
             if mode is None:  # strictest declared mode among the skill's gates
                 modes = {
                     g.on_deny
                     for n in m.requires
-                    if (g := runtime.engine.registry.get(n)) is not None
+                    if (g := holder["catalog"].registry.get(n)) is not None
                 }
                 mode = next((x for x in (OnDeny.HALT, OnDeny.ASK, OnDeny.DENY) if x in modes), None)
             out.append(
@@ -166,25 +251,30 @@ def create_app(
         return out
 
     @app.post("/api/sessions")
-    async def create_session(
-        p: Me, body: CreateSession | None = None
-    ) -> dict[str, Any]:
-        return mgr.create(p, body.title if body else None).public()
+    async def create_session(p: Me, body: CreateSession | None = None) -> dict[str, Any]:
+        try:
+            rec = await get_cp().create(p, body.title if body else None, body.id if body else None)
+        except InvalidId as e:
+            raise HTTPException(422, str(e)) from None
+        except Conflict as e:
+            raise HTTPException(409, str(e)) from None
+        return public(rec)
 
     @app.get("/api/sessions")
     async def list_sessions(p: Me) -> list[dict[str, Any]]:
-        return [s.public() for s in mgr.list_owned(p)]
+        return [public(r) for r in await get_cp().list_owned(p)]
 
     @app.get("/api/sessions/{session_id}")
     async def get_session(session_id: str, p: Me) -> dict[str, Any]:
-        s = owned(session_id, p)
-        return {**s.public(), "running": s.running, "events": s.log.since(0)}
+        rec = await owned(session_id, p)
+        events, running = await get_cp().history(session_id)
+        return {**public(rec), "running": running, "events": events}
 
     @app.post("/api/sessions/{session_id}/messages", status_code=202)
     async def post_message(
-        session_id: str, body: MessageBody, p: Me
+        session_id: str, body: MessageBody, request: Request, p: Me
     ) -> dict[str, str]:
-        s = owned(session_id, p)
+        rec = await owned(session_id, p)
         pol = body.policy
         policy = Policy(
             allow_skills=tuple(pol.allow_skills) if pol and pol.allow_skills else ("*",),
@@ -192,9 +282,10 @@ def create_app(
             attributes=dict(pol.attributes) if pol else {},
         )
         try:
-            return {"request_id": mgr.start_turn(s, body.prompt, policy)}
+            rid = await get_cp().start_turn(rec, p, body.prompt, policy, bearer_token(request))
         except Conflict as e:
             raise HTTPException(409, str(e)) from None
+        return {"request_id": rid}
 
     @app.get("/api/sessions/{session_id}/events")
     async def events(
@@ -203,28 +294,44 @@ def create_app(
         p: Me,
         last_event_id: str | None = Header(default=None),
     ) -> StreamingResponse:
-        s = owned(session_id, p)
+        await owned(session_id, p)
         try:
             after = int(last_event_id) if last_event_id else 0
         except ValueError:
             after = 0
 
         async def stream() -> AsyncIterator[str]:
-            nonlocal after
+            it = get_cp().stores.events.tail(session_id, after)
+            nxt: asyncio.Future[Any] | None = None
             yield ": connected\n\n"
-            while True:
-                for env in s.log.since(after):
-                    after = env["seq"]
+            try:
+                while True:
+                    if nxt is None:
+                        nxt = asyncio.ensure_future(anext(it))
+                    done, _ = await asyncio.wait({nxt}, timeout=KEEPALIVE_S)
+                    if not done:
+                        if await request.is_disconnected():
+                            return
+                        yield ": keep-alive\n\n"
+                        continue
+                    try:
+                        stored = nxt.result()
+                    except StopAsyncIteration:
+                        return
+                    finally:
+                        nxt = None
+                    env = envelope(stored)
                     yield (
                         f"id: {env['seq']}\nevent: {env['type']}\n"
                         f"data: {json.dumps(env, default=str)}\n\n"
                     )
-                if await request.is_disconnected():
-                    return
-                before = after
-                await s.log.wait_after(after, KEEPALIVE_S)
-                if after == before and not s.log.since(after):
-                    yield ": keep-alive\n\n"
+            finally:
+                if nxt is not None:
+                    nxt.cancel()
+                    with contextlib.suppress(BaseException):
+                        await nxt
+                with contextlib.suppress(Exception):
+                    await it.aclose()  # type: ignore[attr-defined]
 
         return StreamingResponse(
             stream(),
@@ -234,18 +341,17 @@ def create_app(
 
     @app.get("/api/sessions/{session_id}/approvals")
     async def session_approvals(session_id: str, p: Me) -> list[dict[str, Any]]:
-        return await mgr.session_approvals(owned(session_id, p), p)
+        rec = await owned(session_id, p)
+        return await get_cp().session_approvals(rec, p)  # type: ignore[no-any-return]
 
     @app.get("/api/approvals")
     async def inbox(p: Me, state: str = "requested") -> list[dict[str, Any]]:
-        return await mgr.inbox(p, state)
+        return await get_cp().inbox(p, state)
 
     @app.post("/api/approvals/{approval_id}/decision")
-    async def decision(
-        approval_id: str, body: DecisionBody, p: Me
-    ) -> dict[str, Any]:
+    async def decision(approval_id: str, body: DecisionBody, p: Me) -> dict[str, Any]:
         try:
-            return await mgr.decide(p, approval_id, body.granted, body.note)
+            return await get_cp().decide(p, approval_id, body.granted, body.note)
         except NotFound:
             raise HTTPException(404, "approval not found") from None
         except ApprovalForbidden as e:

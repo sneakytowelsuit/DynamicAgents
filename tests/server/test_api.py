@@ -157,7 +157,7 @@ def test_approval_rules_and_auto_resume(server: Server):
     assert loaded["data"]["principal"] == "alice"
 
 
-def test_rejection_does_not_resume(server: Server):
+def test_rejection_is_reported_without_running_the_model(server: Server):
     alice = server.client("alice")
     sid = new_session(alice)
     a = pending_approval(alice, sid)
@@ -166,7 +166,15 @@ def test_rejection_does_not_resume(server: Server):
         f"/api/approvals/{a['id']}/decision", json={"granted": False, "note": "no"}
     )
     assert r.json()["state"] == "rejected"
-    assert [e["type"] for e in events(alice, sid)[n:]] == ["approval_decided"]
+    wait_for(lambda: "done" in types(alice, sid)[n:])
+    # the runtime explains the rejection (outbox delivery) but never plans or calls the model
+    assert [e["type"] for e in events(alice, sid)[n:]] == [
+        "approval_decided",
+        "user_prompt",
+        "text",
+        "done",
+    ]
+    assert events(alice, sid)[-1]["data"]["model_run"] is False
 
 
 def test_grant_is_session_scoped(server: Server):
@@ -179,3 +187,25 @@ def test_grant_is_session_scoped(server: Server):
     a2 = pending_approval(alice, s2)  # same skill+gate, other session: asks again
     assert a2["id"] != a1["id"] and a2["state"] == "requested"
     assert "skill_loaded" not in types(alice, s2)
+
+
+def test_caller_supplied_session_id(server: Server):
+    alice, bob = server.client("alice"), server.client("bob")
+    r = alice.post("/api/sessions", json={"id": "plat-123.abc", "title": "t"})
+    assert r.status_code == 200 and r.json()["id"] == "plat-123.abc"
+    again = alice.post("/api/sessions", json={"id": "plat-123.abc"})  # idempotent for the owner
+    assert again.status_code == 200 and again.json()["id"] == "plat-123.abc"
+    assert bob.post("/api/sessions", json={"id": "plat-123.abc"}).status_code == 409
+    for bad in ["has space", "../x", "x" * 129, "-lead"]:
+        assert alice.post("/api/sessions", json={"id": bad}).status_code == 422, bad
+    say(alice, "plat-123.abc", "hello")
+    wait_for(lambda: "done" in types(alice, "plat-123.abc"))
+
+
+def test_message_forwards_bearer_as_user_token(server: Server):
+    c = server.client("alice")
+    c.headers["Authorization"] = "Bearer tok-123"
+    sid = new_session(c)
+    say(c, sid, "hello")
+    wait_for(lambda: "done" in types(c, sid))
+    assert server.adapter.seen[-1]["user_token"] == "tok-123"

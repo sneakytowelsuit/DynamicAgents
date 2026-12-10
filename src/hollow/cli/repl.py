@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import os
 import sys
 import uuid
 from collections.abc import Sequence
@@ -18,19 +19,19 @@ from rich.panel import Panel
 
 from hollow.adapters.claude_sdk import ClaudeSDKAdapter
 from hollow.core import rbac
-from hollow.core.approvals import InMemoryApprovalStore
-from hollow.core.config import HollowConfig, import_gate_modules, load_config
-from hollow.core.gates import GateEngine, default_registry
-from hollow.core.runtime import HollowRuntime
+from hollow.core.config import HollowConfig, load_config
 from hollow.core.types import (
     ApprovalState,
     HollowEvent,
+    InvokeKind,
+    InvokeRequest,
     Policy,
     Principal,
     RequestContext,
 )
-from hollow.router import build_router
-from hollow.sources import LocalSkillSource
+from hollow.host import AgentHost, HostError
+from hollow.host.factory import build_host
+from hollow.host.stores import Stores, open_stores
 
 HELP = """[bold]Commands[/bold]
   /skills                 visible and hidden skills (and why)
@@ -47,9 +48,8 @@ HELP = """[bold]Commands[/bold]
 @dataclass
 class ReplState:
     config: HollowConfig
-    runtime: HollowRuntime
-    adapter: ClaudeSDKAdapter
-    approvals: InMemoryApprovalStore
+    host: AgentHost
+    stores: Stores
     principal: Principal
     console: Console
     requester: Principal | None = None  # who last prompted: continuations run as them
@@ -61,6 +61,14 @@ class ReplState:
 
     def policy(self) -> Policy:
         return Policy(allow_skills=tuple(self.allow), deny_skills=tuple(self.deny))
+
+    @property
+    def adapter(self) -> ClaudeSDKAdapter:
+        return self.host.adapter  # type: ignore[return-value]
+
+    @property
+    def approvals(self):  # noqa: ANN201
+        return self.stores.approvals
 
     def context(self, prompt: str, *, as_requester: bool = False) -> RequestContext:
         who = (self.requester or self.principal) if as_requester else self.principal
@@ -75,7 +83,7 @@ class ReplState:
         )
 
 
-def build_state(
+async def build_state(
     config_path: str,
     *,
     user: str,
@@ -83,33 +91,27 @@ def build_state(
     model: str | None,
     no_router: bool,
     console: Console,
+    session_id: str | None = None,
 ) -> ReplState:
+    """Stores come from HOLLOW_DATABASE_URL when set (sessions then survive REPL restarts and
+    can be resumed with --session <id>); otherwise they live in memory for this process."""
     config = load_config(config_path)
-    # gate_modules (e.g. `gates.example`) resolve relative to the config file's directory
-    cfg_dir = str(Path(config_path).resolve().parent)
-    if cfg_dir not in sys.path:
-        sys.path.insert(0, cfg_dir)
-    import_gate_modules(config)
-    approvals = InMemoryApprovalStore()
-    engine = GateEngine(
-        default_registry,
-        approvals,
-        timeout_s=config.gate_timeout_s,
-        default_approvers=config.rbac.default_approvers.to_policy(),
-    )
+    stores = await open_stores(os.environ.get("HOLLOW_DATABASE_URL"))
     overrides: dict[str, Any] = {"model": model} if model else {}
-    adapter = ClaudeSDKAdapter.from_config(config, engine, **overrides)
-    sources = [LocalSkillSource(s.path) for s in config.skills if s.type == "local"]
-    router = None if no_router else build_router(config.router)
-    runtime = HollowRuntime(config, sources, engine, router, adapter.factory)
-    return ReplState(
+    host = build_host(config_path, stores, config=config, with_router=not no_router, **overrides)
+    st = ReplState(
         config,
-        runtime,
-        adapter,
-        approvals,
+        host,
+        stores,
         Principal(user, name=user, roles=frozenset(roles)),
         console,
     )
+    if session_id:
+        st.session_id = session_id
+        rec = await stores.sessions.get(session_id)
+        if rec is not None:
+            st.requester = rec.owner
+    return st
 
 
 # -- rendering ---------------------------------------------------------------------------
@@ -159,11 +161,25 @@ def render_event(st: ReplState, e: HollowEvent) -> None:
 async def run_turn(st: ReplState, prompt: str, *, continuation: bool = False) -> None:
     """A typed prompt runs as the acting principal (who becomes the session's requester); a
     continuation after an approval runs as that requester, never as the approver."""
-    if not continuation:
-        st.requester = st.principal
+    if not continuation and st.requester is None:
+        st.requester = st.principal  # first prompt makes the session theirs (the host enforces it)
     st.pending_retry = []
-    async for e in st.runtime.run(st.context(prompt, as_requester=continuation)):
-        render_event(st, e)
+    who = (st.requester or st.principal) if continuation else st.principal
+    req = InvokeRequest(
+        InvokeKind.RESUME if continuation else InvokeKind.MESSAGE,
+        st.session_id,
+        uuid.uuid4().hex[:8],
+        who,
+        prompt=prompt,
+        policy=st.policy(),
+        user_token="repl",  # a local user is always present (no real token)
+    )
+    try:
+        async for e in st.host.invoke_stream(req):
+            render_event(st, e)
+    except HostError as e:
+        st.console.print(f"[red]{escape(str(e))}[/red]")
+        return
     await offer_approvals(st)
 
 
@@ -178,8 +194,7 @@ async def offer_approvals(st: ReplState) -> None:
     for a in pending:
         ans = await asyncio.to_thread(
             input,
-            f"[{_who(st.principal)}] Approve '{a.gate}' for skill '{a.skill}' ({a.reason})? "
-            "[y/N] ",
+            f"[{_who(st.principal)}] Approve '{a.gate}' for skill '{a.skill}' ({a.reason})? [y/N] ",
         )
         want = ans.strip().lower() in ("y", "yes")
         try:
@@ -215,8 +230,8 @@ async def offer_approvals(st: ReplState) -> None:
 
 async def cmd_skills(st: ReplState) -> None:
     c = st.console
-    all_skills = await st.runtime.sources.list_skills()
-    plan = await st.runtime.preflight(st.context(""))
+    all_skills = await st.host.runtime.sources.list_skills()
+    plan = await st.host.runtime.preflight(st.context(""))
     hidden = dict(plan.hidden_skills)
     loaded = st.adapter.loaded_skills(st.session_id)
     for m in all_skills:
@@ -305,6 +320,7 @@ async def handle_command(st: ReplState, line: str) -> bool:
     elif cmd == "/new":
         await st.adapter.close_session(st.session_id)
         st.session_id = uuid.uuid4().hex[:12]
+        st.requester = None
         c.print(f"[dim]new session {st.session_id}[/dim]")
     else:
         c.print(f"unknown command {escape(cmd)}; try /help")
@@ -316,9 +332,7 @@ async def repl(st: ReplState) -> None:
     from prompt_toolkit.history import InMemoryHistory
 
     session: PromptSession[str] = PromptSession(history=InMemoryHistory())
-    st.console.print(
-        f"[bold]hollow[/bold] session {st.session_id} as {_who(st.principal)}. /help"
-    )
+    st.console.print(f"[bold]hollow[/bold] session {st.session_id} as {_who(st.principal)}. /help")
     try:
         while True:
             try:
@@ -333,7 +347,8 @@ async def repl(st: ReplState) -> None:
             else:
                 await run_turn(st, line)
     finally:
-        await st.adapter.aclose()
+        await st.host.aclose()
+        await st.stores.aclose()
 
 
 def _who(p) -> str:
@@ -347,18 +362,28 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--roles", default="", help="comma-separated roles, e.g. oncall,dev")
     ap.add_argument("--model", default=None)
     ap.add_argument("--no-router", action="store_true")
+    ap.add_argument(
+        "--session",
+        default=None,
+        help="resume this session id (persistent only with HOLLOW_DATABASE_URL)",
+    )
     ns = ap.parse_args(argv)
     if not Path(ns.config).exists():
         print(f"note: {ns.config} not found, using defaults", file=sys.stderr)
-    st = build_state(
-        ns.config,
-        user=ns.user,
-        roles=[r for r in ns.roles.split(",") if r],
-        model=ns.model,
-        no_router=ns.no_router,
-        console=Console(),
-    )
-    asyncio.run(repl(st))
+
+    async def go() -> None:
+        st = await build_state(
+            ns.config,
+            user=ns.user,
+            roles=[r for r in ns.roles.split(",") if r],
+            model=ns.model,
+            no_router=ns.no_router,
+            console=Console(),
+            session_id=ns.session,
+        )
+        await repl(st)
+
+    asyncio.run(go())
 
 
 if __name__ == "__main__":

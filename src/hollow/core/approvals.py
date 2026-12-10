@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import replace
@@ -29,6 +30,8 @@ class InMemoryApprovalStore:
         reason: str,
         requested_by: str,
         approvers: ApproverPolicy | None = None,
+        skill_digest: str | None = None,
+        expires_at: float | None = None,
     ) -> Approval:
         async with self._lock:
             existing = self._find(session_id, skill, gate)
@@ -42,6 +45,9 @@ class InMemoryApprovalStore:
                 reason=reason,
                 requested_by=requested_by,
                 approvers=approvers or ApproverPolicy(),
+                skill_digest=skill_digest,
+                created_at=time.time(),
+                expires_at=expires_at,
             )
             self._approvals[approval.id] = approval
             self._events[approval.id] = asyncio.Event()
@@ -78,6 +84,21 @@ class InMemoryApprovalStore:
             self._events[approval_id].set()
             return decided
 
+    async def expire_due(self, now: float) -> Sequence[Approval]:
+        """Mark REQUESTED approvals whose expires_at <= now as EXPIRED; return them."""
+        async with self._lock:
+            out = []
+            for aid, a in list(self._approvals.items()):
+                if (
+                    a.state is ApprovalState.REQUESTED
+                    and a.expires_at is not None
+                    and a.expires_at <= now
+                ):
+                    self._approvals[aid] = replace(a, state=ApprovalState.EXPIRED)
+                    self._events[aid].set()
+                    out.append(self._approvals[aid])
+            return out
+
     async def list_for_session(self, session_id: str) -> Sequence[Approval]:
         async with self._lock:
             return [a for a in self._approvals.values() if a.session_id == session_id]
@@ -91,7 +112,9 @@ class InMemoryApprovalStore:
             return self._approvals.get(approval_id)
 
     async def wait(
-        self, approval_id: str, timeout: float | None = None  # noqa: ASYNC109
+        self,
+        approval_id: str,
+        timeout: float | None = None,  # noqa: ASYNC109
     ) -> Approval:
         """Block until the approval is decided or `timeout` seconds pass; returns its current
         state either way (check `.state`). Raises KeyError for an unknown id."""

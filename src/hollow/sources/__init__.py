@@ -3,6 +3,7 @@
 from hollow.sources.base import (
     SkillNotFoundError,
     SkillSourceError,
+    compute_digest,
     materialize,
 )
 from hollow.sources.composite import CompositeSkillSource
@@ -19,5 +20,6 @@ __all__ = [
     "S3SkillSource",
     "SkillNotFoundError",
     "SkillSourceError",
+    "compute_digest",
     "materialize",
 ]

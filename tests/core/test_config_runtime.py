@@ -181,3 +181,10 @@ async def test_concurrent_sessions(env):
     assert all(r[-1].type == "text" for r in results)
     ids = {e.data["approval_id"] for r in results for e in r if e.type == "approval_requested"}
     assert len(ids) == 5
+
+
+def test_approval_ttl_config():
+    from hollow.core.config import HollowConfig
+
+    assert HollowConfig().rbac.approval_ttl_s == 7 * 24 * 3600
+    assert HollowConfig.model_validate({"rbac": {"approval_ttl_s": 60}}).rbac.approval_ttl_s == 60

@@ -1,0 +1,51 @@
+"""Store bundle (`hollow.store`) plus the authorized decide-and-enqueue helper."""
+
+from __future__ import annotations
+
+from hollow.core import rbac
+from hollow.core.types import (
+    Approval,
+    Principal,
+    RoleHierarchy,
+)
+from hollow.store import Stores, open_stores
+
+RESUME_TOPIC = "resume"
+__all__ = ["RESUME_TOPIC", "Stores", "decide_and_enqueue", "open_stores"]
+
+
+async def decide_and_enqueue(
+    stores: Stores,
+    approval_id: str,
+    principal: Principal,
+    *,
+    granted: bool,
+    hierarchy: RoleHierarchy,
+    note: str | None = None,
+    enqueue: bool = True,
+) -> Approval:
+    """Authorized decision plus a `resume` outbox message for the owning session. Raises
+    KeyError / rbac.ApprovalForbidden / ValueError as `rbac.decide` does.
+
+    The decision and the outbox row are one transaction (`Stores.decide_and_enqueue`)."""
+    approval = await stores.approvals.get(approval_id)
+    if approval is None:
+        raise KeyError(f"unknown approval {approval_id!r}")
+    ok, why = rbac.can_approve(principal, approval, hierarchy)
+    if not ok:
+        raise rbac.ApprovalForbidden(why)
+    payload = {"approval_id": approval_id, "granted": granted}
+    if enqueue:
+        return await stores.decide_and_enqueue(
+            approval_id,
+            granted=granted,
+            decided_by=principal.subject,
+            note=note,
+            topic=RESUME_TOPIC,
+            key=approval.session_id,
+            payload=payload,
+            dedupe_key=f"approval:{approval_id}",
+        )
+    return await stores.approvals.decide(
+        approval_id, granted=granted, decided_by=principal.subject, note=note
+    )

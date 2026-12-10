@@ -11,6 +11,7 @@ from hollow.sources import (
     S3SkillSource,
     SkillNotFoundError,
     SkillSourceError,
+    compute_digest,
     materialize,
 )
 
@@ -131,3 +132,19 @@ async def test_stubs(src):
         await src.list_skills()
     with pytest.raises(NotImplementedError):
         await src.fetch("a")
+
+
+async def test_digest_is_stable_and_tracks_content(tmp_path):
+    mk(tmp_path, "alpha", extra={"scripts/run.py": b"v1", "ref/a.md": b"x"})
+    src = LocalSkillSource(tmp_path)
+    (m,) = await src.list_skills()
+    assert m.digest and len(m.digest) == 64
+    assert (await src.fetch("alpha")).manifest.digest == m.digest  # same in list and fetch
+    assert (await LocalSkillSource(tmp_path).list_skills())[0].digest == m.digest
+    (tmp_path / "alpha" / "scripts" / "run.py").write_bytes(b"v2")
+    assert (await src.list_skills())[0].digest != m.digest
+    (tmp_path / "alpha" / "scripts" / "run.py").write_bytes(b"v1")
+    assert (await src.list_skills())[0].digest == m.digest
+    # file boundaries matter: moving bytes between files changes the digest
+    assert compute_digest({"a": b"bc", "d": b""}) != compute_digest({"a": b"b", "d": b"c"})
+    assert compute_digest({"a": b"1", "b": b"2"}) == compute_digest({"b": b"2", "a": b"1"})

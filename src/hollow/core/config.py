@@ -37,6 +37,8 @@ class RBACConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     levels: list[str] = Field(default_factory=lambda: list(RoleHierarchy().levels))
     default_approvers: ApproverConfig = Field(default_factory=ApproverConfig)
+    # A granted approval stops counting this many seconds after it was requested (default 7 days).
+    approval_ttl_s: float = Field(default=7 * 24 * 3600.0, gt=0)
 
     def hierarchy(self) -> RoleHierarchy:
         return RoleHierarchy(tuple(self.levels))

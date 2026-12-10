@@ -52,13 +52,20 @@ async def test_ask_snapshots_approvers_and_authorizes_decision():
 
     # requester can't self-approve, a plain manager can't, a release-manager can
     with pytest.raises(ApprovalForbidden, match="self-approval"):
-        await decide(store, aid, Principal("alice", roles=frozenset({"admin"})), granted=True,
-                     hierarchy=H)
+        await decide(
+            store, aid, Principal("alice", roles=frozenset({"admin"})), granted=True, hierarchy=H
+        )
     with pytest.raises(ApprovalForbidden, match="release-manager"):
-        await decide(store, aid, Principal("bob", roles=frozenset({"manager"})), granted=True,
-                     hierarchy=H)
-    ok = await decide(store, aid, Principal("carol", roles=frozenset({"user", "release-manager"})),
-                      granted=True, hierarchy=H)
+        await decide(
+            store, aid, Principal("bob", roles=frozenset({"manager"})), granted=True, hierarchy=H
+        )
+    ok = await decide(
+        store,
+        aid,
+        Principal("carol", roles=frozenset({"user", "release-manager"})),
+        granted=True,
+        hierarchy=H,
+    )
     assert ok.decided_by == "carol"
     assert (await eng.evaluate(Stage.LOAD, ctx("alice"), skill)).verdict is Verdict.ALLOW
     # approval is session-scoped
@@ -71,6 +78,7 @@ def test_default_approvers_admin_only():
     eng = GateEngine(GateRegistry(), InMemoryApprovalStore())
     assert eng.default_approvers == ApproverPolicy(min_level="admin")
     from hollow.core.types import Approval
+
     a = Approval("x", "s", None, "g", "r", "alice", approvers=eng.default_approvers)
     assert not can_approve(Principal("bob", roles=frozenset({"director"})), a, H)[0]
     assert can_approve(Principal("bob", roles=frozenset({"admin"})), a, H)[0]

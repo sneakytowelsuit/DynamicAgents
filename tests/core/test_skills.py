@@ -30,9 +30,7 @@ def test_parse_good():
     assert r.body.strip() == "# Body"
 
 
-@pytest.mark.parametrize(
-    "name", ["Bad", "-a", "a-", "a--b", "a_b", "x" * 65, ""]
-)
+@pytest.mark.parametrize("name", ["Bad", "-a", "a-", "a--b", "a_b", "x" * 65, ""])
 def test_bad_names(name):
     text = f'---\nname: "{name}"\ndescription: d\n---\n'
     assert validate(text)

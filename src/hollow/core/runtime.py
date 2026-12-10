@@ -9,6 +9,7 @@ import asyncio
 import logging
 import re
 from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -110,7 +111,44 @@ class HollowRuntime:
             return Plan(ctx, True, tuple(halt_reasons), (), hidden, route, tuple(decisions))
 
         visible = tuple(m for m in candidates if m.name not in hidden)
+        notes.extend(ctx.extra.get("context_notes", ()))
         return Plan(ctx, False, (), visible, hidden, route, tuple(decisions), tuple(notes))
+
+    async def rehydrate(self, plan: Plan) -> tuple[Plan, list[HollowEvent]]:
+        """Cold start: skills recorded as loaded by earlier turns (`ctx.extra["loaded_skills"]`)
+        are re-unlocked only if their LOAD gates pass again. The passing names go to
+        `ctx.extra["rehydrated_skills"]` for the adapter; the rest become context notes (and
+        gate/approval events), because the model's transcript still believes they are loaded."""
+        ctx = plan.request
+        names: list[str] = list(ctx.extra.get("loaded_skills") or ())
+        visible = {m.name: m for m in plan.visible_skills}
+        ok: list[str] = []
+        notes: list[str] = []
+        events: list[HollowEvent] = []
+
+        def ev(type_: Any, **data: Any) -> HollowEvent:
+            return HollowEvent(type_, ctx.session_id, ctx.request_id, data)
+
+        for name in names:
+            m = visible.get(name)
+            if m is None:
+                notes.append(f"Skill '{name}' was loaded earlier but is not available now.")
+                continue
+            d = await self.engine.evaluate(Stage.LOAD, ctx, m)
+            if d.allowed:
+                ok.append(name)
+                continue
+            events.append(ev("gate", **decision_summary(d), rehydrated=True))
+            for o in d.outcomes:
+                if o.result.verdict is Verdict.PENDING:
+                    events.append(_approval_event(ev, d, o))
+            why = "; ".join(d.reasons) or "a gate failed"
+            notes.append(
+                f"Skill '{name}' was loaded earlier but its gates no longer pass ({why}). "
+                "Its tools are locked again; tell the user."
+            )
+        ctx.extra["rehydrated_skills"] = ok
+        return replace(plan, context_notes=(*plan.context_notes, *notes)), events
 
     # -- steps 4-5 ---------------------------------------------------------------------
 
@@ -137,6 +175,10 @@ class HollowRuntime:
             return
 
         try:
+            if ctx.extra.get("loaded_skills"):
+                plan, extra_events = await self.rehydrate(plan)
+                for e in extra_events:
+                    yield e
             workspace = self.workspace_for(ctx.session_id)
             bundles = await self._fetch(plan.visible_skills)
             materialize(bundles, self.skills_dir(workspace), prune=True)

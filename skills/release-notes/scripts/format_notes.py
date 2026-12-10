@@ -1,4 +1,7 @@
-"""Group `type: summary` lines from stdin into markdown release notes. Usage: format_notes.py VERSION"""
+"""Group `type: summary` lines from stdin into markdown release notes.
+
+Usage: format_notes.py VERSION
+"""
 import sys
 from datetime import date
 

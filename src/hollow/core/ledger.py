@@ -138,5 +138,3 @@ class SessionLedger:
     def _base_matches(pattern: str, tool_name: str) -> bool:
         tool, arg = _parse_pattern(pattern)
         return arg is None and fnmatchcase(tool_name, tool)
-
-

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +29,7 @@ class SessionState:
     client: Any = None
     signature: tuple[Any, ...] | None = None
     sdk_session_id: str | None = None
+    last_used: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # one turn at a time per session
 
     def update_plan(self, plan: Plan) -> None:

@@ -1,35 +1,42 @@
-"""Sessions, per-session event logs, and turn orchestration.
+"""Control plane: sessions, turns, approvals over the stores (SessionStore, EventLog,
+ApprovalStore, Outbox) and a RuntimeClient. It never runs a turn itself.
 
-State is in-memory behind the small `SessionStore` / `EventLog` protocols so phase 3 can
-swap in persistence (Temporal). Subscribers read the log by index, so a slow SSE client
-can never block or grow a queue behind the runner: it just reads later (or reconnects with
-Last-Event-ID and replays).
+* messages -> `InvokeRequest(MESSAGE, user_token=<caller's bearer>)` via the RuntimeClient;
+* approval decisions -> decide + `resume` outbox message (atomically when the stores can), then
+  `OutboxWorker` delivers `InvokeRequest(APPROVAL_DECIDED, principal=session owner,
+  user_token=None)` with backoff;
+* `sweep_expired` marks lapsed approvals EXPIRED and tells the session's stream.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import re
 import time
 import uuid
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any
 
 from hollow.core import rbac
-from hollow.core.runtime import HollowRuntime
 from hollow.core.types import (
     Approval,
     ApprovalState,
-    ApprovalStore,
     HollowEvent,
+    InvokeKind,
+    InvokeRequest,
     Policy,
     Principal,
-    RequestContext,
+    RuntimeClient,
+    SessionRecord,
+    StoredEvent,
 )
+from hollow.host.errors import Busy
+from hollow.host.stores import RESUME_TOPIC, Stores, decide_and_enqueue
 
 log = logging.getLogger(__name__)
 EXCERPT = 200
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 class NotFound(Exception):
@@ -40,90 +47,20 @@ class Conflict(Exception):
     pass
 
 
-class EventLog(Protocol):
-    def append(self, type: str, request_id: str, data: dict[str, Any]) -> dict[str, Any]: ...
-
-    def since(self, seq: int) -> list[dict[str, Any]]: ...
-
-    async def wait_after(self, seq: int, timeout: float) -> None:  # noqa: ASYNC109
-        """Return when an event with seq > `seq` exists, or after `timeout`."""
-        ...
+class InvalidId(ValueError):
+    pass
 
 
-class InMemoryEventLog:
-    def __init__(self, session_id: str) -> None:
-        self.session_id = session_id
-        self._events: list[dict[str, Any]] = []
-        self._waiters: set[asyncio.Event] = set()
-
-    def append(self, type: str, request_id: str, data: dict[str, Any]) -> dict[str, Any]:
-        env = {
-            "type": type,
-            "session_id": self.session_id,
-            "request_id": request_id,
-            "seq": len(self._events) + 1,
-            "ts": time.time(),
-            "data": data,
-        }
-        self._events.append(env)
-        for w in self._waiters:
-            w.set()
-        return env
-
-    def since(self, seq: int) -> list[dict[str, Any]]:
-        return self._events[max(seq, 0) :]
-
-    async def wait_after(self, seq: int, timeout: float) -> None:  # noqa: ASYNC109
-        if len(self._events) > seq:
-            return
-        w = asyncio.Event()
-        self._waiters.add(w)
-        try:
-            await asyncio.wait_for(w.wait(), timeout)
-        except TimeoutError:
-            pass
-        finally:
-            self._waiters.discard(w)
-
-
-@dataclass
-class Session:
-    id: str
-    title: str
-    owner: Principal  # latest principal of the owner (roles refreshed on each owner call)
-    created_at: float
-    log: EventLog
-    running: bool = False
-    last_request_id: str = ""
-    prompts: dict[str, str] = field(default_factory=dict)  # request_id -> prompt
-
-    def public(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "title": self.title,
-            "owner": self.owner.subject,
-            "created_at": self.created_at,
-        }
-
-
-class SessionStore(Protocol):
-    def add(self, s: Session) -> None: ...
-    def get(self, session_id: str) -> Session | None: ...
-    def list_owned(self, subject: str) -> list[Session]: ...
-
-
-class InMemorySessionStore:
-    def __init__(self) -> None:
-        self._s: dict[str, Session] = {}
-
-    def add(self, s: Session) -> None:
-        self._s[s.id] = s
-
-    def get(self, session_id: str) -> Session | None:
-        return self._s.get(session_id)
-
-    def list_owned(self, subject: str) -> list[Session]:
-        return [s for s in self._s.values() if s.owner.subject == subject]
+def envelope(s: StoredEvent) -> dict[str, Any]:
+    e = s.event
+    return {
+        "type": e.type,
+        "session_id": e.session_id,
+        "request_id": e.request_id,
+        "seq": s.seq,
+        "ts": s.ts,
+        "data": dict(e.data),
+    }
 
 
 def approval_json(a: Approval) -> dict[str, Any]:
@@ -142,143 +79,148 @@ def approval_json(a: Approval) -> dict[str, Any]:
         "state": a.state.value,
         "decided_by": a.decided_by,
         "note": a.note,
+        "expires_at": a.expires_at,
     }
 
 
-class SessionManager:
+def public(r: SessionRecord) -> dict[str, Any]:
+    return {"id": r.id, "title": r.title, "owner": r.owner.subject, "created_at": r.created_at}
+
+
+def is_running(events: list[StoredEvent]) -> bool:
+    """A turn is running while the latest user_prompt has no `done` after it."""
+    for s in reversed(events):
+        if s.event.type == "done":
+            return False
+        if s.event.type == "user_prompt":
+            return True
+    return False
+
+
+class ControlPlane:
     def __init__(
         self,
-        runtime: HollowRuntime,
-        approvals: ApprovalStore,
+        stores: Stores,
+        client: RuntimeClient,
+        hierarchy: rbac.RoleHierarchy,
         *,
         auto_resume_on_grant: bool = True,
-        store: SessionStore | None = None,
     ):
-        self.runtime = runtime
-        self.approvals = approvals
+        self.stores = stores
+        self.client = client
+        self.hierarchy = hierarchy
         self.auto_resume = auto_resume_on_grant
-        self.store = store or InMemorySessionStore()
-        self.hierarchy = runtime.config.rbac.hierarchy()
-        self._tasks: set[asyncio.Task[None]] = set()
-        self._approval_prompt: dict[str, str] = {}  # approval_id -> triggering prompt
 
     # -- sessions ------------------------------------------------------------------------
 
-    def create(self, principal: Principal, title: str | None) -> Session:
-        sid = uuid.uuid4().hex[:12]
-        s = Session(sid, title or "New session", principal, time.time(), InMemoryEventLog(sid))
-        self.store.add(s)
-        return s
+    async def create(
+        self, principal: Principal, title: str | None, session_id: str | None = None
+    ) -> SessionRecord:
+        if session_id is not None and not SESSION_ID.fullmatch(session_id):
+            raise InvalidId("session id must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+        sid = session_id or uuid.uuid4().hex[:12]
+        rec = await self.stores.sessions.create(
+            SessionRecord(sid, principal, title or "New session", time.time())
+        )
+        if rec.owner.subject != principal.subject:
+            raise Conflict(f"session {sid} already exists")
+        return rec
 
-    def list_owned(self, principal: Principal) -> list[Session]:
-        return sorted(self.store.list_owned(principal.subject), key=lambda s: -s.created_at)
+    async def list_owned(self, principal: Principal) -> list[SessionRecord]:
+        recs = await self.stores.sessions.list_for_owner(principal.subject)
+        return sorted(recs, key=lambda r: -r.created_at)
 
-    def get_owned(self, session_id: str, principal: Principal) -> Session:
+    async def get_owned(self, session_id: str, principal: Principal) -> SessionRecord:
         """404 (not 403) for other people's sessions, so ids don't leak."""
-        s = self.store.get(session_id)
-        if s is None or s.owner.subject != principal.subject:
+        r = await self.stores.sessions.get(session_id)
+        if r is None or r.owner.subject != principal.subject:
             raise NotFound(session_id)
-        s.owner = principal  # refresh roles
-        return s
+        return r
+
+    async def history(self, session_id: str) -> tuple[list[dict[str, Any]], bool]:
+        evs = list(await self.stores.events.since(session_id, 0))
+        return [envelope(s) for s in evs], is_running(evs)
 
     # -- turns ---------------------------------------------------------------------------
 
-    def start_turn(
+    async def start_turn(
         self,
-        s: Session,
+        record: SessionRecord,
+        principal: Principal,
         prompt: str,
-        policy: Policy | None = None,
-        *,
-        continuation: bool = False,
+        policy: Policy | None,
+        user_token: str | None,
     ) -> str:
-        if s.running:
-            raise Conflict("a turn is already running in this session")
         rid = uuid.uuid4().hex[:8]
-        s.running = True
-        s.last_request_id = rid
-        s.prompts[rid] = prompt
-        ctx = RequestContext(
-            s.id,
+        req = InvokeRequest(
+            InvokeKind.MESSAGE,
+            record.id,
             rid,
-            s.owner,
-            prompt,
-            policy or Policy(),
-            approvals=self.approvals,
-            rbac=self.hierarchy,
-        )
-        task = asyncio.create_task(self._run(s, ctx, continuation))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-        return rid
-
-    async def _run(self, s: Session, ctx: RequestContext, continuation: bool) -> None:
-        rid = ctx.request_id
-        s.log.append(
-            "user_prompt",
-            rid,
-            {
-                "prompt": ctx.prompt,
-                "principal": ctx.principal.subject,
-                "continuation": continuation,
-            },
+            principal,
+            prompt=prompt,
+            policy=policy,
+            user_token=user_token,
         )
         try:
-            async for e in self.runtime.run(ctx):
-                self._record(s, e)
-        except asyncio.CancelledError:
-            raise
-        except Exception as ex:
-            log.exception("turn failed")
-            s.log.append("error", rid, {"message": f"{type(ex).__name__}: {ex}"})
-        finally:
-            s.running = False
-
-    def _record(self, s: Session, e: HollowEvent) -> None:
-        data = dict(e.data)
-        if e.type == "approval_requested" and data.get("approval_id"):
-            self._approval_prompt[data["approval_id"]] = s.prompts.get(e.request_id, "")
-        if e.type == "done":
-            s.running = False  # before the event is visible, so a client can post right away
-        s.log.append(e.type, e.request_id, data)
-
-    async def aclose(self) -> None:
-        for t in list(self._tasks):
-            t.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+            await self.client.invoke(req)
+        except Busy as e:
+            raise Conflict("a turn is already running in this session") from e
+        return rid
 
     # -- approvals -----------------------------------------------------------------------
 
-    def _view(self, a: Approval, principal: Principal) -> dict[str, Any]:
+    async def _excerpt(self, a: Approval) -> str:
+        """The prompt of the turn that raised the approval, found from the event log."""
+        evs = await self.stores.events.since(a.session_id, 0)
+        rid = next(
+            (
+                s.event.request_id
+                for s in evs
+                if s.event.type == "approval_requested" and s.event.data.get("approval_id") == a.id
+            ),
+            None,
+        )
+        prompt = next(
+            (
+                str(s.event.data.get("prompt", ""))
+                for s in evs
+                if s.event.type == "user_prompt" and s.event.request_id == rid
+            ),
+            "",
+        )
+        return prompt[:EXCERPT] + ("…" if len(prompt) > EXCERPT else "")
+
+    async def _view(self, a: Approval, principal: Principal) -> dict[str, Any]:
         ok, why = rbac.can_approve(principal, a, self.hierarchy)
         if a.state is not ApprovalState.REQUESTED:
             ok, why = False, f"already {a.state.value}"
-        s = self.store.get(a.session_id)
-        prompt = self._approval_prompt.get(a.id, "")
+        s = await self.stores.sessions.get(a.session_id)
         return {
             **approval_json(a),
             "session_title": s.title if s else None,
             "requested_by_name": s.owner.name if s else None,
-            "prompt_excerpt": prompt[:EXCERPT] + ("…" if len(prompt) > EXCERPT else ""),
+            "prompt_excerpt": await self._excerpt(a),
             "can_decide": ok,
             "why": why,
         }
 
-    async def session_approvals(self, s: Session, principal: Principal) -> list[dict[str, Any]]:
-        return [self._view(a, principal) for a in await self.approvals.list_for_session(s.id)]
+    async def session_approvals(self, record: SessionRecord, principal: Principal):
+        items = await self.stores.approvals.list_for_session(record.id)
+        return [await self._view(a, principal) for a in items]
 
     async def inbox(self, principal: Principal, state: str = "requested") -> list[dict[str, Any]]:
         if state == "requested":
-            items: Sequence[Approval] = await self.approvals.list_pending()
+            items: list[Approval] = list(await self.stores.approvals.list_pending())
         else:
             items = [
                 a
-                for s in self.store.list_owned(principal.subject)
-                for a in await self.approvals.list_for_session(s.id)
+                for r in await self.stores.sessions.list_for_owner(principal.subject)
+                for a in await self.stores.approvals.list_for_session(r.id)
                 if state == "all" or a.state.value == state
             ]
         out = []
         for a in items:
-            v = self._view(a, principal)
+            v = await self._view(a, principal)
             if v["can_decide"] or a.requested_by == principal.subject:
                 out.append(v)
         return out
@@ -288,40 +230,115 @@ class SessionManager:
     ) -> dict[str, Any]:
         """Raises NotFound, rbac.ApprovalForbidden, Conflict."""
         try:
-            a = await rbac.decide(
-                self.approvals,
+            a = await decide_and_enqueue(
+                self.stores,
                 approval_id,
                 principal,
                 granted=granted,
                 hierarchy=self.hierarchy,
                 note=note,
+                enqueue=self.auto_resume,
             )
         except KeyError as e:
             raise NotFound(approval_id) from e
         except ValueError as e:
             raise Conflict(str(e)) from e
-        s = self.store.get(a.session_id)
-        if s is not None:
-            s.log.append(
+        await self._emit(
+            a.session_id,
+            "approval_decided",
+            {
+                "approval_id": a.id,
+                "skill": a.skill,
+                "gate": a.gate,
+                "granted": granted,
+                "state": a.state.value,
+                "decided_by": principal.subject,
+                "decided_by_name": principal.name,
+                "note": note,
+            },
+        )
+        return await self._view(a, principal)
+
+    async def _emit(self, session_id: str, type_: Any, data: dict[str, Any]) -> None:
+        evs = await self.stores.events.since(session_id, 0)
+        rid = next((s.event.request_id for s in reversed(evs) if s.event.request_id), "")
+        await self.stores.events.append(HollowEvent(type_, session_id, rid, data))
+
+    async def sweep_expired(self) -> list[Approval]:
+        expired = list(await self.stores.approvals.expire_due(time.time()))
+        for a in expired:
+            await self._emit(
+                a.session_id,
                 "approval_decided",
-                s.last_request_id,
                 {
                     "approval_id": a.id,
                     "skill": a.skill,
                     "gate": a.gate,
-                    "granted": granted,
-                    "state": a.state.value,
-                    "decided_by": principal.subject,
-                    "decided_by_name": principal.name,
-                    "note": note,
+                    "granted": False,
+                    "state": "expired",
                 },
             )
-            if granted and self.auto_resume and not s.running:
-                who = principal.name or principal.subject
-                self.start_turn(
-                    s,
-                    f"Approval for {a.skill} was granted by {who}; "
-                    "continue the original request.",
-                    continuation=True,
-                )  # runs as the session owner, never the approver
-        return self._view(a, principal)
+        return expired
+
+
+class OutboxWorker:
+    """Delivers `resume` outbox messages to the runtime as APPROVAL_DECIDED invocations run as
+    the session owner with no user token. Failures (Busy, runtime down) retry with backoff;
+    redelivery is idempotent because the request id derives from the approval id."""
+
+    def __init__(
+        self,
+        stores: Stores,
+        client: RuntimeClient,
+        *,
+        poll_s: float = 1.0,
+        max_backoff_s: float = 300.0,
+    ):
+        self.stores = stores
+        self.client = client
+        self.poll_s = poll_s
+        self.max_backoff_s = max_backoff_s
+        self._stop = asyncio.Event()
+
+    async def run_once(self) -> int:
+        msgs = await self.stores.outbox.claim(RESUME_TOPIC, 10, 60.0)
+        for m in msgs:
+            try:
+                sid = m.key
+                rec = await self.stores.sessions.get(sid)
+                if rec is None:
+                    log.warning("dropping resume for unknown session %s", sid)
+                    await self.stores.outbox.complete(m.id)
+                    continue
+                aid = str(m.payload["approval_id"])
+                await self.client.invoke(
+                    InvokeRequest(
+                        InvokeKind.APPROVAL_DECIDED,
+                        sid,
+                        f"approval:{aid}",
+                        rec.owner,
+                        approval_id=aid,
+                        user_token=None,
+                    )
+                )
+                await self.stores.outbox.complete(m.id)
+            except Exception as e:
+                delay = min(2.0 ** max(m.attempts - 1, 0), self.max_backoff_s)
+                if not isinstance(e, Busy):
+                    log.warning("resume delivery failed (%s): %s", m.id, e)
+                await self.stores.outbox.retry_later(m.id, f"{type(e).__name__}: {e}", delay)
+        return len(msgs)
+
+    async def run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                n = await self.run_once()
+            except Exception:
+                log.exception("outbox worker iteration failed")
+                n = 0
+            if n == 0:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stop.wait(), self.poll_s)
+
+    def stop(self) -> None:
+        self._stop.set()

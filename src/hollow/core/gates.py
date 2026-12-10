@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import time
 from collections.abc import Callable, Sequence
 from fnmatch import fnmatchcase
 
@@ -110,19 +111,19 @@ class GateEngine:
         *,
         timeout_s: float = 10.0,
         default_approvers: ApproverPolicy | None = None,
+        approval_ttl_s: float = 7 * 24 * 3600.0,
     ):
         self.registry = registry or default_registry
         self.approvals = approvals
         self.timeout_s = timeout_s
         # Used for ASK gates that don't declare `approvers`. Fail-safe default: admins only.
         self.default_approvers = default_approvers or ApproverPolicy(min_level="admin")
+        self.approval_ttl_s = approval_ttl_s
 
     async def preconditions(self, ctx: RequestContext, names: Sequence[str]) -> Decision:
         return await self._decide(Stage.PRECONDITION, ctx, None, names, override=None)
 
-    async def evaluate(
-        self, stage: Stage, ctx: RequestContext, skill: SkillManifest
-    ) -> Decision:
+    async def evaluate(self, stage: Stage, ctx: RequestContext, skill: SkillManifest) -> Decision:
         policy = check_policy(ctx.policy, skill.name)
         if policy.verdict is not Verdict.ALLOW:
             outcome = GateOutcome(POLICY_GATE, policy, OnDeny.DENY)
@@ -194,21 +195,36 @@ class GateEngine:
         skill = gctx.skill.name if gctx.skill else None
         key = {"session_id": req.session_id, "skill": skill, "gate": spec.name}
         found: Approval | None = await store.find(**key)
+        digest = gctx.skill.digest if gctx.skill else None
         if found is not None:
-            if found.state is ApprovalState.GRANTED:
+            stale = _stale_reason(found, digest)
+            if found.state is ApprovalState.GRANTED and stale is None:
                 return GateResult.allow()
-            if found.state is ApprovalState.REJECTED:
+            if found.state is ApprovalState.GRANTED:
+                reason = f"{reason} ({stale}; a new approval is required)"
+            elif found.state is ApprovalState.REJECTED:
                 note = f": {found.note}" if found.note else ""
                 return GateResult.deny(f"approval rejected by {found.decided_by}{note}")
-            if found.state is ApprovalState.REQUESTED:
+            elif found.state is ApprovalState.REQUESTED:
                 return GateResult.pending(f"awaiting approval: {reason}", found.id)
         created = await store.request(
             **key,
             reason=reason,
             requested_by=req.principal.subject,
             approvers=spec.approvers or self.default_approvers,
+            skill_digest=digest,
+            expires_at=time.time() + self.approval_ttl_s,
         )
         return GateResult.pending(f"awaiting approval: {reason}", created.id)
+
+
+def _stale_reason(a: Approval, current_digest: str | None) -> str | None:
+    """Why a GRANTED approval no longer counts (treated as absent), or None if it is valid."""
+    if a.skill_digest and current_digest and a.skill_digest != current_digest:
+        return "the skill changed since it was approved"
+    if a.expires_at is not None and time.time() > a.expires_at:
+        return "the approval expired"
+    return None
 
 
 def _no_ask(mode: OnDeny | None) -> OnDeny:

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import shutil
 from collections.abc import Iterable, Mapping
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 from hollow.core.skills import SKILL_FILE, SkillParseError, parse_skill_md, validate_skill_name
@@ -45,6 +47,16 @@ def is_within(path: Path, root: Path) -> bool:
     return True
 
 
+def compute_digest(files: Mapping[str, bytes]) -> str:
+    """sha256 over path-sorted (relpath, bytes) pairs; length-prefixed so boundaries can't blur."""
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        name = rel.encode()
+        h.update(len(name).to_bytes(8, "big") + name)
+        h.update(len(files[rel]).to_bytes(8, "big") + files[rel])
+    return h.hexdigest()
+
+
 def bundle_from_files(
     files: Mapping[str, bytes], *, dir_name: str, source: str, strict: bool = True
 ) -> SkillBundle:
@@ -63,7 +75,8 @@ def bundle_from_files(
         raise SkillSourceError(f"skill {dir_name!r}: {'; '.join(parsed.problems)}")
     for w in parsed.warnings:
         log.warning("skill %s: %s", dir_name, w)
-    return SkillBundle(manifest=parsed.manifest, files=dict(files))
+    manifest = replace(parsed.manifest, digest=compute_digest(files))
+    return SkillBundle(manifest=manifest, files=dict(files))
 
 
 def manifest_from_files(

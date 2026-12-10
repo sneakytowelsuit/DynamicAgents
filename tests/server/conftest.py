@@ -13,13 +13,21 @@ import httpx
 import pytest
 import uvicorn
 
-from hollow.core.approvals import InMemoryApprovalStore
 from hollow.core.config import HollowConfig
 from hollow.core.gates import GateEngine, GateRegistry
-from hollow.core.runtime import HollowRuntime
 from hollow.core.types import ApproverPolicy, HollowEvent, Plan, Stage, Verdict
+from hollow.host import AgentHost
 from hollow.server.app import create_app
 from hollow.sources import LocalSkillSource
+from hollow.store import Stores, open_stores
+
+
+def make_stores() -> Stores:
+    async def go() -> Stores:
+        return await open_stores(None)
+
+    return asyncio.run(go())
+
 
 SKILL = """---
 name: deploy-prod
@@ -40,12 +48,14 @@ class FakeAdapter:
     def __init__(self, engine: GateEngine):
         self.engine = engine
         self.release = threading.Event()
+        self.seen: list[dict] = []
 
     def factory(self, plan: Plan) -> FakeAdapter:
         return self
 
     async def run(self, plan: Plan, workspace: Path):
         req = plan.request
+        self.seen.append(dict(req.extra))
 
         def ev(type_: str, **data: object) -> HollowEvent:
             return HollowEvent(type_, req.session_id, req.request_id, data)  # type: ignore[arg-type]
@@ -96,17 +106,17 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Server]:
         message="release not approved",
         approvers=ApproverPolicy(roles=frozenset({"release-manager"}), min_level="director"),
     )(lambda ctx: False)
-    approvals = InMemoryApprovalStore()
+    stores = make_stores()
     engine = GateEngine(
         registry,
-        approvals,
+        stores.approvals,
         default_approvers=config.rbac.default_approvers.to_policy(),
     )
     adapter = FakeAdapter(engine)
-    runtime = HollowRuntime(
-        config, [LocalSkillSource(tmp_path / "skills")], engine, None, adapter.factory
+    host = AgentHost(
+        config, stores, engine, None, adapter, sources=[LocalSkillSource(tmp_path / "skills")]
     )
-    app = create_app(runtime=runtime, approvals=approvals)
+    app = create_app(host=host, outbox_poll_s=0.05)
     srv = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="on")
     )

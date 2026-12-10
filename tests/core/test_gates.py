@@ -18,7 +18,10 @@ from hollow.core.types import (
 
 def ctx(session="s1", policy=None):
     return RequestContext(
-        session_id=session, request_id="r", principal=Principal("u"), prompt="p",
+        session_id=session,
+        request_id="r",
+        principal=Principal("u"),
+        prompt="p",
         policy=policy or Policy(),
     )
 
@@ -191,3 +194,93 @@ async def test_sync_predicate_timeout_does_not_block_loop():
     d = await e.evaluate(Stage.LOAD, ctx(), skill("sync_slow"))
     assert time.monotonic() - t0 < 0.6
     assert d.verdict is Verdict.DENY and "timed out" in d.reasons[0]
+
+
+# -- approval pinning: skill digest + expiry -------------------------------------------------
+
+
+@pytest.fixture
+def ask_engine(reg):
+    store = InMemoryApprovalStore()
+    return GateEngine(reg, store, approval_ttl_s=100), store
+
+
+def digested(digest, name="sk"):
+    return SkillManifest(name=name, description="d", source="t", requires=("asky",), digest=digest)
+
+
+async def test_request_carries_digest_and_ttl(ask_engine):
+    import time
+
+    e, store = ask_engine
+    t0 = time.time()
+    d = await e.evaluate(Stage.LOAD, ctx(), digested("d1"))
+    a = await store.get(d.outcomes[0].result.approval_id)
+    assert a.skill_digest == "d1" and a.created_at >= t0
+    assert t0 + 99 <= a.expires_at <= time.time() + 100
+
+
+async def test_granted_approval_is_pinned_to_digest(ask_engine):
+    e, store = ask_engine
+    d = await e.evaluate(Stage.LOAD, ctx(), digested("d1"))
+    await store.decide(d.outcomes[0].result.approval_id, granted=True, decided_by="boss")
+    assert (await e.evaluate(Stage.LOAD, ctx(), digested("d1"))).allowed
+    # the skill changed: the old grant is ignored and a NEW approval is requested
+    d2 = await e.evaluate(Stage.LOAD, ctx(), digested("d2"))
+    assert d2.verdict is Verdict.PENDING
+    assert "skill changed" in d2.reasons[0]
+    new = await store.get(d2.outcomes[0].result.approval_id)
+    assert new.skill_digest == "d2" and new.id != d.outcomes[0].result.approval_id
+    # still pending while nobody decides; the first grant stays valid history
+    d3 = await e.evaluate(Stage.LOAD, ctx(), digested("d2"))
+    assert d3.outcomes[0].result.approval_id == new.id
+
+
+async def test_granted_approval_expires(reg, monkeypatch):
+    import time as t
+
+    store = InMemoryApprovalStore()
+    e = GateEngine(reg, store, approval_ttl_s=50)
+    d = await e.evaluate(Stage.LOAD, ctx(), digested("d1"))
+    await store.decide(d.outcomes[0].result.approval_id, granted=True, decided_by="boss")
+    assert (await e.evaluate(Stage.LOAD, ctx(), digested("d1"))).allowed
+    real = t.time
+    monkeypatch.setattr("hollow.core.gates.time.time", lambda: real() + 51)
+    d2 = await e.evaluate(Stage.LOAD, ctx(), digested("d1"))
+    assert d2.verdict is Verdict.PENDING and "expired" in d2.reasons[0]
+
+
+async def test_no_digest_means_no_pinning(ask_engine):
+    e, store = ask_engine
+    d = await e.evaluate(Stage.LOAD, ctx(), skill("asky"))
+    await store.decide(d.outcomes[0].result.approval_id, granted=True, decided_by="boss")
+    assert (await e.evaluate(Stage.LOAD, ctx(), skill("asky"))).allowed
+
+
+async def test_expire_due_sweeps_requested_only():
+    import time
+
+    store = InMemoryApprovalStore()
+    a = await store.request(
+        session_id="s",
+        skill="x",
+        gate="g",
+        reason="r",
+        requested_by="u",
+        expires_at=time.time() - 1,
+    )
+    b = await store.request(
+        session_id="s",
+        skill="y",
+        gate="g",
+        reason="r",
+        requested_by="u",
+        expires_at=time.time() + 100,
+    )
+    out = await store.expire_due(time.time())
+    assert [x.id for x in out] == [a.id] and out[0].state.value == "expired"
+    assert (await store.get(b.id)).state.value == "requested"
+    assert await store.expire_due(time.time()) == []
+    # an expired request can be asked again
+    again = await store.request(session_id="s", skill="x", gate="g", reason="r", requested_by="u")
+    assert again.id != a.id
