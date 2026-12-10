@@ -76,10 +76,32 @@ processes:
       period_seconds: 3
     availability: { restart: on_failure, backoff_seconds: 3, max_restarts: 3 }
 
-  # Phase 3 (workflows): uncomment, and add `temporal: { condition: process_started }`
-  # to whatever depends on it.
-  # temporal:
-  #   command: temporal server start-dev --db-filename .state/temporal.db --ui-port 8233
-  #   log_location: .state/logs/temporal.log
-  #   readiness_probe:
-  #     http_get: { host: localhost, port: 8233, path: / }
+  # --- Temporal (optional; docs/temporal.md) -------------------------------------------------
+  # Both processes are `disabled: true`: `nix run .#dev` starts everything else and leaves these
+  # off, so the API keeps the default Postgres outbox + sweeper. To try Temporal:
+  #   1. `HOLLOW_ORCHESTRATOR=temporal nix run .#dev`  (process-compose passes your shell env to
+  #      `api`; the API then embeds the Temporal worker, so no separate worker is needed), and
+  #   2. start `temporal` in the TUI (arrow to it, press the start key shown in the footer), or
+  #      uncomment `disabled: true` -> remove it. The API retries nothing if Temporal is down at
+  #      boot: it fails fast, so start `temporal` first and restart `api`.
+  # `temporal-worker` is only for a split deployment (HOLLOW_TEMPORAL_EMBED_WORKER=0 on api).
+  temporal:
+    command: temporal server start-dev --db-filename .state/temporal.db --ui-port 8233
+    disabled: true
+    log_location: .state/logs/temporal.log
+    readiness_probe:
+      http_get: { host: localhost, port: 8233, path: / }
+      initial_delay_seconds: 3
+      period_seconds: 3
+    availability: { restart: on_failure, backoff_seconds: 3, max_restarts: 3 }
+
+  temporal-worker:
+    command: hollow-temporal-worker
+    disabled: true
+    log_location: .state/logs/temporal-worker.log
+    environment:
+      - "HOLLOW_DATABASE_URL=postgresql://localhost:5433/hollow"
+      - "HOLLOW_RUNTIME_URL=http://127.0.0.1:8000"   # needs a REST runtime; see docs/temporal.md
+    depends_on:
+      postgres: { condition: process_healthy }
+      temporal: { condition: process_healthy }

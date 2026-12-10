@@ -13,6 +13,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from hollow.core.types import ApproverPolicy, IdentityMode, McpServerSpec, RoleHierarchy
+from hollow.orchestration.config import OrchestratorConfig
 
 
 class SourceConfig(BaseModel):
@@ -111,6 +112,8 @@ class HollowConfig(BaseModel):
     mcp_servers: list[McpServerConfig] = Field(default_factory=list)
     # Parsed by hollow.identity.load_identity_config (secrets are env var NAMES, not values).
     identity: dict[str, Any] | None = None
+    # outbox (default) | temporal; env HOLLOW_ORCHESTRATOR / HOLLOW_TEMPORAL_* override it.
+    orchestrator: OrchestratorConfig = Field(default_factory=OrchestratorConfig)
 
 
 def default_config() -> HollowConfig:

@@ -92,3 +92,15 @@ approvals:
   summarizer: { provider: auto, model: claude-haiku-5-5, timeout: 30 }
   standing_max_duration_s: 2592000       # 30 days
 
+
+# Orchestrator for the time-based approval duties (delivery retries, not_before, deadline expiry,
+# snooze reminders). docs/temporal.md. Commented out because HollowConfig (extra="forbid") does not
+# have the field yet; until it does, select with HOLLOW_ORCHESTRATOR=temporal (+ HOLLOW_TEMPORAL_*).
+# Schema: hollow.orchestration.config.OrchestratorConfig.
+orchestrator:
+  kind: outbox            # outbox (default: Postgres outbox + sweeper) | temporal
+  temporal:
+    address: localhost:7233
+    namespace: default
+    task_queue: hollow
+    embed_worker: true    # API process also runs the worker (needed for reminder notifications)

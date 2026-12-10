@@ -9,10 +9,54 @@ services:
       HOLLOW_DATABASE_URL: postgresql://hollow:hollow@postgres:5432/hollow
       HOLLOW_RUNTIME_URL: http://runtime:8080
       HOLLOW_RUNTIME_SECRET: ${HOLLOW_RUNTIME_SECRET:-demo-runtime-secret-change-me}
+      # Orchestrator (docs/temporal.md): `outbox` (default) or `temporal`. With `temporal`, start
+      # the stack with `--profile temporal` and the API hosts the Temporal worker itself.
+      HOLLOW_ORCHESTRATOR: ${HOLLOW_ORCHESTRATOR:-outbox}
+      HOLLOW_TEMPORAL_ADDRESS: temporal:7233
+      HOLLOW_TEMPORAL_EMBED_WORKER: ${HOLLOW_TEMPORAL_EMBED_WORKER:-1}
     depends_on:
       postgres: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
       runtime: { condition: service_healthy }
+
+  # Optional Temporal (docs/temporal.md):
+  #   HOLLOW_ORCHESTRATOR=temporal docker compose -f compose.yaml -f compose.phase3a.yaml \
+  #     --profile phase3a --profile temporal up --build
+  # The official CLI image runs the single-binary dev server (SQLite on a volume). Dev only: for
+  # production use a real Temporal cluster/Cloud. 1.10.1 is multi-arch (amd64 + arm64).
+  # Web UI: http://localhost:8233
+  temporal:
+    image: temporalio/temporal:1.10.1
+    profiles: [temporal]
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--db-filename", "/data/temporal.db"]
+    volumes:
+      - temporal-data:/data
+    ports:
+      - "7233:7233"
+      - "8233:8233"
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "127.0.0.1:7233"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  # Standalone worker (alternative to the API-embedded one; set HOLLOW_TEMPORAL_EMBED_WORKER=0 on
+  # the api). Reminder notifications need the embedded worker, see docs/temporal.md.
+  temporal-worker:
+    image: hollow-python:dev   # built by the x-python anchor in compose.yaml (needs the temporal extra)
+    profiles: [temporal-worker]
+    command: ["hollow-temporal-worker"]
+    environment:
+      HOLLOW_DATABASE_URL: postgresql://hollow:hollow@postgres:5432/hollow
+      HOLLOW_RUNTIME_URL: http://runtime:8080
+      HOLLOW_RUNTIME_SECRET: ${HOLLOW_RUNTIME_SECRET:-demo-runtime-secret-change-me}
+      HOLLOW_TEMPORAL_ADDRESS: temporal:7233
+    depends_on:
+      postgres: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+      runtime: { condition: service_healthy }
+      temporal: { condition: service_healthy }
 
   # Demo MCP server the gateway forwards to (validates Keycloak JWTs, aud=tickets-mcp).
   tickets:
@@ -43,3 +87,4 @@ services:
 
 volumes:
   tickets-data:
+  temporal-data:

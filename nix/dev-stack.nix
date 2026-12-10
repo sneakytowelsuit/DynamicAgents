@@ -14,10 +14,11 @@
   nodejs_22,
   pnpm,
   curl,
+  temporal-cli, # `temporal server start-dev` for the optional temporal process (docs/temporal.md)
 }:
 writeShellApplication {
   name = "hollow-dev";
-  runtimeInputs = [ process-compose postgres-dev postgresql_17 keycloak-dev nodejs_22 pnpm curl ];
+  runtimeInputs = [ process-compose postgres-dev postgresql_17 keycloak-dev nodejs_22 pnpm curl temporal-cli ];
   text = ''
     mkdir -p .state/logs
     # hollow-server lives in the uv-managed venv; the devShell puts it on PATH, but

@@ -15,7 +15,7 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_PYTHON_DOWNLOADS=never
 WORKDIR /build
 # Space-separated optional-dependency groups from pyproject.toml.
-ARG EXTRAS="claude server jev anthropic postgres demo"
+ARG EXTRAS="claude server jev anthropic postgres demo temporal"
 COPY pyproject.toml uv.lock ./
 # Dependencies first (cached until the lockfile changes). No dev group: pytest etc. stay out.
 # hadolint ignore=SC2046

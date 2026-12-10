@@ -181,6 +181,8 @@ class ControlPlane:
         self.known: dict[str, Principal] = {}
         self._notes: dict[str, list[dict[str, Any]]] = {}
         self._sum_locks: dict[str, asyncio.Lock] = {}
+        # Set by the app lifespan (hollow.orchestration): told about approval lifecycle changes.
+        self.orchestrator: Any = None
 
     def policy_for_gate(self, gate: str) -> ApproverPolicy | None:
         """Who may approve `gate` (None: no such gate). Without a gate registry, any name is
@@ -299,8 +301,19 @@ class ControlPlane:
         if pending:
             await asyncio.gather(*(self._summarize(a) for a in pending))
 
+    async def _hook(self, name: str, *args: Any) -> None:
+        """Best-effort notification to the orchestrator; the DB write already happened."""
+        if self.orchestrator is None:
+            return
+        try:
+            await getattr(self.orchestrator, name)(*args)
+        except Exception:
+            log.warning("orchestrator hook %s failed", name, exc_info=True)
+
     async def on_approval_created(self, approval_id: str) -> None:
         a = await self.stores.approvals.get(approval_id)
+        if a is not None:
+            await self._hook("on_approval_created", a)
         if a is not None and a.state is ApprovalState.REQUESTED and a.summary is None:
             await self._summarize(a)
 
@@ -519,6 +532,7 @@ class ControlPlane:
         except ValueError as e:
             raise Conflict(str(e)) from e
         a = decided
+        await self._hook("on_approval_decided", a)
         standing_id = None
         if auto_approve_s is not None:
             st = await self._create_standing_row(
@@ -667,6 +681,7 @@ class ControlPlane:
         await self.stores.approvals.set_reminder(
             approval_id, approver=principal.subject, remind_at=t
         )
+        await self._hook("on_approval_snoozed", approval_id, principal.subject, t)
         deadline = a.decision_deadline if a.decision_deadline is not None else a.expires_at
         out: dict[str, Any] = {
             "approval_id": approval_id,
@@ -705,6 +720,7 @@ class ControlPlane:
             )
         except ValueError as e:
             raise Conflict(str(e)) from e
+        await self._hook("on_deadline_extended", approval_id, t)
         await self._emit(
             a.session_id,
             "approval_extended",
@@ -947,7 +963,7 @@ class OutboxWorker:
                         sid,
                         f"approval:{aid}",
                         rec.owner,
-                        prompt=await self._continuation_prompt(aid, m.payload),
+                        prompt=await self.continuation_prompt(aid, m.payload),
                         approval_id=aid,
                         user_token=None,
                     )
@@ -960,7 +976,7 @@ class OutboxWorker:
                 await self.stores.outbox.retry_later(m.id, f"{type(e).__name__}: {e}", delay)
         return len(msgs)
 
-    async def _continuation_prompt(self, aid: str, payload: Mapping[str, Any]) -> str | None:
+    async def continuation_prompt(self, aid: str, payload: Mapping[str, Any]) -> str | None:
         """Name the approver (not their IdP subject id) in the continuation turn. None lets the
         runtime fall back to its own wording."""
         name = payload.get("decided_by_name")

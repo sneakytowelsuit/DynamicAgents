@@ -175,4 +175,3 @@ def test_only_the_agent_client_can_act_for_another_user(desk: Desk) -> None:
     )  # fmt: skip
     r = desk.call("whoami", token=other_client, headers={"X-Hollow-Actor": att})
     assert r["http"] == 401
-

@@ -198,17 +198,9 @@ def create_app(
             await setup()
         worker: OutboxWorker = holder["worker"]
         cp: ControlPlane = holder["cp"]
-        tasks = [asyncio.create_task(worker.run())]
+        tasks: list[asyncio.Task[Any]] = []
         if host is not None:  # key/binary checks + probes, off the startup path
             tasks.append(asyncio.create_task(host.start_router_checks()))
-
-        async def sweeper() -> None:
-            while True:
-                await asyncio.sleep(sweep_interval_s)
-                try:
-                    await cp.sweep_expired()
-                except Exception:
-                    log.exception("approval sweep failed")
 
         async def summary_loop() -> None:
             while True:  # approvals are created by the runtime; summarise them promptly
@@ -218,14 +210,29 @@ def create_app(
                 except Exception:
                     log.exception("approval summary loop failed")
 
-        if sweep_interval_s > 0:
-            tasks.append(asyncio.create_task(sweeper()))
+        # --- orchestrator selection (docs/temporal.md) -------------------------------------
+        # outbox (default): OutboxWorker + expiry/reminder sweeper polling loops.
+        # temporal: outbox relay -> Temporal workflows own delivery retries, deadlines, reminders.
+        from hollow.orchestration.config import config_from_env
+        from hollow.orchestration.factory import build_orchestrator
+
+        orchestrator = build_orchestrator(
+            config_from_env(cfg),
+            stores=stores,  # type: ignore[arg-type]  # set by setup() or injection
+            client=client,  # type: ignore[arg-type]
+            cp=cp,
+            worker=worker,
+            sweep_interval_s=sweep_interval_s,
+        )
+        await orchestrator.start()
+        cp.orchestrator = orchestrator  # ControlPlane calls the on_approval_* hooks
+        # --- end orchestrator selection ----------------------------------------------------
         if summary_poll_s > 0:
             tasks.append(asyncio.create_task(summary_loop()))
         try:
             yield
         finally:
-            worker.stop()
+            await orchestrator.stop()
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)

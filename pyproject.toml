@@ -27,18 +27,22 @@ postgres = [
 demo = [
     "mcp>=2.3.0",
 ]
+temporal = [
+    "temporalio>=1.38.0",
+]
 
 [project.scripts]
 hollow = "hollow.cli.repl:main"
 hollow-server = "hollow.server.app:main"
 hollow-migrate = "hollow.store.migrate:main"
+hollow-temporal-worker = "hollow.orchestration.worker:main"
 hollow-tickets = "hollow_demo.tickets.server:main"
 
 [dependency-groups]
 # The dev group pulls in every extra so a plain `uv sync` / `uv add` never strips them from .venv
 # (uv syncs default groups, but not extras, unless told to).
 dev = [
-  "hollow[claude,jev,anthropic,repl,server,postgres,demo]",
+  "hollow[claude,jev,anthropic,repl,server,postgres,demo,temporal]",
   "httpx>=0.29.0",
   "pytest>=8",
   "pytest-asyncio>=0.24",
