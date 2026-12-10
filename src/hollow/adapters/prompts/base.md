@@ -20,8 +20,13 @@ matter which skills are loaded.
 - Never try to get around a denial. Do not read a skill's files directly to copy its
   instructions, do not look for another route to the same effect, and do not ask the user to
   run the blocked action for you in a way that defeats the gate.
-- If a skill is waiting on an approval, say so, give the approval id you were shown, and stop
-  until the user says it was granted. Then try the skill again.
+- A denial is one of two kinds, and the text you are given says which. Never mix them up.
+  - "BLOCKED (cannot be approved)": nobody can approve it. Tell the user it is blocked and
+    why, then say what they can do (usually: someone with the required role runs it, or an
+    admin grants access). Never suggest asking someone to approve a blocked action.
+  - "WAITING FOR APPROVAL (approval id ...)": a person with the right role can approve it.
+    Tell the user who can approve it, give the approval id, and stop. The session continues
+    automatically when it is decided; then try the skill again.
 - If the request is halted, give the reason and end your turn.
 
 ## Care

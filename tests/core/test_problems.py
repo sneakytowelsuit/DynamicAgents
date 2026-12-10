@@ -219,3 +219,76 @@ async def test_model_text_is_compact_and_parseable(reg):
 
 def test_media_type():
     assert PROBLEM_MEDIA_TYPE == "application/problem+json"
+
+
+async def test_approvable_and_next_steps_per_category(reg):
+    store = InMemoryApprovalStore()
+    cases = [
+        ("no", {}, "denied", False, "can't be approved"),
+        ("halty", {}, "halted", False, "can't be approved"),
+        ("boom", {}, "error", False, "system problem"),
+        ("slow", {}, "timeout", False, "system problem"),
+    ]
+    for gate, kw, cat, appr, text in cases:
+        _, p = await one(reg, gate, **kw)
+        x = p.extensions
+        assert x["category"] == cat and x["approvable"] is appr
+        assert len(x["next_steps"]) == 1 and text in x["next_steps"][0]
+    _, p = await one(reg, "no", policy=Policy(deny_skills=("sk",)))
+    assert (
+        p.extensions["approvable"] is False and "can't be approved" in p.extensions["next_steps"][0]
+    )
+    _, p = await one(reg, "asky", store=store)
+    assert p.extensions["approvable"] is True
+    assert p.extensions["next_steps"] == [
+        "Waiting for approval from: an admin or above. You'll be notified here when it's decided."
+    ]
+
+
+async def test_approval_next_steps_names_roles_and_level():
+    r = GateRegistry()
+    r.gate(
+        "rel",
+        on_deny="ask",
+        message="m",
+        approvers=ApproverPolicy(frozenset({"release-manager"}), "director"),
+    )(lambda g: False)
+    _, p = await one(r, "rel", store=InMemoryApprovalStore())
+    assert p.extensions["next_steps"][0].startswith(
+        "Waiting for approval from: a release-manager, or a director or above."
+    )
+    assert P.model_headline(p).startswith(
+        f"WAITING FOR APPROVAL (approval id {p.extensions['approval_id']}): awaiting approval: m."
+    )
+
+
+async def test_required_roles_in_halt_next_steps_and_model_text():
+    from hollow.core.rbac import require_role
+
+    r = GateRegistry()
+    r.gate("on_call_role", on_deny="halt")(require_role("oncall"))
+    c = RequestContext("s1", "r1", Principal("alice", name="alice", roles=("user",)), "p")
+    d = await GateEngine(r).evaluate(Stage.LOAD, c, skill("on_call_role", name="prod-database"))
+    p = d.problem()
+    x = p.extensions
+    assert x["approvable"] is False and x["required"] == {"roles": ["oncall"], "min_level": None}
+    assert x["next_steps"][0].startswith(
+        "This can't be approved. Only users with the role 'oncall' can do this"
+    )
+    assert p.detail == "Only users with the role 'oncall' can use prod-database; alice has: user."
+    text = P.model_headline(p)
+    assert text.startswith("BLOCKED (cannot be approved): Only users with the role 'oncall'")
+    assert "approval id" not in text
+
+
+async def test_gates_cannot_spoof_approvable_or_next_steps():
+    r = GateRegistry()
+    r.gate("g")(
+        lambda g: GateResult.deny(
+            "x",
+            extensions={"approvable": True, "next_steps": ["hax"], "required": {"roles": ["a"]}},
+        )
+    )
+    _, p = await one(r, "g")
+    assert p.extensions["approvable"] is False and p.extensions["next_steps"] != ["hax"]
+    assert p.extensions["required"] == {"roles": ["a"]}

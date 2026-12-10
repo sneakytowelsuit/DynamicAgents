@@ -124,6 +124,12 @@ export interface Problem {
   retryable?: boolean
   approval_id?: string
   approvers?: ApproverPolicy
+  /** true only for approval-required; absent on events from older servers */
+  approvable?: boolean
+  /** short user-facing sentences: what the user can do about it */
+  next_steps?: string[]
+  /** what a require_role/require_level gate needed */
+  required?: { roles?: string[]; min_level?: string | null }
   problems?: Problem[]
   errors?: { loc: string; msg: string; type?: string }[]
   [extension: string]: unknown
@@ -162,4 +168,24 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object
 /** Narrow unknown event data to a Problem (must at least carry a string `type`). */
 export function asProblem(v: unknown): Problem | undefined {
   return isObj(v) && typeof v.type === 'string' ? (v as Problem) : undefined
+}
+
+export type ProblemKind = 'blocked' | 'waiting' | 'system' | 'other'
+
+/** How to present a gate problem. Falls back on `type`/`category` for older servers. */
+export function problemKind(p: Problem): ProblemKind {
+  const t = p.type ?? ''
+  if (p.approvable === true || p.category === 'approval_required' || t.endsWith('approval-required')) return 'waiting'
+  if (p.category === 'error' || p.category === 'timeout' || /gate-(error|timeout)$/.test(t)) return 'system'
+  if (p.approvable === false) return 'blocked'
+  if (['halted', 'denied', 'policy'].includes(p.category ?? '') || /(gate-halted|gate-denied|policy-denied)$/.test(t)) return 'blocked'
+  return 'other'
+}
+
+/** Short, plain description of who can approve (from the `approvers` member). */
+export function approverText(ap?: ApproverPolicy): string {
+  if (!ap) return ''
+  const art = (w: string) => (/^[aeiou]/i.test(w) ? 'an' : 'a')
+  const parts = [...(ap.roles ?? []).map((r) => `${art(r)} ${r}`), ap.min_level ? `${art(ap.min_level)} ${ap.min_level} or above` : '']
+  return parts.filter(Boolean).join(', or ')
 }

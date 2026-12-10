@@ -85,3 +85,6 @@ pre.wrap { white-space: pre-wrap; }
 .problem p { margin: .15rem 0; }
 .problem-raw summary { cursor: pointer; font-size: .85em; color: var(--muted, inherit); }
 .problem-raw pre { max-height: 14rem; overflow: auto; font-size: .8em; }
+
+.problem .next-step { font-weight: 500; }
+.problem .chips .chip { display: inline-block; margin: 0 0.35em 0 0.25em; padding: 0 0.5em; border: 1px solid currentColor; border-radius: 999px; opacity: 0.85; }

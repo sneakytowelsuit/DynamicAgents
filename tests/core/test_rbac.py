@@ -35,6 +35,16 @@ def test_require_role_and_level():
     assert require_role("user")(g).verdict is Verdict.ALLOW  # implied by level
     r = require_role("dba")(g)
     assert r.verdict is Verdict.DENY and "dba" in r.reason
+    assert r.problem_extensions["required"] == {"roles": ["dba"], "min_level": None}
+    # wording must not read like a pending request
+    assert r.reason.startswith("Only users with the role 'dba' can do this;")
+    assert "needs" not in r.reason
+    lv = require_level("director")(g)
+    assert lv.problem_extensions["required"] == {"roles": [], "min_level": "director"}
+    assert lv.reason.startswith("Only users at level 'director' or above can do this;")
+    sk = SkillManifest(name="prod-database", description="d", source="t")
+    named = require_role("oncall")(GateContext(Stage.LOAD, ctx(roles=("manager",)), sk))
+    assert "can use prod-database;" in named.reason and "has:" in named.reason
 
 
 async def test_ask_snapshots_approvers_and_authorizes_decision():

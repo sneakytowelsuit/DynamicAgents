@@ -225,8 +225,9 @@ everything else is an extension member, serialised at the top level.
   `https://<host>/api/problems/`, which the API serves as documentation pages (gate
   descriptions included).
 * **Gate extension members:** `category` (halted|timeout|error|policy|denied|approval_required),
-  `gate`, `skill`, `stage`, `verdict`, `on_deny`, `retryable`, `approval_id`, `approvers`
-  ({roles, min_level, allow_self}), `session_id` and `request_id`.
+  `gate`, `skill`, `stage`, `verdict`, `on_deny`, `retryable`, `approvable`, `next_steps`,
+  `required` ({roles, min_level}, from `require_role`/`require_level`), `approval_id`,
+  `approvers` ({roles, min_level, allow_self}), `session_id` and `request_id`.
 * **Extensibility.** A predicate can return
   `GateResult.deny(reason, problem_type=..., extensions={...})`. A relative `problem_type` is
   resolved against the base URI. Extensions may not override the standard members.
@@ -237,6 +238,19 @@ everything else is an extension member, serialised at the top level.
   * the denial text the model receives (human-readable sentence plus compact `problem+json`);
   * every 4xx/5xx response, with `Content-Type: application/problem+json`;
   * the web app's cards and error toasts.
+
+### Blocked vs waiting for approval
+
+Only an approval-required (ASK) gate can ever be approved. A halted or denied gate (for example
+`require_role("oncall")` in halt mode) is a flat refusal: no approval exists, and nothing appears
+in anyone's inbox. Every gate problem therefore carries `approvable` (true only for
+`approval-required`; gates cannot set it) and `next_steps` (short sentences saying what the user
+can do: who can run it instead, who can approve it, or that a system fault is not a permissions
+issue). `require_role`/`require_level` also set `required: {roles, min_level}`. The model sees
+`BLOCKED (cannot be approved): ...` or `WAITING FOR APPROVAL (approval id ...): ...` first, then
+the next step, then the compact problem JSON; the web app titles cards "Blocked — can't be
+approved" or "Waiting for approval" accordingly, and the approvals inbox explains that blocked
+requests never appear there.
 
 ### Writing gates that return problems
 
@@ -257,7 +271,8 @@ def network_available(ctx):
   failed, so `Decision.problem()` urgency ordering is unaffected.
 * `extensions` become top-level members. They cannot override the standard members or the
   reserved hollow members (`category`, `gate`, `skill`, `stage`, `verdict`, `on_deny`,
-  `approval_id`, `approvers`, `session_id`, `request_id`, `problems`); those are dropped
+  `approvable`, `next_steps`, `approval_id`, `approvers`, `session_id`, `request_id`,
+  `problems`); those are dropped
   silently. `retryable` is the one hollow member a gate may set.
 * Predicate exceptions, timeouts and bad return values never reach your extensions: the engine
   produces `gate-error` (503, `retryable: false`, a bug to fix) or `gate-timeout` (504,

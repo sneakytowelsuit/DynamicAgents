@@ -73,7 +73,13 @@ export function ApprovalsInbox({ api, onChanged, refreshKey }: { api: Api; onCha
       <h1>Approvals</h1>
       {error && <p className="inline-error" role="alert">{error}</p>}
       {items === null && !error && <p className="muted">Loading…</p>}
-      {items?.length === 0 && <p className="muted">Nothing waiting for approval.</p>}
+      {items?.length === 0 && (
+        <div className="muted">
+          <p>Nothing waiting for approval.</p>
+          <p className="small">Only requests that need a person&apos;s approval appear here. Blocked requests
+            (for example, a missing role) can never be approved, so they never show up in this inbox.</p>
+        </div>
+      )}
       <ul className="cards">
         {items?.map((a) => (
           <Row key={a.id} a={a} api={api} onDone={() => { void load(); onChanged() }} />

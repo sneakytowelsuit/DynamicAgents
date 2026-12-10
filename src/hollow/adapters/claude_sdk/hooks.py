@@ -128,10 +128,14 @@ class HookLogic:
             st.emit("halted", **halted_data(st.halt_reasons, [decision], skill=skill.name))
             if st.interrupt is not None:
                 asyncio.create_task(st.interrupt())
+            prob = decision.problem()
+            head = P.model_headline(prob) if prob else f"BLOCKED (cannot be approved): {reasons}."
             return pre_decision(
                 False,
-                f"Request halted: skill '{skill.name}' failed a required gate: {reasons}.",
-                decision.problem(),
+                f"{head} The request is halted: skill '{skill.name}' failed a required gate."
+                " Tell the user it was blocked, why, and what they can do instead; do not"
+                " suggest asking anyone to approve it.",
+                prob,
             )
         if decision.verdict is Verdict.PENDING:
             for o in decision.outcomes:
@@ -147,17 +151,27 @@ class HookLogic:
             ids = ", ".join(
                 sorted({o.result.approval_id for o in decision.outcomes if o.result.approval_id})
             )
+            prob = decision.problem()
+            head = (
+                P.model_headline(prob)
+                if prob
+                else f"WAITING FOR APPROVAL (approval id {ids}): {reasons}."
+            )
             return pre_decision(
                 False,
-                f"Skill '{skill.name}' needs approval before it can load ({reasons}). "
-                f"Approval id: {ids}. Tell the user it is waiting for approval and stop; "
-                f"they will tell you when it is granted." + _NO_BYPASS,
-                decision.problem(),
+                f"{head} Skill '{skill.name}' will load once it is approved. Tell the user "
+                "it is waiting for approval and who can approve it, then stop; the session "
+                "continues automatically when it is decided." + _NO_BYPASS,
+                prob,
             )
+        prob = decision.problem()
+        head = P.model_headline(prob) if prob else f"BLOCKED (cannot be approved): {reasons}."
         return pre_decision(
             False,
-            f"Skill '{skill.name}' was denied by a gate: {reasons}." + _NO_BYPASS,
-            decision.problem(),
+            f"{head} Skill '{skill.name}' was denied by a gate. Tell the user it was blocked "
+            "and what they can do instead; do not suggest asking anyone to approve it."
+            + _NO_BYPASS,
+            prob,
         )
 
     def _on_tool(self, name: str, tool_input: Mapping[str, Any]) -> dict[str, Any]:
@@ -304,7 +318,7 @@ class HookLogic:
                 st.halt_reasons = reasons
                 st.emit("halted", **halted_data(reasons, [decision]))
                 prob = decision.problem()
-                text = "; ".join(reasons)
+                text = P.model_headline(prob) if prob else "; ".join(reasons)
                 return {"decision": "block", "reason": P.with_problem(text, prob) if prob else text}
         notes = st.plan.context_notes
         if notes:

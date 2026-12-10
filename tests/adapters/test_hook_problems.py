@@ -24,7 +24,8 @@ async def real_engine_hook(tmp_path, gate_fn, on_deny="deny", skills=None):
 async def test_skill_denial_contains_problem(tmp_path):
     st, h = await real_engine_hook(tmp_path, lambda g: False)
     d, reason = decided(await h.pre_tool_use(pre("Skill", skill="w")))
-    assert d == "deny" and reason.startswith("Skill 'w' was denied by a gate: gate said no.")
+    assert d == "deny" and reason.startswith("BLOCKED (cannot be approved): gate said no.")
+    assert "can't be approved" in reason and "Skill 'w' was denied" in reason
     p = problem_of(reason)
     assert p["type"].endswith("gate-denied") and p["gate"] == "g" and p["skill"] == "w"
     gate_ev = events(st)[0]
@@ -36,6 +37,8 @@ async def test_halt_event_has_problems_and_text(tmp_path):
     st, h = await real_engine_hook(tmp_path, lambda g: False, on_deny="halt")
     d, reason = decided(await h.pre_tool_use(pre("Skill", skill="w")))
     assert d == "deny" and problem_of(reason)["type"].endswith("gate-halted")
+    assert reason.startswith("BLOCKED (cannot be approved): gate said no.")
+    assert problem_of(reason)["approvable"] is False and problem_of(reason)["next_steps"]
     halted = [e for e in events(st) if e.type == "halted"][0]
     assert halted.data["reasons"] and halted.data["problems"][0]["category"] == "halted"
 
@@ -67,5 +70,9 @@ async def test_approval_required_text_and_event(tmp_path):
     _, reason = decided(await h.pre_tool_use(pre("Skill", skill="w")))
     p = problem_of(reason)
     assert p["type"].endswith("approval-required") and p["approval_id"] in reason.split("\n")[0]
+    assert reason.startswith(
+        f"WAITING FOR APPROVAL (approval id {p['approval_id']}): awaiting approval: needs ok."
+    )
+    assert p["approvable"] is True and "Waiting for approval from" in p["next_steps"][0]
     ev = [e for e in events(st) if e.type == "approval_requested"][0]
     assert ev.data["problem"]["approval_id"] == p["approval_id"]

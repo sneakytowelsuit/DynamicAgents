@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import type { Problem } from '../api/types'
+import { approverText, problemKind, type Problem } from '../api/types'
 import type { ChatItem } from '../state/reducer'
 
 function Card({ tone, title, children }: { tone: string; title: ReactNode; children?: ReactNode }) {
@@ -16,18 +16,27 @@ function Reasons({ reasons }: { reasons: string[] }) {
   return <ul className="reasons">{reasons.map((r, i) => <li key={i}>{r}</li>)}</ul>
 }
 
-/** An RFC 9457 problem: title + detail up front, gate/skill/stage chips, an approvers hint for
- * approval-required, and the raw JSON behind a disclosure. */
+/** Card title for a gate problem: blocked (never approvable) vs waiting for approval. */
+export function problemTitle(p: Problem | undefined): string | null {
+  if (!p) return null
+  switch (problemKind(p)) {
+    case 'blocked': return "Blocked — can't be approved"
+    case 'waiting': return 'Waiting for approval'
+    case 'system': return 'System problem — not a permissions issue'
+    default: return null
+  }
+}
+
+/** An RFC 9457 problem: detail and next steps up front, required roles/level (blocked) or
+ * approvers + approval id (waiting) as chips, and the raw JSON behind a disclosure. */
 export function ProblemBlock({ problem, hidden = [] }: { problem: Problem; hidden?: string[] }) {
-  const ap = problem.approvers
-  const approvers = ap
-    ? [
-        ap.roles?.length ? `role ${ap.roles.join(' / ')}` : null,
-        ap.min_level ? `level ${ap.min_level}+` : null,
-      ]
-        .filter(Boolean)
-        .join(' or ')
-    : ''
+  const kind = problemKind(problem)
+  const approvers = approverText(problem.approvers)
+  const req = problem.required
+  const needs = [
+    ...(req?.roles ?? []).map((r) => `role ${r}`),
+    ...(req?.min_level ? [`level ${req.min_level}+`] : []),
+  ]
   const chips = (
     [
       ['gate', problem.gate],
@@ -35,20 +44,28 @@ export function ProblemBlock({ problem, hidden = [] }: { problem: Problem; hidde
       ['stage', problem.stage],
     ] as [string, string | undefined][]
   ).filter((c): c is [string, string] => !!c[1] && !hidden.includes(c[0]))
+  const steps = Array.isArray(problem.next_steps) ? problem.next_steps : []
   return (
     <div className="problem">
       <p>
-        <strong>{problem.title ?? problem.type}</strong>
-        {problem.detail && <>: {problem.detail}</>}
+        {kind === 'other' && <strong>{problem.title ?? problem.type}: </strong>}
+        {problem.detail ?? (kind === 'other' ? '' : problem.title)}
       </p>
+      {steps.map((s, i) => <p key={i} className="next-step">{s}</p>)}
+      {kind === 'blocked' && needs.length > 0 && (
+        <p className="small chips">Required: {needs.map((n) => <span key={n} className="chip"><code>{n}</code></span>)}</p>
+      )}
+      {kind === 'waiting' && (
+        <p className="small chips">
+          {approvers && <>Can be approved by: <span className="chip">{approvers}</span>{problem.approvers?.allow_self ? ' (requester allowed)' : ''} </>}
+          {problem.approval_id && <>approval id <code>{problem.approval_id}</code></>}
+        </p>
+      )}
       {chips.length > 0 && (
         <p className="muted small">
           {chips.map(([k, v], i) => <span key={k}>{i > 0 && ' · '}{k} <code>{v}</code></span>)}
-          {problem.retryable === true && <> · retryable</>}
+          {problem.retryable === true && kind !== 'waiting' && <> · retryable</>}
         </p>
-      )}
-      {problem.type.endsWith('approval-required') && approvers && (
-        <p className="muted small">Can be approved by: {approvers}{ap?.allow_self ? ' (requester allowed)' : ''}</p>
       )}
       <details className="problem-raw">
         <summary>Details</summary>
@@ -92,7 +109,7 @@ export function ChatRow({ item }: { item: ChatItem }) {
       return (
         <Card tone={tone} title={
           <>
-            <span className={`verdict ${tone}`}>{g.verdict}</span> Gate
+            <span className={`verdict ${tone}`}>{g.verdict}</span> {problemTitle(g.problem) ?? 'Gate'}
             {g.skill && <> · skill <code>{g.skill}</code></>} · stage <code>{g.stage}</code>
             {g.halt && <span className="badge bad">halt</span>}
           </>
@@ -114,6 +131,7 @@ export function ChatRow({ item }: { item: ChatItem }) {
       return (
         <Card tone="warn" title="Waiting for approval">
           {item.problem ? <ProblemBlock problem={item.problem} hidden={['skill']} /> : <p>{item.reason}</p>}
+          <p className="muted small">It will be decided in the Approvals inbox; this session continues automatically.</p>
           <p className="muted small">
             {item.skill && <>Skill <code>{item.skill}</code> · </>}
             {item.gate && <>gate <code>{item.gate}</code> · </>}
@@ -130,7 +148,7 @@ export function ChatRow({ item }: { item: ChatItem }) {
       )
     case 'halted':
       return (
-        <Card tone="bad" title="Request halted">
+        <Card tone="bad" title={item.problems.length > 0 && item.problems.every((p) => problemKind(p) === 'blocked') ? "Request blocked — can't be approved" : 'Request halted'}>
           {item.problems.length > 0
             ? item.problems.map((p, i) => <ProblemBlock key={i} problem={p} />)
             : <Reasons reasons={item.reasons} />}

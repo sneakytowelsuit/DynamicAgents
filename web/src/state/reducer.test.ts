@@ -78,4 +78,12 @@ describe('chatReducer', () => {
     expect(halted.kind === 'halted' && halted.problems).toHaveLength(1)
     expect(legacy.kind === 'halted' && legacy.problems).toEqual([])
   })
+
+  it('keeps approvable / next_steps / required extensions on problems', () => {
+    const prob = { type: 'urn:hollow:problem:gate-halted', approvable: false, next_steps: ["This can't be approved."], required: { roles: ['oncall'], min_level: null } }
+    const s = run([ev('halted', { reasons: ['x'], problems: [prob] })])
+    const h = s.items[0]
+    expect(h?.kind === 'halted' && h.problems[0]?.required?.roles).toEqual(['oncall'])
+    expect(h?.kind === 'halted' && h.problems[0]?.approvable).toBe(false)
+  })
 })

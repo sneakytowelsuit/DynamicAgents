@@ -140,6 +140,8 @@ RESERVED = frozenset(Problem.STANDARD) | frozenset(
         "on_deny",
         "approval_id",
         "approvers",
+        "approvable",
+        "next_steps",
         "session_id",
         "request_id",
         "problems",
@@ -213,6 +215,65 @@ def gate_category(outcome: GateOutcome, *, errored: str | None = None) -> str:
     return "halted" if outcome.on_deny is OnDeny.HALT else "denied"
 
 
+def _article(word: str) -> str:
+    return "an" if word[:1].lower() in "aeiou" else "a"
+
+
+def _who_can_approve(approvers: ApproverPolicy | None) -> str:
+    if approvers is None:
+        return "an approver"
+    parts = [f"{_article(r)} {r}" for r in sorted(approvers.roles)]
+    if approvers.min_level:
+        parts.append(f"{_article(approvers.min_level)} {approvers.min_level} or above")
+    return ", or ".join(parts) or "an approver"
+
+
+def _who_can_do(required: Any) -> str | None:
+    """'the role 'oncall'' / 'level 'manager' or above' from a gate's `required` extension."""
+    if not isinstance(required, Mapping):
+        return None
+    roles = [str(r) for r in required.get("roles") or ()]
+    level = required.get("min_level")
+    parts = []
+    if roles:
+        parts.append(
+            ("the role " if len(roles) == 1 else "one of the roles ")
+            + ", ".join(f"'{r}'" for r in roles)
+        )
+    if level:
+        parts.append(f"level '{level}' or above")
+    return " or ".join(parts) or None
+
+
+def _next_steps(cat: str, required: Any, approvers: ApproverPolicy | None) -> list[str]:
+    """What the user can do about this failure (short, user-facing; also quoted to the model)."""
+    if cat == "approval_required":
+        return [
+            f"Waiting for approval from: {_who_can_approve(approvers)}. "
+            "You'll be notified here when it's decided."
+        ]
+    if cat in ("error", "timeout"):
+        return [
+            "This is a system problem, not a permissions issue — "
+            "try again later or contact an admin."
+        ]
+    if cat == "policy":
+        return [
+            "This can't be approved. This request's policy excludes it — "
+            "start a request without that restriction, or ask an admin."
+        ]
+    who = _who_can_do(required)
+    if who:
+        return [
+            f"This can't be approved. Only users with {who} can do this — ask one of them "
+            "to run it, or ask an admin to grant you access."
+        ]
+    return [
+        "This can't be approved. Ask an admin if you think you should have access, "
+        "or choose a different approach."
+    ]
+
+
 def gate_problem(
     outcome: GateOutcome,
     *,
@@ -242,6 +303,7 @@ def gate_problem(
         "verdict": res.verdict.value,
         "on_deny": outcome.on_deny.value,
         "retryable": _RETRYABLE.get(cat, False),
+        "approvable": cat == "approval_required",
         "session_id": session_id,
         "request_id": request_id,
     }
@@ -256,6 +318,7 @@ def gate_problem(
     for k, v in res.problem_extensions.items():
         if k not in RESERVED:
             ext[k] = v
+    ext["next_steps"] = _next_steps(cat, ext.get("required"), approvers)
     ext = {k: v for k, v in ext.items() if v is not None}
     return Problem(type_uri, title, status, res.reason, new_instance(), ext)
 
@@ -353,6 +416,21 @@ def tool_problem(
 # -- model-facing text ----------------------------------------------------------------------
 
 MAX_MODEL_PROBLEMS = 3
+
+
+def model_headline(p: Problem) -> str:
+    """The unambiguous first sentence(s) of a gate denial for the model: BLOCKED (cannot be
+    approved) vs WAITING FOR APPROVAL, then the specific reason and the next step."""
+    x = p.extensions
+    detail = (p.detail or p.title or "denied").rstrip(". ")
+    steps = " ".join(str(s) for s in x.get("next_steps") or ())
+    if x.get("category") == "approval_required" or x.get("approvable") is True:
+        head = f"WAITING FOR APPROVAL (approval id {x.get('approval_id', 'unknown')}): {detail}."
+    elif x.get("category") in ("error", "timeout"):
+        head = f"BLOCKED (cannot be approved; system problem): {detail}."
+    else:
+        head = f"BLOCKED (cannot be approved): {detail}."
+    return f"{head} {steps}".rstrip()
 
 
 def problem_for_model(p: Problem) -> str:

@@ -24,8 +24,13 @@ class ApprovalForbidden(PermissionError):
     """The principal may not decide this approval. `str(e)` is a user-presentable reason."""
 
 
+def _what(ctx: GateContext) -> str:
+    return f"use {ctx.skill.name}" if ctx.skill else "do this"
+
+
 def require_role(*roles: str, message: str | None = None) -> GatePredicate:
-    """Pass if the requester holds ANY of `roles` (after level expansion)."""
+    """Pass if the requester holds ANY of `roles` (after level expansion). A failure is a
+    plain denial (never approvable); `required` in the problem says what would have passed."""
     wanted = frozenset(roles)
 
     def predicate(ctx: GateContext) -> GateResult:
@@ -34,9 +39,15 @@ def require_role(*roles: str, message: str | None = None) -> GatePredicate:
         held = ctx.request.rbac.expand(p.roles)
         if held & wanted:
             return GateResult.allow()
-        has = sorted(held) or "none"
+        has = ", ".join(sorted(held)) or "no roles"
+        need = (
+            f"the role '{sorted(wanted)[0]}'"
+            if len(wanted) == 1
+            else "one of the roles " + ", ".join(f"'{r}'" for r in sorted(wanted))
+        )
         return GateResult.deny(
-            message or f"'{who}' needs one of the roles {sorted(wanted)} (has {has})."
+            message or f"Only users with {need} can {_what(ctx)}; {who} has: {has}.",
+            extensions={"required": {"roles": sorted(wanted), "min_level": None}},
         )
 
     return predicate
@@ -51,7 +62,10 @@ def require_level(level: str, message: str | None = None) -> GatePredicate:
         if h.meets(p.roles, level):
             return GateResult.allow()
         return GateResult.deny(
-            message or f"'{who}' must be at least '{level}' (is '{h.level_of(p.roles) or 'none'}')."
+            message
+            or f"Only users at level '{level}' or above can {_what(ctx)}; "
+            f"{who} is '{h.level_of(p.roles) or 'none'}'.",
+            extensions={"required": {"roles": [], "min_level": level}},
         )
 
     return predicate
