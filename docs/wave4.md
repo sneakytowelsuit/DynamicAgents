@@ -105,6 +105,18 @@ from the page itself. If a server does not advertise the extension, fall back to
 * Signing (trusting a publisher's key instead of a source) is out of scope, but leave a seam
   for it.
 
+**As built** (details and SEP conformance notes in [`docs/mcp-skills.md`](mcp-skills.md)):
+
+* Refresh is lazy (the first `list_skills()` after `refresh_s`), not a background task.
+* A new or changed skill's files are fetched and verified at refresh time (needed for the bundle
+  digest and the fingerprint) and cached; `fetch()` serves the cached approved bundle after the load
+  gates and makes no request.
+* `guarded`/`instructions` hold on any fingerprint difference, including removing a tool or script.
+  A first version is "text only" when it has no scripts, allowed tools, servers or per-tool gates.
+* A decision on a review is applied by `hollow.host.stores.decide_and_enqueue` (no outbox row);
+  the source also reconciles decided reviews from the approval store on every refresh.
+* `SkillVersionStore` gained `list_versions(source, skill=None)`.
+
 ## 3. Per-tool gating
 
 * **`Stage.TOOL`.** A gate predicate sees `GateContext.tool = ToolCall(name, args,

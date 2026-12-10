@@ -143,6 +143,54 @@ export function ApprovalRow({ a, api, onDone }: { a: Approval; api: Api; onDone:
   )
 }
 
+const short = (d?: string | null) => (d ? d.slice(0, 8) : 'none')
+
+/** A held remote skill version (docs/mcp-skills.md): approve it to make it the served version,
+ * reject it to refuse that exact content for good. No session is involved, so none of the
+ * scheduling or auto-approve actions apply. */
+export function SkillUpdateRow({ a, api, onDone }: { a: Approval; api: Api; onDone: () => void }) {
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState(false)
+  const toast = useToast()
+  const can = a.can_decide === true
+  const decide = async (granted: boolean) => {
+    setBusy(true)
+    try {
+      await api.decide(a.id, granted, note.trim() || undefined)
+      toast(granted ? 'Skill version approved; it is now served.' : 'Skill version rejected.')
+      onDone()
+    } catch (e) {
+      toastError(toast, e, 'Could not decide')
+      if (e instanceof ApiError && e.status === 409) onDone()
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <li className="card warn approval skill-update">
+      <div className="card-title">
+        Skill update · <code>{a.skill ?? '(unknown)'}</code> from <code>{a.source ?? a.session_id}</code>
+      </div>
+      <p className="summary">{a.summary}</p>
+      <dl className="meta">
+        <dt>Version</dt>
+        <dd><code>{short(a.from_digest)}</code> → <code>{short(a.skill_digest)}</code></dd>
+        <dt>Meanwhile</dt>
+        <dd>{a.from_digest ? 'the current approved version keeps serving' : 'the skill is not offered until approved'}</dd>
+        <dt>ID</dt><dd><code>{a.id}</code></dd>
+      </dl>
+      <label className="note">Note (optional)
+        <input value={note} onChange={(e) => setNote(e.target.value)} disabled={!can || busy} />
+      </label>
+      <div className="row">
+        <button className="primary" disabled={!can || busy} onClick={() => void decide(true)}>Approve</button>
+        <button className="danger" disabled={!can || busy} onClick={() => void decide(false)}>Reject</button>
+        {!can && <span className="muted small" role="note">{a.why || 'You cannot decide this review.'}</span>}
+      </div>
+    </li>
+  )
+}
+
 export function ApprovalsInbox({ api, onChanged, refreshKey }: { api: Api; onChanged: () => void; refreshKey: number }) {
   const [items, setItems] = useState<Approval[] | null>(null)
   const toast = useToast()
@@ -184,7 +232,10 @@ export function ApprovalsInbox({ api, onChanged, refreshKey }: { api: Api; onCha
         </div>
       )}
       <ul className="cards">
-        {toDecide.map((a) => <ApprovalRow key={a.id} a={a} api={api} onDone={done} />)}
+        {toDecide.map((a) =>
+          a.kind === 'skill_update'
+            ? <SkillUpdateRow key={a.id} a={a} api={api} onDone={done} />
+            : <ApprovalRow key={a.id} a={a} api={api} onDone={done} />)}
       </ul>
     </div>
   )

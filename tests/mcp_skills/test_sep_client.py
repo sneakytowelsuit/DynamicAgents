@@ -123,6 +123,21 @@ async def test_fallback_to_resources_list_without_the_extension(tmp_path: Path) 
             assert "scripts/word_stats.py" in files
 
 
+def test_demo_server_requires_a_token_unless_auth_is_none(tmp_path: Path) -> None:
+    from starlette.testclient import TestClient
+
+    from hollow_demo.skills_server.server import create_app
+
+    root = tmp_path / "skills"
+    root.mkdir()
+    with TestClient(create_app(root, auth="jwt")) as c:
+        r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "skills/list"})
+        assert r.status_code == 401
+        bad = c.post("/mcp", headers={"Authorization": "Bearer nope"}, json={"jsonrpc": "2.0"})
+        assert bad.status_code == 401
+        assert c.get("/healthz").status_code == 200
+
+
 def test_entry_validation() -> None:
     assert parse_entry(good_entry()).name == "demo"
     with pytest.raises(SkillProtocolError, match="dynamic"):

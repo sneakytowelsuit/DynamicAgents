@@ -12,12 +12,19 @@ services:
       # Orchestrator (docs/temporal.md): `outbox` (default) or `temporal`. With `temporal`, start
       # the stack with `--profile temporal` and the API hosts the Temporal worker itself.
       HOLLOW_ORCHESTRATOR: ${HOLLOW_ORCHESTRATOR:-outbox}
+      HOLLOW_MCP_SKILLS_URL: http://skills:8301/mcp
       HOLLOW_TEMPORAL_ADDRESS: temporal:7233
       HOLLOW_TEMPORAL_EMBED_WORKER: ${HOLLOW_TEMPORAL_EMBED_WORKER:-1}
     depends_on:
       postgres: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
       runtime: { condition: service_healthy }
+
+  # The runtime hosts the skill sources (it lists and loads skills): point `mcp_servers.skills`
+  # at the compose service.
+  runtime:
+    environment:
+      HOLLOW_MCP_SKILLS_URL: http://skills:8301/mcp
 
   # Optional Temporal (docs/temporal.md):
   #   HOLLOW_ORCHESTRATOR=temporal docker compose -f compose.yaml -f compose.phase3a.yaml \
@@ -80,6 +87,32 @@ services:
       - "8300:8300"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8300/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  # Demo SEP-2640 skills server (docs/mcp-skills.md). The skills directory is bind-mounted, so
+  # editing demo/remote-skills/** on the host publishes a new version without a rebuild.
+  skills:
+    image: hollow-python:dev
+    profiles: [phase3a]
+    command: ["hollow-skills"]
+    environment:
+      SKILLS_HOST: 0.0.0.0
+      SKILLS_PORT: "8301"
+      SKILLS_DIR: /app/demo/remote-skills
+      SKILLS_AUDIENCE: tickets-mcp   # the agent token's existing audience (no realm change)
+      HOLLOW_OIDC_ISSUER: http://localhost:8180/realms/hollow
+      HOLLOW_OIDC_JWKS_URL: http://keycloak:8080/realms/hollow/protocol/openid-connect/certs
+    volumes:
+      - ./demo/remote-skills:/app/demo/remote-skills:ro
+    depends_on:
+      keycloak: { condition: service_healthy }
+    ports:
+      - "8301:8301"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8301/healthz', timeout=3)"]
       interval: 5s
       timeout: 5s
       retries: 20

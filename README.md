@@ -71,6 +71,7 @@ Open http://localhost:5173. The demo users are listed in
 | [`DESIGN.md`](DESIGN.md) | Architecture, request lifecycle, contracts, RBAC, RFC 9457, resumability |
 | [`docs/phase3-gateway-identity.md`](docs/phase3-gateway-identity.md) | MCP gateway, identity modes, audit |
 | [`docs/identity.md`](docs/identity.md) | Token exchange, delegation findings, inspecting tokens |
+| [`docs/mcp-skills.md`](docs/mcp-skills.md) | Skills delivered over MCP (SEP-2640): trust modes, reviews, the demo skills server |
 | [`docs/approvals-v2.md`](docs/approvals-v2.md) | Re-request, scheduling, standing approvals, private summaries |
 | [`docs/temporal.md`](docs/temporal.md) | Optional Temporal orchestration behind the transactional outbox |
 | [`docs/dev-stack.md`](docs/dev-stack.md) / [`docs/docker.md`](docs/docker.md) | Running the stack with Nix or containers |

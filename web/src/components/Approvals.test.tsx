@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { MockApi } from '../api/mock'
 import type { Approval } from '../api/types'
-import { ApprovalRow } from './ApprovalsInbox'
+import { ApprovalRow, SkillUpdateRow } from './ApprovalsInbox'
 import { RequesterCard } from './RequesterCard'
 
 const api = new MockApi()
@@ -36,6 +36,33 @@ describe('approver row', () => {
   it('disables actions the caller cannot take and says why', () => {
     const x = html(<ApprovalRow a={{ ...a, can_decide: false, why: 'self-approval is not allowed' }} api={api} onDone={() => {}} />)
     expect(x).toContain('self-approval is not allowed')
+    expect(x).toMatch(/<button[^>]*disabled[^>]*>Approve<\/button>/)
+  })
+})
+
+describe('skill update review row', () => {
+  const a: Approval = {
+    ...base, id: 'su1', kind: 'skill_update', skill: 'text-stats', gate: 'skill-update', source: 'mcp:skills',
+    session_id: 'skill-source:mcp:skills', requested_by: 'skill-source:mcp:skills', can_decide: true,
+    summary: 'mcp:skills/text-stats: script scripts/word_stats.py changed',
+    skill_digest: 'bbbbbbbbbbbbbbbbbbbb', from_digest: 'aaaaaaaaaaaaaaaaaaaa',
+  }
+  const out = html(<ul><SkillUpdateRow a={a} api={api} onDone={() => {}} /></ul>)
+  it('shows the source, skill, old to new digest and the capability diff', () => {
+    expect(out).toContain('mcp:skills')
+    expect(out).toContain('text-stats')
+    expect(out).toContain('aaaaaaaa</code> → <code>bbbbbbbb')
+    expect(out).toContain('script scripts/word_stats.py changed')
+    expect(out).toContain('keeps serving')
+  })
+  it('offers only approve and reject: no session, so no scheduling or auto-approve', () => {
+    expect(out).toContain('>Approve<')
+    expect(out).toContain('>Reject<')
+    for (const label of ['Approve at', 'Decide later', 'auto-approve']) expect(out).not.toContain(label)
+  })
+  it('says why a non-reviewer cannot decide', () => {
+    const x = html(<ul><SkillUpdateRow a={{ ...a, can_decide: false, why: 'needs level admin' }} api={api} onDone={() => {}} /></ul>)
+    expect(x).toContain('needs level admin')
     expect(x).toMatch(/<button[^>]*disabled[^>]*>Approve<\/button>/)
   })
 })

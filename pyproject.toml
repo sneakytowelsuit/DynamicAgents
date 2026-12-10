@@ -37,6 +37,7 @@ hollow-server = "hollow.server.app:main"
 hollow-migrate = "hollow.store.migrate:main"
 hollow-temporal-worker = "hollow.orchestration.worker:main"
 hollow-tickets = "hollow_demo.tickets.server:main"
+hollow-skills = "hollow_demo.skills_server.server:main"
 
 [dependency-groups]
 # The dev group pulls in every extra so a plain `uv sync` / `uv add` never strips them from .venv
