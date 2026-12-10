@@ -18,7 +18,8 @@ skills server ──skills/list, skills/get, resources/read──▶ McpSkillSou
 
 ```yaml
 mcp_servers:
-  - name: skills                      # the skills server; URL override: HOLLOW_MCP_SKILLS_URL
+  - name: skill-registry              # URL override: HOLLOW_MCP_SKILL_REGISTRY_URL. Not `skills`:
+                                      # that name is the gateway's built-in skill-tools server
     url: http://localhost:8301/mcp
     identity: agent                   # listing involves no user: the hollow-agent identity
 
@@ -26,7 +27,7 @@ skills:
   - type: local
     path: skills
   - type: mcp
-    server: skills                    # an mcp_servers name
+    server: skill-registry            # an mcp_servers name
     name: demo-skills                 # SkillSource.name (default "mcp:<server>")
     trust: guarded                    # trusted | guarded (default) | instructions
     refresh_s: 300                    # how often skills/list is re-read
@@ -110,7 +111,7 @@ session events, and every resume path (outbox worker, Temporal relay and activit
 
   ```yaml
   - type: mcp
-    server: skills
+    server: skill-registry
     reviewers: { roles: [skill-reviewer], min_level: null }   # only holders of that role
     # reviewers: { roles: [skill-reviewer], min_level: admin } # that role OR admins
   ```

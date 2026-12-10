@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from hollow.core.types import (
     ApproverPolicy,
@@ -73,6 +73,11 @@ class ProblemsConfig(BaseModel):
     base_uri: str = "urn:hollow:problem:"
 
 
+#: The gateway's built-in server for skill-script tools (`mcp__skills__<skill>__<script>`);
+#: must equal hollow.gateway.skilltools.SERVER_NAME (asserted in tests).
+RESERVED_MCP_SERVER = "skills"
+
+
 class McpServerConfig(BaseModel):
     """One downstream MCP server exposed through the hollow gateway (docs/phase3-*.md)."""
 
@@ -86,6 +91,15 @@ class McpServerConfig(BaseModel):
     description: str = ""
     # tool name (fnmatch glob, without the mcp__<server>__ prefix) -> gate names
     tool_gates: dict[str, list[str]] = Field(default_factory=dict)
+
+    @field_validator("name")
+    @classmethod
+    def _not_reserved(cls, v: str) -> str:
+        if v == RESERVED_MCP_SERVER:
+            raise ValueError(
+                f"mcp server name {v!r} is reserved for hollow's built-in skill-tools server"
+            )
+        return v
 
     def to_spec(self) -> McpServerSpec:
         return McpServerSpec(

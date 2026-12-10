@@ -12,7 +12,7 @@ services:
       # Orchestrator (docs/temporal.md): `outbox` (default) or `temporal`. With `temporal`, start
       # the stack with `--profile temporal` and the API hosts the Temporal worker itself.
       HOLLOW_ORCHESTRATOR: ${HOLLOW_ORCHESTRATOR:-outbox}
-      HOLLOW_MCP_SKILLS_URL: http://skills:8301/mcp
+      HOLLOW_MCP_SKILL_REGISTRY_URL: http://skills:8301/mcp
       HOLLOW_TEMPORAL_ADDRESS: temporal:7233
       HOLLOW_TEMPORAL_EMBED_WORKER: ${HOLLOW_TEMPORAL_EMBED_WORKER:-1}
     depends_on:
@@ -20,11 +20,11 @@ services:
       migrate: { condition: service_completed_successfully }
       runtime: { condition: service_healthy }
 
-  # The runtime hosts the skill sources (it lists and loads skills): point `mcp_servers.skills`
+  # The runtime hosts the skill sources (it lists and loads skills): point `mcp_servers.skill-registry`
   # at the compose service.
   runtime:
     environment:
-      HOLLOW_MCP_SKILLS_URL: http://skills:8301/mcp
+      HOLLOW_MCP_SKILL_REGISTRY_URL: http://skills:8301/mcp
 
   # Optional Temporal (docs/temporal.md):
   #   HOLLOW_ORCHESTRATOR=temporal docker compose -f compose.yaml -f compose.phase3a.yaml \

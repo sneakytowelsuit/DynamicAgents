@@ -10,7 +10,7 @@ skills:
   #                         reviewers: { roles: [skill-reviewer], min_level: null }
   #   allowed_servers:    mcp_servers a remote skill may reference; anything else is dropped.
   - type: mcp
-    server: skills
+    server: skill-registry
     name: demo-skills
     trust: guarded
     refresh_s: 60
@@ -94,7 +94,8 @@ mcp_servers:
     description: Demo ticket desk
   # The demo SEP-2640 skills server (src/hollow_demo/skills_server). The skills source above
   # reads it as the hollow-agent (identity: agent); it exposes no tools to sessions.
-  - name: skills
+  # Not named `skills`: that name is reserved for the gateway's built-in skill-tools server.
+  - name: skill-registry
     url: http://localhost:8301/mcp
     audience: skills-mcp
     identity: agent

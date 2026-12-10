@@ -20,9 +20,9 @@ def config(remote: Remote, **src) -> HollowConfig:
     return HollowConfig(
         skills=[
             SourceConfig(type="local", path="skills"),
-            SourceConfig(type="mcp", server="skills", **src),
+            SourceConfig(type="mcp", server="skill-registry", **src),
         ],
-        mcp_servers=[McpServerConfig(name="skills", url=remote.url, identity="agent")],
+        mcp_servers=[McpServerConfig(name="skill-registry", url=remote.url, identity="agent")],
     )
 
 
@@ -36,7 +36,7 @@ async def test_builds_local_and_mcp_sources_from_config(remote: Remote, stores) 
     )
     local, mcp = build_sources(cfg, stores=stores, broker=StaticCredentialBroker())
     assert isinstance(local, LocalSkillSource) and isinstance(mcp, McpSkillSource)
-    assert mcp.name == "mcp:skills"
+    assert mcp.name == "mcp:skill-registry"
     assert (mcp.trust, mcp.refresh_s, mcp.allowed_servers) == ("instructions", 7, ("tickets",))
     assert mcp.reviewers.roles == frozenset({"skill-reviewer"}) and mcp.reviewers.min_level is None
     assert mcp.server.url == remote.url
