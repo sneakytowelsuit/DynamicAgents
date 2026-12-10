@@ -30,7 +30,7 @@ import os
 import time
 import uuid
 from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from hollow.core.config import HollowConfig
@@ -45,6 +45,7 @@ from hollow.core.types import (
     HollowEvent,
     InvokeKind,
     InvokeRequest,
+    Notification,
     Policy,
     Problem,
     RequestContext,
@@ -122,7 +123,7 @@ class AgentHost:
             or os.environ.get("HOLLOW_RUNTIME_SELF_URL")
             or f"http://127.0.0.1:{os.environ.get('HOLLOW_RUNTIME_PORT', '8080')}"
         ).rstrip("/")
-        self._waiting: dict[str, list[str]] = {}  # session -> tool calls that wait for the user
+        self._bg: set[asyncio.Task[None]] = set()  # fire-and-forget notification writes
         gw_kw: dict[str, Any] = {}
         if gateway_connector is not None:
             gw_kw["connector"] = gateway_connector
@@ -200,14 +201,70 @@ class AgentHost:
                 log.exception("router start-up checks failed")
 
     def _on_wait_for_user(self, session_id: str, server: str, tool: str, problem: Problem) -> None:
-        """A gateway call needed the user's own credential and the user was absent: remember it
-        so the user's next message (carrying a fresh user token) tells the model to retry."""
-        calls = self._waiting.setdefault(session_id, [])
-        label = f"mcp__{server}__{tool}"
-        if label not in calls:
-            calls.append(label)
+        """A gateway call needed the user's own credential and the user was absent: leave a
+        durable `waiting_for_user` notification for the session owner. The user's next turn that
+        carries a user token reads (and resolves) it to add the retry hint, and the owner sees
+        "session X needs you" in the bell. The gateway callback is sync, so the write is a task."""
+        task = asyncio.get_running_loop().create_task(
+            self._note_wait(session_id, f"mcp__{server}__{tool}")
+        )
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+
+    async def flush_notifications(self) -> None:
+        """Wait for pending notification writes (tests, shutdown)."""
+        if self._bg:
+            await asyncio.gather(*self._bg, return_exceptions=True)
+
+    async def _note_wait(self, session_id: str, label: str) -> None:
+        try:
+            rec = await self.stores.sessions.get(session_id)
+            if rec is None:
+                return
+            store, key = self.stores.notifications, f"wait:{session_id}:{label}"
+            n = Notification(
+                id=uuid.uuid4().hex[:16],
+                recipient=rec.owner.subject,
+                type="waiting_for_user",
+                data={"calls": [label], "title": rec.title},
+                created_at=time.time(),
+                dedupe_key=key,
+                session_id=session_id,
+            )
+            if await store.add(n) is None:
+                # Same tool waiting again: only a NEW notification if the earlier one was already
+                # shown to the user's next turn (resolved); otherwise it is still pending.
+                old = [
+                    x
+                    for x in await store.list(rec.owner.subject, include_resolved=True)
+                    if x.dedupe_key == key
+                ]
+                if old and all(x.resolved_at is not None for x in old):
+                    await store.add(replace(n, dedupe_key=f"{key}:{int(n.created_at * 1000)}"))
+        except Exception:
+            log.exception("could not record the waiting-for-user notification")
+
+    async def _take_waiting(self, session_id: str, owner: str) -> list[str]:
+        """The tool calls that waited for this user, resolving their notifications."""
+        pending = [
+            n
+            for n in await self.stores.notifications.list(owner)
+            if n.type == "waiting_for_user" and n.session_id == session_id
+        ]
+        if not pending:
+            return []
+        await self.stores.notifications.resolve(
+            session_id=session_id, type="waiting_for_user", at=time.time()
+        )
+        calls: list[str] = []
+        for n in pending:
+            for c in n.data.get("calls", ()):
+                if c not in calls:
+                    calls.append(c)
+        return calls
 
     async def aclose(self) -> None:
+        await self.flush_notifications()
         for t in list(self._tasks):
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -355,8 +412,14 @@ class AgentHost:
         notes: list[str] = []
         if req.kind is not InvokeKind.MESSAGE and req.user_token is None:
             notes.append(NOT_PRESENT_NOTE)
-        if req.user_token is not None and (calls := self._waiting.pop(record.id, None)):
-            notes.append(WAITING_NOTE.format(calls=", ".join(calls)))
+        if req.user_token is not None:
+            try:
+                calls = await self._take_waiting(record.id, record.owner.subject)
+            except Exception:
+                log.exception("could not read waiting-for-user notifications")
+                calls = []
+            if calls:
+                notes.append(WAITING_NOTE.format(calls=", ".join(calls)))
         extra["context_notes"] = notes
         extra["approval_ids"] = [
             a.id
