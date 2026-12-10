@@ -104,3 +104,19 @@ def test_stream_replays_unread_backlog_then_pushes_live(server: Server):
     # read ones are not replayed
     dave.post("/api/notifications/read", json={})
     assert sse_events(dave, timeout=1.0, limit=1) == []
+
+
+def test_stream_pushes_resolution_when_approval_is_decided(server: Server):
+    alice, dave = server.client("alice"), server.client("dave", "director")
+    _, a = open_request(alice, "resolve-me")
+    snooze(dave, a["id"])
+    (n,) = delivered(dave)
+
+    def decide():
+        r = dave.post(f"/api/approvals/{a['id']}/decision", json={"granted": False})
+        assert r.status_code == 200, r.text
+
+    threading.Timer(0.5, decide).start()
+    frames = sse_events(dave, limit=2)
+    assert [f["id"] for _, f in frames] == [n["id"], n["id"]]
+    assert frames[0][1]["resolved_at"] is None and frames[1][1]["resolved_at"] is not None

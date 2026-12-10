@@ -87,6 +87,29 @@ describe('runNotificationStream', () => {
     expect(lasts).toEqual([undefined, 'n2'])
   })
 
+  it('a resolution frame (no id line) is delivered but does not move the resume point', async () => {
+    const lasts: (string | undefined)[] = []
+    const ctl = new AbortController()
+    const got: [string, number | null][] = []
+    const resolved = `event: notification\ndata: ${JSON.stringify({ id: 'n1', type: 'reminder', data: {}, created_at: 1, read_at: null, resolved_at: 5, session_id: null, approval_id: 'a' })}\n\n`
+    const fetchImpl = (async (_url: unknown, init: RequestInit) => {
+      lasts.push((init.headers as Record<string, string>)['Last-Event-ID'])
+      if (lasts.length === 1) return sseResponse(`${note('n1')}${note('n2')}${resolved}`)
+      return sseResponse(note('n3'))
+    }) as unknown as typeof fetch
+    await runNotificationStream({
+      url: '/api/notifications/stream',
+      getToken: async () => 'tok',
+      renew: async () => 'tok',
+      onNotification: (n) => (got.push([n.id, n.resolved_at]), n.id === 'n3' && ctl.abort()),
+      signal: ctl.signal,
+      fetchImpl,
+      backoff: () => 1,
+    })
+    expect(got).toEqual([['n1', null], ['n2', null], ['n1', 5], ['n3', null]])
+    expect(lasts).toEqual([undefined, 'n2'])
+  })
+
   it('parseNotification rejects anything without an id and a type', () => {
     expect(parseNotification('{}')).toBeNull()
     expect(parseNotification('[1]')).toBeNull()

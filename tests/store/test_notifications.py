@@ -139,3 +139,15 @@ async def test_subscribe_is_live_and_scoped(stores: Stores) -> None:
         await asyncio.wait_for(anext(other), 0.3)
     await sub.aclose()
     await other.aclose()
+
+
+async def test_resolution_is_pushed_live(stores: Stores) -> None:
+    sub = stores.notifications.subscribe("bob")
+    await sub.start()
+    added = await stores.notifications.add(note("bob", "r1", approval_id="ap-9"))
+    assert added
+    assert (await asyncio.wait_for(anext(sub), 5)).resolved_at is None
+    assert await stores.notifications.resolve(approval_id="ap-9", at=time.time()) == 1
+    got = await asyncio.wait_for(anext(sub), 5)
+    assert got.id == added.id and got.resolved_at is not None
+    await sub.aclose()

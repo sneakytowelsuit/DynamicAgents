@@ -6,7 +6,8 @@ process (API, outbox sweeper, standalone Temporal worker) can call it, concurren
 reminder yields exactly one notification (also guarded by the UNIQUE dedupe key).
 
 Push: Postgres `pg_notify('hollow_notifications', <notification id>)` inside the inserting
-transaction. Each store instance holds ONE dedicated LISTEN connection and fans out to its
+transaction (and again when a row is resolved, so live feeds drop it). Each store instance
+holds ONE dedicated LISTEN connection and fans out to its
 subscribers (like `PostgresEventLog`). The memory store fans out directly. A notification on the
 channel is a hint carrying only the id; the row is re-read, so no data travels through NOTIFY.
 """
@@ -190,6 +191,7 @@ class MemoryNotificationStore(_Fanout):
                     and (type is None or n.type == type)
                 ):
                     self._rows[i] = replace(n, resolved_at=at)
+                    self._publish(self._rows[i])  # live feeds drop it at once
                     count += 1
         return count
 
@@ -315,13 +317,17 @@ class PostgresNotificationStore(_Fanout):
     ) -> int:
         if approval_id is None and session_id is None:
             raise ValueError("resolve needs approval_id and/or session_id")
-        tag = await self._pool.execute(
-            "UPDATE notifications SET resolved_at = $1 WHERE resolved_at IS NULL"
+        # Each resolved row is announced like an insert (same channel, id only); the fan-out
+        # re-reads it, sees resolved_at, and live feeds drop it at once.
+        rows = await self._pool.fetch(
+            "WITH u AS (UPDATE notifications SET resolved_at = $1 WHERE resolved_at IS NULL"
             " AND ($2::text IS NULL OR approval_id = $2)"
             " AND ($3::text IS NULL OR session_id = $3)"
-            " AND ($4::text IS NULL OR type = $4)", at, approval_id, session_id, type,
+            " AND ($4::text IS NULL OR type = $4) RETURNING id)"
+            " SELECT pg_notify($5, id) FROM u",
+            at, approval_id, session_id, type, NOTIFICATION_CHANNEL,
         )  # fmt: skip
-        return int(tag.split()[-1])
+        return len(rows)
 
     # -- LISTEN / fan-out ---------------------------------------------------------------
 

@@ -150,7 +150,8 @@ def install_approvals_v2(
         """SSE of the caller's notifications: first the unread backlog (only the ones after
         `Last-Event-ID`, a notification id, when that is given), then live pushes. The
         subscription is opened BEFORE the backlog is read, so nothing falls in the gap;
-        clients de-duplicate by id."""
+        clients de-duplicate by id. A resolution is pushed as the same event with
+        `resolved_at` set and no `id:` line; clients remove it."""
         cp = get_cp()
         sub = cp.stores.notifications.subscribe(p.subject)
         await sub.start()
@@ -163,6 +164,8 @@ def install_approvals_v2(
 
         async def frame(n: Any) -> str:
             data = json.dumps(await cp.notification_json(n), default=str)
+            if n.resolved_at is not None:  # a resolution: no `id:`, so Last-Event-ID is kept
+                return f"event: notification\ndata: {data}\n\n"
             return f"id: {n.id}\nevent: notification\ndata: {data}\n\n"
 
         async def stream() -> AsyncIterator[str]:
@@ -188,7 +191,9 @@ def install_approvals_v2(
                         return
                     finally:
                         nxt = None
-                    if n.id not in seen:
+                    if n.resolved_at is not None:
+                        yield await frame(n)  # clients drop it; send even if seen
+                    elif n.id not in seen:
                         seen.add(n.id)
                         yield await frame(n)
             finally:

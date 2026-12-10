@@ -171,7 +171,9 @@ export function runNotificationStream(
       const n = parseNotification(data)
       if (!n) return null
       opts.onNotification(n)
-      return sseId ?? n.id
+      // A resolution frame has no `id:`; it must not move the resume point.
+      if (n.resolved_at !== null) return null
+      return sseId || n.id
     },
   })
 }
