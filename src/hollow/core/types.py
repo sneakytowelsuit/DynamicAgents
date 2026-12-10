@@ -944,8 +944,12 @@ class NotificationStore(Protocol):
         ...
 
     async def resolve(
-        self, *, approval_id: str | None = None, session_id: str | None = None,
-        type: NotificationType | None = None, at: float,
+        self,
+        *,
+        approval_id: str | None = None,
+        session_id: str | None = None,
+        type: NotificationType | None = None,
+        at: float,
     ) -> int: ...
 
     def subscribe(self, recipient: str) -> AsyncIterator[Notification]:
@@ -1004,6 +1008,15 @@ class SkillVersionStore(Protocol):
     async def current_approved(self, source: str, skill: str) -> SkillVersion | None: ...
 
     async def set_state(
-        self, source: str, skill: str, digest: str, state: Literal["approved", "held", "rejected"],
-        *, decided_by: str | None = None,
+        self,
+        source: str,
+        skill: str,
+        digest: str,
+        state: Literal["approved", "held", "rejected"],
+        *,
+        decided_by: str | None = None,
     ) -> SkillVersion: ...
+
+    async def list_versions(self, source: str, skill: str | None = None) -> Sequence[SkillVersion]:
+        """Every version recorded for the source (optionally one skill), oldest first."""
+        ...

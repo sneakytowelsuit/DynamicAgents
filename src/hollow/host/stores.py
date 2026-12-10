@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import logging
+
 from hollow.core import rbac
 from hollow.core.types import (
+    SKILL_UPDATE_SESSION_PREFIX,
     Approval,
     Principal,
     RoleHierarchy,
 )
 from hollow.store import Stores, open_stores
 
+log = logging.getLogger(__name__)
 RESUME_TOPIC = "resume"
 __all__ = ["RESUME_TOPIC", "Stores", "decide_and_enqueue", "open_stores"]
 
@@ -39,6 +43,8 @@ async def decide_and_enqueue(
     ok, why = rbac.can_approve(principal, approval, hierarchy)
     if not ok:
         raise rbac.ApprovalForbidden(why)
+    if approval.kind == "skill_update":
+        return await _decide_skill_update(stores, approval, principal, granted=granted, note=note)
     # decided_by_name: the runtime only stores subjects; the continuation prompt shows a name.
     payload = {
         "approval_id": approval_id,
@@ -67,3 +73,27 @@ async def decide_and_enqueue(
         effective_at=effective_at,
         expires_at=expires_at,
     )
+
+
+async def _decide_skill_update(
+    stores: Stores, approval: Approval, principal: Principal, *, granted: bool, note: str | None
+) -> Approval:
+    """A review of a held remote skill version (docs/wave4.md section 2). It belongs to a
+    skill source, not to a session: there is NO outbox message and nothing is resumed. The
+    decision marks the version approved (it becomes the baseline) or rejected (never offered
+    again). The approval is decided first; if updating the version fails, the source
+    reconciles from the approval's state on its next refresh."""
+    decided = await stores.approvals.decide(
+        approval.id, granted=granted, decided_by=principal.subject, note=note
+    )
+    source = approval.session_id.removeprefix(SKILL_UPDATE_SESSION_PREFIX)
+    if approval.skill is None or approval.skill_digest is None:
+        return decided
+    try:
+        await stores.skill_versions.set_state(
+            source, approval.skill, approval.skill_digest,
+            "approved" if granted else "rejected", decided_by=principal.subject,
+        )  # fmt: skip
+    except KeyError:
+        log.warning("review %s names an unknown skill version; nothing to update", approval.id)
+    return decided

@@ -136,7 +136,7 @@ class TemporalOrchestrator:
         Approvals are created by the runtime process (which knows nothing about Temporal), so
         this is how they get one. Starting is idempotent, so running it often is harmless."""
         assert self.starter is not None
-        pending = await self.stores.approvals.list_pending()
+        pending = [a for a in await self.stores.approvals.list_pending() if a.kind == "gate"]
         for a in pending:
             await self.starter.ensure_lifecycle(a.id)
         return len(pending)
@@ -158,7 +158,7 @@ class TemporalOrchestrator:
             log.warning("temporal hook %s failed (reconcile/DB will catch up)", what, exc_info=True)
 
     async def on_approval_created(self, approval: Approval) -> None:
-        if self.starter and approval.state is ApprovalState.REQUESTED:
+        if self.starter and approval.state is ApprovalState.REQUESTED and approval.kind == "gate":
             await self._safe("created", self.starter.ensure_lifecycle(approval.id))
 
     async def on_approval_decided(self, approval: Approval) -> None:

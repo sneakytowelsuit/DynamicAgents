@@ -24,6 +24,7 @@ from hollow.core import rbac
 from hollow.core.approvals import rerequest_status
 from hollow.core.config import ApprovalsConfig
 from hollow.core.types import (
+    SKILL_UPDATE_SESSION_PREFIX,
     Approval,
     ApprovalState,
     ApproverPolicy,
@@ -138,6 +139,12 @@ def approval_json(a: Approval) -> dict[str, Any]:
         "summary": a.summary,
         "summary_source": a.summary_source,
         "shared": a.shared,
+        "kind": a.kind,
+        "skill_digest": a.skill_digest,
+        # skill_update reviews belong to a skill source, not a session (docs/wave4.md section 2)
+        "source": a.session_id.removeprefix(SKILL_UPDATE_SESSION_PREFIX)
+        if a.kind == "skill_update"
+        else None,
     }
 
 
@@ -406,7 +413,7 @@ class ControlPlane:
             ok, why = False, f"already {a.state.value}"
         elif not mine and not self._released(a):
             ok, why = False, "the requester has not sent this to approvers yet"
-        s = await self.stores.sessions.get(a.session_id)
+        s = None if a.kind == "skill_update" else await self.stores.sessions.get(a.session_id)
         out: dict[str, Any] = {
             **approval_json(a),
             "requested_by_name": s.owner.name if s else None,
@@ -418,6 +425,8 @@ class ControlPlane:
             and a.effective_at is not None
             and a.effective_at > now,
         }
+        if a.kind == "skill_update":
+            out["from_digest"] = await self._baseline_digest(a)
         if mine:
             out["session_title"] = s.title if s else None
             out["summary_editable"] = a.state is ApprovalState.REQUESTED
@@ -431,6 +440,15 @@ class ControlPlane:
             rem = await self._reminders_of(principal.subject)
             out["my_reminder_at"] = rem.get(a.id)
         return out
+
+    async def _baseline_digest(self, a: Approval) -> str | None:
+        """The approved version a skill_update review would replace (what is served meanwhile)."""
+        if a.state is not ApprovalState.REQUESTED or a.skill is None:
+            return None
+        cur = await self.stores.skill_versions.current_approved(
+            a.session_id.removeprefix(SKILL_UPDATE_SESSION_PREFIX), a.skill
+        )
+        return cur.digest if cur and cur.digest != a.skill_digest else None
 
     async def _reminders_of(self, subject: str) -> dict[str, float]:
         fn = getattr(self.stores.approvals, "list_reminders", None)
@@ -495,9 +513,12 @@ class ControlPlane:
         """Raises NotFound, rbac.ApprovalForbidden, Conflict, Invalid."""
         now = time.time()
         a = await self._get_visible(principal, approval_id)
+        review = a.kind == "skill_update"
+        if review and (effective_at not in (None, "") or valid_for_s is not None or auto_approve_s):
+            raise Invalid("a skill update review is decided as granted or rejected, nothing else")
         eff: float | None = None
         expires: float | None = None
-        if granted:
+        if granted and not review:
             if effective_at not in (None, ""):
                 eff = self._parse_future(effective_at, "effective_at", now)
                 if eff > now + self.approval_ttl_s:
@@ -532,6 +553,8 @@ class ControlPlane:
         except ValueError as e:
             raise Conflict(str(e)) from e
         a = decided
+        if review:  # no session to continue, nothing for an orchestrator to time
+            return await self._view(a, principal)
         await self._hook("on_approval_decided", a)
         standing_id = None
         if auto_approve_s is not None:
@@ -568,6 +591,8 @@ class ControlPlane:
         return v
 
     async def _emit(self, session_id: str, type_: Any, data: dict[str, Any]) -> None:
+        if session_id.startswith(SKILL_UPDATE_SESSION_PREFIX):
+            return  # a skill source has no session event log
         evs = await self.stores.events.since(session_id, 0)
         rid = next((s.event.request_id for s in reversed(evs) if s.event.request_id), "")
         await self.stores.events.append(HollowEvent(type_, session_id, rid, data))
@@ -614,6 +639,8 @@ class ControlPlane:
         """Requester asks again after a rejection or expiry. Raises NotFound, Conflict,
         RerequestLimited, Invalid."""
         a = await self._own(principal, approval_id)
+        if a.kind == "skill_update":
+            raise Conflict("a skill update review cannot be requested again")
         info = await self._rerequest_info(a)
         if a.state not in (ApprovalState.REJECTED, ApprovalState.EXPIRED):
             raise Conflict(f"approval {approval_id} is {a.state.value}; only a rejected or expired "
@@ -720,7 +747,8 @@ class ControlPlane:
             )
         except ValueError as e:
             raise Conflict(str(e)) from e
-        await self._hook("on_deadline_extended", approval_id, t)
+        if a.kind != "skill_update":
+            await self._hook("on_deadline_extended", approval_id, t)
         await self._emit(
             a.session_id,
             "approval_extended",
@@ -957,6 +985,11 @@ class OutboxWorker:
                     await self.stores.outbox.complete(m.id)
                     continue
                 aid = str(m.payload["approval_id"])
+                review = await self.stores.approvals.get(aid)
+                if review is not None and review.kind == "skill_update":
+                    log.warning("dropping resume for skill update review %s", aid)
+                    await self.stores.outbox.complete(m.id)
+                    continue
                 await self.client.invoke(
                     InvokeRequest(
                         InvokeKind.APPROVAL_DECIDED,

@@ -22,6 +22,7 @@ from hollow.store.postgres import (
     decide_in,
     enqueue_in,
 )
+from hollow.store.skill_versions import PostgresSkillVersionStore
 from hollow.store.stores import Stores
 
 
@@ -68,6 +69,7 @@ async def open_postgres(dsn: str, *, run_migrations: bool = True) -> Stores:
         outbox=PostgresOutbox(pool),
         audit=PostgresAuditLog(pool),
         standing=PostgresStandingApprovalStore(pool),
+        skill_versions=PostgresSkillVersionStore(pool),
         _decide_and_enqueue=decide_and_enqueue,
         _closer=close,
     )
