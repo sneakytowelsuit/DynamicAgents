@@ -205,5 +205,10 @@ The **platform's session ID is canonical**, and approvals always return to that 
   `InvokeRequest(kind=approval_decided, principal=owner, user_token=None)`, retrying with backoff.
 * **Identity on resume:** with `user_token=None` (resumed by an approver's action), tools that run
   as the user wait for the requester to return. That is the per-gate default for late resume.
-* **Temporal:** not adopted for now. The outbox sits behind an interface, so Temporal can replace
-  it later as a contained change.
+* **Expiry:** a sweeper calls `ApprovalStore.expire_due(now)` periodically. Approvals still REQUESTED
+  past `expires_at` become EXPIRED, emit an event, and the session is notified.
+* **Temporal:** the Postgres outbox and sweeper come first. A Temporal implementation follows 3a
+  behind the same `Outbox`/`ApprovalStore` interfaces, as a learning exercise, selectable by config:
+  one workflow per approval, a signal on decision, a timer for expiry, and an activity that calls
+  `RuntimeClient`. Rationale: the platform owns resume, and waiting is just database rows. Temporal
+  earns its place once there are multi-step approval workflows: quorum, escalation, approval chains.

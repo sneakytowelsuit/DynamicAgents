@@ -304,6 +304,10 @@ class ApprovalStore(Protocol):
         """All REQUESTED approvals across sessions (for approver inboxes)."""
         ...
 
+    async def expire_due(self, now: float) -> Sequence[Approval]:
+        """Sweeper: mark REQUESTED approvals with expires_at <= now as EXPIRED; return them."""
+        ...
+
     async def list_for_session(self, session_id: str) -> Sequence[Approval]: ...
 
 
