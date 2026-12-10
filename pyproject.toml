@@ -24,6 +24,7 @@ server = [
 
 [project.scripts]
 hollow = "hollow.cli.repl:main"
+hollow-server = "hollow.server.app:main"
 
 [dependency-groups]
 # The dev group pulls in every extra so a plain `uv sync` / `uv add` never strips them from .venv

@@ -26,7 +26,9 @@ async def main() -> None:
     cfg = cfg.model_copy(update={"workspace_root": Path(tempfile.mkdtemp(prefix="hollow-smoke-"))})
     import_gate_modules(cfg)
     approvals = InMemoryApprovalStore()
-    engine = GateEngine(default_registry, approvals)
+    engine = GateEngine(
+        default_registry, approvals, default_approvers=cfg.rbac.default_approvers.to_policy()
+    )
     adapter = ClaudeSDKAdapter.from_config(cfg, engine, model="claude-haiku-5-5", max_turns=6)
     rt = HollowRuntime(cfg, [LocalSkillSource(ROOT / "skills")], engine, None, adapter.factory)
     sid = "smoke-" + uuid.uuid4().hex[:6]
@@ -40,7 +42,8 @@ async def main() -> None:
         for prompt, attrs in prompts:
             print(f"\n=== {prompt}")
             ctx = RequestContext(sid, uuid.uuid4().hex[:6], p, prompt,
-                                 Policy(attributes=attrs), approvals=approvals)
+                                 Policy(attributes=attrs), approvals=approvals,
+                                 rbac=cfg.rbac.hierarchy())
             async for e in rt.run(ctx):
                 d = dict(e.data)
                 if e.type in ("plan", "gate"):

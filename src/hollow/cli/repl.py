@@ -17,6 +17,7 @@ from rich.markup import escape
 from rich.panel import Panel
 
 from hollow.adapters.claude_sdk import ClaudeSDKAdapter
+from hollow.core import rbac
 from hollow.core.approvals import InMemoryApprovalStore
 from hollow.core.config import HollowConfig, import_gate_modules, load_config
 from hollow.core.gates import GateEngine, default_registry
@@ -37,6 +38,7 @@ HELP = """[bold]Commands[/bold]
   /approve <id> [note]    grant an approval
   /reject <id> [note]     reject an approval
   /whoami                 principal and policy
+  /su <name> [roles]      act as another principal (roles comma-separated), e.g. /su dave director
   /policy allow|deny <glob>   adjust skill policy for this session
   /new                    start a new session
   /quit                   exit"""
@@ -50,6 +52,7 @@ class ReplState:
     approvals: InMemoryApprovalStore
     principal: Principal
     console: Console
+    requester: Principal | None = None  # who last prompted: continuations run as them
     session_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     allow: list[str] = field(default_factory=lambda: ["*"])
     deny: list[str] = field(default_factory=list)
@@ -59,14 +62,16 @@ class ReplState:
     def policy(self) -> Policy:
         return Policy(allow_skills=tuple(self.allow), deny_skills=tuple(self.deny))
 
-    def context(self, prompt: str) -> RequestContext:
+    def context(self, prompt: str, *, as_requester: bool = False) -> RequestContext:
+        who = (self.requester or self.principal) if as_requester else self.principal
         return RequestContext(
             self.session_id,
             uuid.uuid4().hex[:8],
-            self.principal,
+            who,
             prompt,
             self.policy(),
             approvals=self.approvals,
+            rbac=self.config.rbac.hierarchy(),
         )
 
 
@@ -86,7 +91,12 @@ def build_state(
         sys.path.insert(0, cfg_dir)
     import_gate_modules(config)
     approvals = InMemoryApprovalStore()
-    engine = GateEngine(default_registry, approvals, timeout_s=config.gate_timeout_s)
+    engine = GateEngine(
+        default_registry,
+        approvals,
+        timeout_s=config.gate_timeout_s,
+        default_approvers=config.rbac.default_approvers.to_policy(),
+    )
     overrides: dict[str, Any] = {"model": model} if model else {}
     adapter = ClaudeSDKAdapter.from_config(config, engine, **overrides)
     sources = [LocalSkillSource(s.path) for s in config.skills if s.type == "local"]
@@ -146,9 +156,13 @@ def render_event(st: ReplState, e: HollowEvent) -> None:
             c.print(f"[dim]done: ${d['cost_usd']:.4f}, {d.get('num_turns')} turns[/dim]")
 
 
-async def run_turn(st: ReplState, prompt: str) -> None:
+async def run_turn(st: ReplState, prompt: str, *, continuation: bool = False) -> None:
+    """A typed prompt runs as the acting principal (who becomes the session's requester); a
+    continuation after an approval runs as that requester, never as the approver."""
+    if not continuation:
+        st.requester = st.principal
     st.pending_retry = []
-    async for e in st.runtime.run(st.context(prompt)):
+    async for e in st.runtime.run(st.context(prompt, as_requester=continuation)):
         render_event(st, e)
     await offer_approvals(st)
 
@@ -163,19 +177,36 @@ async def offer_approvals(st: ReplState) -> None:
     granted: list[str] = []
     for a in pending:
         ans = await asyncio.to_thread(
-            input, f"Approve '{a.gate}' for skill '{a.skill}' ({a.reason})? [y/N] "
+            input,
+            f"[{st.principal.subject}] Approve '{a.gate}' for skill '{a.skill}' ({a.reason})? "
+            "[y/N] ",
         )
-        if ans.strip().lower() in ("y", "yes"):
-            await st.approvals.decide(a.id, granted=True, decided_by=st.principal.subject)
+        want = ans.strip().lower() in ("y", "yes")
+        try:
+            await rbac.decide(
+                st.approvals,
+                a.id,
+                st.principal,
+                granted=want,
+                hierarchy=st.config.rbac.hierarchy(),
+            )
+        except rbac.ApprovalForbidden as e:
+            st.console.print(
+                f"[red]not allowed: {escape(str(e))}[/red] [dim](still pending; "
+                "/su to an eligible approver, then /approve)[/dim]"
+            )
+            continue
+        if want:
             granted.append(a.skill or "")
             st.console.print(f"[green]approved {a.id}[/green]")
         else:
-            await st.approvals.decide(a.id, granted=False, decided_by=st.principal.subject)
             st.console.print(f"[red]rejected {a.id}[/red]")
     if granted:
         names = ", ".join(sorted(set(granted)))
         await run_turn(
-            st, f"Approval was granted for: {names}. Please retry the request I made before."
+            st,
+            f"Approval was granted for: {names}. Please retry the request I made before.",
+            continuation=True,
         )
 
 
@@ -213,19 +244,26 @@ async def cmd_decide(st: ReplState, args: list[str], granted: bool) -> None:
         st.console.print("usage: /approve|/reject <id> [note]")
         return
     try:
-        a = await st.approvals.decide(
+        a = await rbac.decide(
+            st.approvals,
             args[0],
+            st.principal,
             granted=granted,
-            decided_by=st.principal.subject,
+            hierarchy=st.config.rbac.hierarchy(),
             note=" ".join(args[1:]) or None,
         )
+    except rbac.ApprovalForbidden as e:
+        st.console.print(f"[red]not allowed: {escape(str(e))}[/red]")
+        return
     except (KeyError, ValueError) as e:
         st.console.print(f"[red]{escape(str(e))}[/red]")
         return
     st.console.print(f"{a.id} -> {a.state.value}")
     if granted:
         await run_turn(
-            st, f"Approval was granted for: {a.skill}. Please retry what I asked before."
+            st,
+            f"Approval was granted for: {a.skill}. Please retry what I asked before.",
+            continuation=True,
         )
 
 
@@ -245,8 +283,17 @@ async def handle_command(st: ReplState, line: str) -> bool:
         await cmd_decide(st, args, cmd == "/approve")
     elif cmd == "/whoami":
         p = st.principal
-        c.print(f"user={p.subject} roles={sorted(p.roles)} session={st.session_id}")
+        held = sorted(st.config.rbac.hierarchy().expand(p.roles))
+        c.print(f"user={p.subject} roles={held} session={st.session_id}")
         c.print(f"policy allow={st.allow} deny={st.deny}")
+    elif cmd == "/su":
+        if not args:
+            c.print("usage: /su <name> [roles,comma,separated]")
+        else:
+            roles = frozenset(r for r in (args[1] if len(args) > 1 else "").split(",") if r)
+            st.principal = Principal(args[0], name=args[0], roles=roles)
+            held = sorted(st.config.rbac.hierarchy().expand(roles))
+            c.print(f"now acting as {args[0]} roles={held}")
     elif cmd == "/policy" and len(args) == 2 and args[0] in ("allow", "deny"):
         target = st.allow if args[0] == "allow" else st.deny
         if args[0] == "allow" and target == ["*"]:
