@@ -1,0 +1,12 @@
+.direnv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.env
+result
+result-*
+node_modules/
+dist/
+.state/

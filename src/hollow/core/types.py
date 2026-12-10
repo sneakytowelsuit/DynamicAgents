@@ -1,0 +1,340 @@
+"""Core contracts for hollow.
+
+This module is the *shared contract* between every part of the system (core, routers,
+harness adapters, web service, workflows). It must stay free of any harness or model
+provider import. Change it deliberately: everything else is built against it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Literal, Protocol, runtime_checkable
+
+# ---------------------------------------------------------------------------
+# Skills (Agent Skills spec: https://agentskills.io/specification)
+# ---------------------------------------------------------------------------
+
+#: Extension keys hollow reads from the spec's `metadata` map (string -> string).
+#: Kept under `metadata` so SKILL.md files stay spec-valid for any other client.
+META_REQUIRES = "hollow-requires"  # space-separated gate names, e.g. "on_vpn git_clean"
+META_ON_DENY = "hollow-on-deny"  # "deny" | "halt" | "ask" — overrides each gate's default
+META_TRIGGERS = "hollow-triggers"  # Python regex (case-insensitive) for the free router layer
+
+
+@dataclass(frozen=True)
+class SkillManifest:
+    """Level-1 disclosure: everything known about a skill without loading its body."""
+
+    name: str
+    description: str
+    source: str  # SkillSource.name that produced it
+    license: str | None = None
+    compatibility: str | None = None
+    metadata: Mapping[str, str] = field(default_factory=dict)
+    allowed_tools: tuple[str, ...] = ()  # parsed from spec `allowed-tools` (space-separated)
+    # hollow extensions, parsed from `metadata`
+    requires: tuple[str, ...] = ()
+    on_deny: OnDeny | None = None
+    triggers: str | None = None
+
+
+@dataclass(frozen=True)
+class SkillBundle:
+    """Level-2/3 disclosure: the skill's files, relative to the skill root."""
+
+    manifest: SkillManifest
+    files: Mapping[str, bytes]  # e.g. {"SKILL.md": b"...", "scripts/run.py": b"..."}
+
+
+@runtime_checkable
+class SkillSource(Protocol):
+    """Where skills come from. Local dir today; S3 / database / git are stubbed."""
+
+    name: str
+
+    async def list_skills(self) -> Sequence[SkillManifest]: ...
+
+    async def fetch(self, name: str) -> SkillBundle: ...
+
+
+# ---------------------------------------------------------------------------
+# Identity, policy, request context
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Principal:
+    """Who is asking. Populated from OIDC claims by the web layer; a local user in the REPL."""
+
+    subject: str
+    name: str | None = None
+    email: str | None = None
+    roles: frozenset[str] = frozenset()
+    claims: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Policy:
+    """Per-request policy supplied by the caller (CLI flags, API body, token claims)."""
+
+    allow_skills: tuple[str, ...] = ("*",)  # fnmatch globs; deny wins
+    deny_skills: tuple[str, ...] = ()
+    attributes: Mapping[str, Any] = field(default_factory=dict)  # free-form, readable by gates
+
+
+@dataclass
+class RequestContext:
+    """Everything a gate may look at. One per request (turn); session-scoped state is by id."""
+
+    session_id: str
+    request_id: str
+    principal: Principal
+    prompt: str
+    policy: Policy = field(default_factory=Policy)
+    approvals: ApprovalStore | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Gates
+# ---------------------------------------------------------------------------
+
+
+class Stage(StrEnum):
+    PRECONDITION = "precondition"  # before any model/router call
+    ROUTE = "route"  # after the router predicts skills, before the main model runs
+    LOAD = "load"  # the harness is trying to load a skill (Skill tool call)
+
+
+class Verdict(StrEnum):
+    ALLOW = "allow"
+    DENY = "deny"
+    PENDING = "pending"  # waiting on something external (human approval); may take weeks
+
+
+class OnDeny(StrEnum):
+    DENY = "deny"  # refuse this skill; the model sees the reason and carries on
+    HALT = "halt"  # end the whole request with the reason
+    ASK = "ask"  # open an approval for this session; skill unavailable until granted
+
+
+@dataclass(frozen=True)
+class GateResult:
+    verdict: Verdict
+    reason: str | None = None  # always set for DENY/PENDING; surfaced to the model and user
+    approval_id: str | None = None
+
+    @classmethod
+    def allow(cls) -> GateResult:
+        return cls(Verdict.ALLOW)
+
+    @classmethod
+    def deny(cls, reason: str) -> GateResult:
+        return cls(Verdict.DENY, reason)
+
+    @classmethod
+    def pending(cls, reason: str, approval_id: str) -> GateResult:
+        return cls(Verdict.PENDING, reason, approval_id)
+
+
+@dataclass(frozen=True)
+class GateContext:
+    stage: Stage
+    request: RequestContext
+    skill: SkillManifest | None  # None for global preconditions
+
+
+#: A gate predicate. Returning a bare bool is allowed: False maps to DENY with the gate's
+#: declared `message`. Sync or async.
+GatePredicate = Callable[[GateContext], "bool | GateResult | Awaitable[bool | GateResult]"]
+
+
+@dataclass(frozen=True)
+class GateSpec:
+    name: str
+    predicate: GatePredicate
+    on_deny: OnDeny = OnDeny.DENY
+    message: str | None = None  # default reason when the predicate returns False
+    description: str | None = None
+
+
+@dataclass(frozen=True)
+class GateOutcome:
+    """One gate's evaluation."""
+
+    gate: str
+    result: GateResult
+    on_deny: OnDeny  # effective mode (skill override applied)
+
+
+@dataclass(frozen=True)
+class Decision:
+    """Aggregate over all gates that apply to one skill (or the preconditions) at one stage.
+
+    Precedence: any HALT-mode failure -> HALT; else any DENY -> DENY; else any PENDING ->
+    PENDING; else ALLOW. `outcomes` keeps every individual result so reasons can be shown.
+    """
+
+    stage: Stage
+    skill: str | None
+    verdict: Verdict
+    halt: bool
+    outcomes: tuple[GateOutcome, ...]
+
+    @property
+    def allowed(self) -> bool:
+        return self.verdict is Verdict.ALLOW
+
+    @property
+    def reasons(self) -> list[str]:
+        return [
+            o.result.reason
+            for o in self.outcomes
+            if o.result.reason and o.result.verdict is not Verdict.ALLOW
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Approvals (long-running gates). In-memory now; Temporal-backed in phase 3.
+# ---------------------------------------------------------------------------
+
+
+class ApprovalState(StrEnum):
+    REQUESTED = "requested"
+    GRANTED = "granted"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+
+
+@dataclass(frozen=True)
+class Approval:
+    id: str
+    session_id: str
+    skill: str | None
+    gate: str
+    reason: str
+    requested_by: str  # Principal.subject
+    state: ApprovalState = ApprovalState.REQUESTED
+    decided_by: str | None = None
+    note: str | None = None
+
+
+@runtime_checkable
+class ApprovalStore(Protocol):
+    """Approvals are scoped to a session: a grant in session A never unlocks session B."""
+
+    async def request(
+        self, *, session_id: str, skill: str | None, gate: str, reason: str, requested_by: str
+    ) -> Approval: ...
+
+    async def find(self, *, session_id: str, skill: str | None, gate: str) -> Approval | None: ...
+
+    async def decide(
+        self, approval_id: str, *, granted: bool, decided_by: str, note: str | None = None
+    ) -> Approval: ...
+
+    async def list_for_session(self, session_id: str) -> Sequence[Approval]: ...
+
+
+# ---------------------------------------------------------------------------
+# Routing (predict which skills a request needs, before the main model runs)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SkillPrediction:
+    skill: str
+    probability: float  # 0..1, backend-calibrated where possible
+    backend: str  # "triggers" | "jev" | "llm:<model>" | ...
+
+
+@dataclass(frozen=True)
+class RouteResult:
+    predictions: tuple[SkillPrediction, ...]  # sorted desc by probability, above threshold
+    backend: str
+    detail: Mapping[str, Any] = field(default_factory=dict)  # raw scores, usage, latency
+
+
+@runtime_checkable
+class Router(Protocol):
+    name: str
+
+    async def route(
+        self, prompt: str, skills: Sequence[SkillManifest], ctx: RequestContext
+    ) -> RouteResult: ...
+
+
+# ---------------------------------------------------------------------------
+# Capabilities: skills unlock tools (spec `allowed-tools`, experimental)
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class CapabilityLedger(Protocol):
+    """Per-session record of which tools are permitted. Base tools + tools unlocked by
+    skills that loaded successfully. Patterns follow the spec examples: `Read`,
+    `Bash(git:*)` (tool name + optional argument prefix pattern)."""
+
+    def base_tools(self) -> frozenset[str]: ...
+
+    def unlock(self, skill: SkillManifest) -> None: ...
+
+    def unlocked_by(self) -> Mapping[str, tuple[str, ...]]: ...  # skill -> patterns
+
+    def permits(self, tool_name: str, tool_input: Mapping[str, Any]) -> bool: ...
+
+
+# ---------------------------------------------------------------------------
+# Plan + events: what the runtime hands a harness adapter, and what comes back
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Plan:
+    """Result of preflight (preconditions + route + route-stage gates)."""
+
+    request: RequestContext
+    halted: bool
+    halt_reasons: tuple[str, ...]
+    visible_skills: tuple[SkillManifest, ...]  # materialized for the harness
+    hidden_skills: Mapping[str, str]  # skill -> reason (denied/pending at ROUTE stage)
+    route: RouteResult | None
+    decisions: tuple[Decision, ...]
+    context_notes: tuple[str, ...] = ()  # injected into the model's context (e.g. why hidden)
+
+
+EventType = Literal[
+    "plan",  # preflight finished (payload: Plan summary)
+    "text",  # assistant text delta or block
+    "tool_use",
+    "tool_result",
+    "gate",  # a Decision was made (any stage)
+    "skill_loaded",
+    "approval_requested",
+    "halted",
+    "error",
+    "done",
+]
+
+
+@dataclass(frozen=True)
+class HollowEvent:
+    """Harness-agnostic event stream consumed by the REPL, the SSE endpoint, and workflows."""
+
+    type: EventType
+    session_id: str
+    request_id: str
+    data: Mapping[str, Any] = field(default_factory=dict)
+
+
+@runtime_checkable
+class HarnessAdapter(Protocol):
+    """Runs one request for one session against a Plan, enforcing gates at LOAD time and
+    the capability ledger on every tool call. Implementations: claude_sdk (first)."""
+
+    name: str
+
+    def run(self, plan: Plan, workspace: Path) -> AsyncIterator[HollowEvent]: ...
