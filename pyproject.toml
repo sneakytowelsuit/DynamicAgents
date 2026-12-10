@@ -15,12 +15,22 @@ claude = ["claude-agent-sdk"]   # adapter: hollow.adapters.claude_sdk
 jev = ["typesafe-sdk"]          # router backend: hollow.router.jev
 anthropic = ["anthropic"]       # router backend: hollow.router.llm (Haiku)
 repl = ["prompt-toolkit>=3", "rich>=13"]
+server = [
+    "fastapi>=0.166.0",
+    "httpx>=0.29.0",
+    "pyjwt[crypto]>=2.15.1",
+    "uvicorn[standard]>=0.56.0",
+]
 
 [project.scripts]
 hollow = "hollow.cli.repl:main"
 
 [dependency-groups]
+# The dev group pulls in every extra so a plain `uv sync` / `uv add` never strips them from .venv
+# (uv syncs default groups, but not extras, unless told to).
 dev = [
+  "hollow[claude,jev,anthropic,repl,server]",
+  "httpx>=0.29.0",
   "pytest>=8",
   "pytest-asyncio>=0.24",
 ]
