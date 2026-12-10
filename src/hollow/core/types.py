@@ -374,6 +374,7 @@ EventType = Literal[
     "gate",  # a Decision was made (any stage)
     "skill_loaded",
     "approval_requested",
+    "approval_decided",  # emitted onto the owning session's stream when an approver decides
     "halted",
     "error",
     "done",

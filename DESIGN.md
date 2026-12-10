@@ -97,3 +97,52 @@ hollow.yaml   runtime config
   `additionalContext` reaches the model.
 * A custom string `system_prompt` still receives the skill listing, because it is sent as a context attachment.
 * `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK=1` and `cli_path=$HOLLOW_CLAUDE_CLI` are needed on NixOS.
+
+## RBAC (per gate)
+
+Roles describe what a **gate** requires. They are not a global standing. Anyone can be a
+requester: that is just whoever triggered the gate.
+
+* **Levels.** `rbac.levels` in `hollow.yaml`, lowest first: user < senior < manager < director < admin.
+  Holding a level implies every level below it (`RoleHierarchy.expand`). In Keycloak, the same
+  ordering is modelled with composite realm roles.
+* **Functional roles**, such as `oncall`, `dba` and `release-manager`, are plain roles.
+* **Who may pass a gate:** `require_role(...)` and `require_level(...)` predicates (`hollow.core.rbac`).
+* **Who may approve an `ask` gate:** an `ApproverPolicy(roles, min_level, allow_self)` declared per gate.
+  A gate without one falls back to `rbac.default_approvers`, which is admin only with no self-approval.
+  The policy is snapshotted onto the `Approval`. Approval decisions always go through `rbac.decide()`.
+
+## Phase 2: service contract (the API agent and the web agent build against this)
+
+Ports: Keycloak `8180`, API `8000`, web `5173` (Vite proxies `/api` to the API), Temporal `7233`/`8233` (phase 3).
+
+**Auth.** Keycloak realm `hollow`, issuer `http://localhost:8180/realms/hollow`.
+* The web uses the public client `hollow-web` (auth code + PKCE S256).
+* The API validates bearer JWTs (RS256 via JWKS, issuer, audience `hollow-api`, and expiry).
+* `Principal`: `subject=sub`, `name=preferred_username`, `email`.
+  `roles = realm_access.roles ∪ resource_access.hollow-api.roles`, expanded by the hierarchy.
+* `AUTH_MODE=dev` (tests only) accepts `X-Dev-User: name;role1,role2` instead of a JWT.
+
+| Method & path | Body → response |
+|---|---|
+| `GET /api/me` | → `{subject, name, email, roles[], level}` |
+| `GET /api/skills` | → `[{name, description, requires[], on_deny}]` (what the caller's policy allows) |
+| `POST /api/sessions` | `{title?}` → `{id, title, owner, created_at}` |
+| `GET /api/sessions` | → the caller's own sessions |
+| `GET /api/sessions/{id}` | → session plus `events[]` history (owner only) |
+| `POST /api/sessions/{id}/messages` | `{prompt, policy?: {allow_skills?, deny_skills?, attributes?}}` → `202 {request_id}`. `409` if a turn is already running |
+| `GET /api/sessions/{id}/events` | SSE (owner only). `id: <seq>`, `event: <type>`, `data: {type, session_id, request_id, seq, ts, data}`. Supports `Last-Event-ID` resume and a keep-alive comment every 15s |
+| `GET /api/sessions/{id}/approvals` | → that session's approvals (owner only) |
+| `GET /api/approvals?state=requested` | → approvals the caller may see: their own, plus any they're eligible to decide. Each has `{…approval, session_title, prompt_excerpt, can_decide, why}` |
+| `POST /api/approvals/{id}/decision` | `{granted, note?}` → approval. `403 {detail: <reason>}` if not allowed, `409` if already decided |
+
+When an approval is decided, the API emits `approval_decided` on the owning session's stream.
+If it was granted and the session is idle, the API automatically starts a continuation turn:
+"Approval for <skill> was granted by <user>; continue the original request."
+The `hollow.auto_resume_on_grant` setting controls this and defaults to true. In phase 3
+Temporal takes over this responsibility.
+
+Event `data` payloads come from the runtime and the adapter: `plan`, `text`, `tool_use`,
+`tool_result`, `gate` (`verdict`, `skill`, `stage`, `reasons[]`, `halt`), `skill_loaded`,
+`approval_requested` (`approval_id`, `skill`, `gate`, `reason`), `approval_decided`, `halted`
+(`reasons[]`), `error`, and `done`. The web app renders `gate` and approval events as cards.
