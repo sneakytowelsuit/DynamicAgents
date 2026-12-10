@@ -146,10 +146,18 @@ class GateEngine:
         return GateOutcome(name, result, mode)
 
     async def _call(self, spec: GateSpec, gctx: GateContext) -> tuple[GateResult, bool]:
-        """Run the predicate. Returns (result, errored). Never raises."""
+        """Run the predicate. Returns (result, errored). Never raises.
+
+        Async predicates run on the loop; sync ones in a worker thread (so they can't block
+        other sessions) and must therefore be thread-safe. The timeout applies to both, but a
+        timed-out sync predicate's thread cannot be killed; it runs on and its result is dropped.
+        """
         try:
             async with asyncio.timeout(self.timeout_s):
-                raw = spec.predicate(gctx)
+                if inspect.iscoroutinefunction(spec.predicate):
+                    raw = spec.predicate(gctx)
+                else:
+                    raw = await asyncio.to_thread(spec.predicate, gctx)
                 if inspect.isawaitable(raw):
                     raw = await raw
         except TimeoutError:

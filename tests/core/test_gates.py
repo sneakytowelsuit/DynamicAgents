@@ -174,3 +174,20 @@ def test_registry_duplicate_and_str_mode():
     assert r.get("x").on_deny is OnDeny.ASK
     with pytest.raises(ValueError):
         r.gate("x")(lambda g: True)
+
+
+async def test_sync_predicate_timeout_does_not_block_loop():
+    import time
+
+    r = GateRegistry()
+
+    @r.gate("sync_slow")
+    def _slow(g):
+        time.sleep(1.0)
+        return True
+
+    e = GateEngine(r, timeout_s=0.1)
+    t0 = time.monotonic()
+    d = await e.evaluate(Stage.LOAD, ctx(), skill("sync_slow"))
+    assert time.monotonic() - t0 < 0.6
+    assert d.verdict is Verdict.DENY and "timed out" in d.reasons[0]
