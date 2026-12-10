@@ -5,6 +5,7 @@ skills:
 
 gate_modules:
   - gates.example
+  - gates.tickets
 
 # Global gates evaluated before anything else, every turn. A failure halts the request.
 preconditions: []
@@ -61,3 +62,32 @@ skills_subdir: .claude/skills
 rbac:
   levels: [user, senior, manager, director, admin]
   default_approvers: { roles: [], min_level: admin, allow_self: false }
+
+# Phase 3: downstream MCP servers, reached ONLY through hollow's gateway (docs/phase3-gateway-identity.md).
+# Skills reference servers by name (metadata hollow-mcp) and tools as mcp__<server>__<tool>.
+# In containers the tickets URL is http://tickets:8300/mcp (set via HOLLOW_MCP_TICKETS_URL).
+mcp_servers:
+  - name: tickets
+    url: http://localhost:8300/mcp
+    audience: tickets-mcp
+    identity: user                       # default for this server's tools
+    tool_identity:
+      create_ticket: agent_for_user      # sub=user, act=hollow-agent (signed attestation)
+      close_stale_tickets: agent         # the agent's own identity; who-for lives in the audit log
+    description: Demo ticket desk
+
+# Credential broker (hollow.identity). Secrets are env var NAMES; dev defaults apply unless
+# allow_dev_secrets is false. See docs/identity.md.
+identity:
+  issuer: http://localhost:8180/realms/hollow
+  allow_dev_secrets: true
+
+# Approvals v2 (docs/approvals-v2.md).
+approvals:
+  decision_deadline_s: 604800            # 7 days for a request to be decided
+  rerequest_cooldown_s: 300
+  max_rerequests: 3
+  summary_review: required               # requester releases the summary before approvers see it
+  summarizer: { provider: auto, model: claude-haiku-5-5, timeout: 30 }
+  standing_max_duration_s: 2592000       # 30 days
+
