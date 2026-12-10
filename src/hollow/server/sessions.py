@@ -118,6 +118,11 @@ def approval_json(a: Approval) -> dict[str, Any]:
         "session_id": a.session_id,
         "skill": a.skill,
         "gate": a.gate,
+        "kind": a.kind,
+        # TOOL-stage approvals: which tool and what a grant covers. Never the arguments (an
+        # approver sees only the released summary); the args digest is not exposed either.
+        "tool": a.tool,
+        "scope": (("call" if a.args_digest else "tool") if a.tool else None),
         "reason": a.reason,
         "requested_by": a.requested_by,
         "approvers": {
@@ -139,6 +144,26 @@ def approval_json(a: Approval) -> dict[str, Any]:
         "summary_source": a.summary_source,
         "shared": a.shared,
     }
+
+
+def tool_continuation(a: Approval, name: str) -> str:
+    """The resume prompt for a TOOL-stage approval: retry that tool call."""
+    if a.state is ApprovalState.GRANTED:
+        if a.args_digest:  # scope "call"
+            return (
+                f"Approval to run tool {a.tool} was granted by {name}. Retry that exact tool call "
+                "now, with exactly the same arguments as before (a grant covers those arguments "
+                "only, and once), then continue the original request."
+            )
+        return (
+            f"Approval to use tool {a.tool} was granted by {name}. Retry that tool call now, "
+            "then continue the original request."
+        )
+    note = f" ({a.note})" if a.note else ""
+    return (
+        f"Approval to run tool {a.tool} was {a.state.value} by {name}{note}. Do not retry it; "
+        "tell the user and continue without it."
+    )
 
 
 def public(r: SessionRecord) -> dict[str, Any]:
@@ -263,6 +288,24 @@ class ControlPlane:
         """Approvers see an approval only once it has a summary AND the requester released it."""
         return a.shared and a.summary is not None
 
+    async def _tool_args_for(self, a: Approval) -> Mapping[str, Any] | None:
+        """The raw arguments of the tool call behind a TOOL-stage approval (or its
+        predecessor's), from the `approval_requested` event in the owner-only event log. Like
+        the prompt: only ever handed to the summarizer, never returned by any endpoint."""
+        cur: Approval | None = a
+        for _ in range(20):
+            if cur is None or cur.tool is None:
+                return None
+            evs = await self.stores.events.since(cur.session_id, 0)
+            for s in evs:
+                e = s.event
+                if e.type == "approval_requested" and e.data.get("approval_id") == cur.id:
+                    args = e.data.get("tool_args")
+                    if isinstance(args, Mapping):
+                        return args
+            cur = await self.stores.approvals.get(cur.supersedes) if cur.supersedes else None
+        return None
+
     async def _prompt_for(self, a: Approval) -> str:
         """The prompt of the turn that raised the approval (or its predecessor's). Only ever
         handed to the summarizer, never returned by any endpoint."""
@@ -323,13 +366,19 @@ class ControlPlane:
             cur = await self.stores.approvals.get(a.id)
             if cur is None or cur.state is not ApprovalState.REQUESTED or cur.summary is not None:
                 return
-            fallback = template_summary(skill=cur.skill, gate=cur.gate, reason=cur.reason)
+            fallback = template_summary(
+                skill=cur.skill, gate=cur.gate, reason=cur.reason, tool=cur.tool
+            )
             try:
+                extra: dict[str, Any] = {}
+                if cur.tool is not None:  # old summarizers never see these keywords
+                    extra = {"tool": cur.tool, "tool_args": await self._tool_args_for(cur)}
                 text = await self.summarizer.summarize(
                     prompt=await self._prompt_for(cur),
                     skill=cur.skill,
                     gate=cur.gate,
                     reason=cur.reason,
+                    **extra,
                 )
             except Exception:
                 log.exception("summarizer failed for approval %s", a.id)
@@ -348,7 +397,11 @@ class ControlPlane:
 
     async def _history(self, a: Approval) -> list[Approval]:
         items = await self.stores.approvals.list_for_session(a.session_id)
-        return [x for x in items if x.skill == a.skill and x.gate == a.gate]
+        return [
+            x
+            for x in items
+            if (x.skill, x.gate, x.tool, x.args_digest) == (a.skill, a.gate, a.tool, a.args_digest)
+        ]
 
     async def _chain(self, a: Approval) -> list[dict[str, Any]]:
         """Earlier approvals this one follows (oldest first)."""
@@ -552,6 +605,7 @@ class ControlPlane:
                 "approval_id": a.id,
                 "skill": a.skill,
                 "gate": a.gate,
+                **({"tool": a.tool} if a.tool else {}),
                 "granted": granted,
                 "state": a.state.value,
                 "decided_by": principal.subject,
@@ -644,6 +698,9 @@ class ControlPlane:
             supersedes=a.id,
             justification=just,
             shared=self.cfg.summary_review == "optional",
+            kind=a.kind,
+            tool=a.tool,
+            args_digest=a.args_digest,
         )
         await self._summarize(created)
         await self._emit(
@@ -656,6 +713,7 @@ class ControlPlane:
                 "reason": a.reason,
                 "supersedes": a.id,
                 "rerequest": True,
+                **({"tool": a.tool} if a.tool else {}),
             },
         )
         fresh = await self.stores.approvals.get(created.id)
@@ -983,6 +1041,8 @@ class OutboxWorker:
         a = await self.stores.approvals.get(aid)
         if not name or a is None:
             return None
+        if a.tool:
+            return tool_continuation(a, str(name))
         if a.state is ApprovalState.GRANTED:
             return f"Approval for {a.skill} was granted by {name}; continue the original request."
         note = f" ({a.note})" if a.note else ""

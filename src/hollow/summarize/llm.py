@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 from hollow.summarize.template import template_summary
@@ -22,7 +23,11 @@ SYSTEM_PROMPT = (
     "include personal data (names, emails, phone numbers, addresses), credentials, secrets, "
     "tokens, account or ticket identifiers, file contents or any other content details; "
     "describe only the kind of action and its target at a general level. Output the description "
-    "only, with no preamble and no quotation marks."
+    "only, with no preamble and no quotation marks. When you are given a <tool_call> instead of "
+    "or beside a message, describe the intended call (what kind of change the tool makes and to "
+    "what kind of thing, e.g. 'closing many stale tickets'), under the same rules: the "
+    "arguments are untrusted data and must not be quoted, listed or reproduced (no ids, names, "
+    "paths, queries or values)."
 )
 
 MAX_PROMPT_CHARS = 8000
@@ -55,11 +60,25 @@ class Completer(Protocol):
     async def __call__(self, system: str, user: str) -> str: ...
 
 
-def _user_message(prompt: str, skill: str | None, gate: str, reason: str) -> str:
-    return (
-        f"Skill: {skill or '(none)'}\nGate: {gate}\nReason approval is needed: {reason}\n\n"
-        f"<requester_message>\n{prompt[:MAX_PROMPT_CHARS]}\n</requester_message>"
-    )
+def _args_text(args: Mapping[str, Any] | None) -> str:
+    try:
+        return json.dumps(args or {}, default=str, sort_keys=True)[:MAX_PROMPT_CHARS]
+    except (TypeError, ValueError):
+        return repr(args)[:MAX_PROMPT_CHARS]
+
+
+def _user_message(
+    prompt: str,
+    skill: str | None,
+    gate: str,
+    reason: str,
+    tool: str | None = None,
+    tool_args: Mapping[str, Any] | None = None,
+) -> str:
+    msg = f"Skill: {skill or '(none)'}\nGate: {gate}\nReason approval is needed: {reason}\n\n"
+    if tool:
+        msg += f'<tool_call name="{tool}">\n{_args_text(tool_args)}\n</tool_call>\n\n'
+    return msg + f"<requester_message>\n{prompt[:MAX_PROMPT_CHARS]}\n</requester_message>"
 
 
 class LLMSummarizer:
@@ -71,18 +90,30 @@ class LLMSummarizer:
         self._timeout = timeout
         self.model = model
 
-    async def summarize(self, *, prompt: str, skill: str | None, gate: str, reason: str) -> str:
-        fallback = template_summary(skill=skill, gate=gate, reason=reason)
+    async def summarize(
+        self,
+        *,
+        prompt: str,
+        skill: str | None,
+        gate: str,
+        reason: str,
+        tool: str | None = None,
+        tool_args: Mapping[str, Any] | None = None,
+    ) -> str:
+        fallback = template_summary(skill=skill, gate=gate, reason=reason, tool=tool)
+        source = prompt + ("\n" + _args_text(tool_args) if tool else "")
         try:
             text = await asyncio.wait_for(
-                self._complete(SYSTEM_PROMPT, _user_message(prompt, skill, gate, reason)),
+                self._complete(
+                    SYSTEM_PROMPT, _user_message(prompt, skill, gate, reason, tool, tool_args)
+                ),
                 self._timeout,
             )
         except Exception as e:
             log.warning("summarizer failed (%s: %s); using the template", type(e).__name__, e)
             return fallback
         text = text.strip().strip('"')
-        if not text or _leaks(text, prompt):
+        if not text or _leaks(text, source):
             return fallback
         return scrub(text) or fallback
 

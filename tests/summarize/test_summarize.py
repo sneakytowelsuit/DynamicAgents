@@ -112,3 +112,38 @@ async def test_cli_completer_locks_the_sdk_down():
     assert out == "Wants to deploy." and captured["prompt"] == "USER"
     assert o.tools == [] and o.setting_sources == [] and o.strict_mcp_config is True
     assert o.system_prompt == "SYS" and o.skills == []
+
+
+ARGS = {
+    "older_than_days": 90,
+    "owner": "jane.doe@example.com",
+    "query": "status:open label:legacy-ledger",
+}
+
+
+async def test_tool_call_is_described_from_name_and_args_with_the_same_rules():
+    seen: list = []
+    s = LLMSummarizer(
+        completer("Requests closing many stale tickets. Owner jane.doe@example.com.", seen=seen)
+    )
+    out = await s.summarize(
+        prompt="clean up", tool="mcp__tickets__close_stale_tickets", tool_args=ARGS, **K
+    )
+    system, user = seen[0]
+    assert "<tool_call" in system and "no ids" in system  # the rules cover arguments
+    assert "mcp__tickets__close_stale_tickets" in user and "legacy-ledger" in user
+    assert "jane.doe" not in out and "closing many stale tickets" in out
+
+
+async def test_summary_quoting_the_tool_args_falls_back_to_the_template():
+    quoted = "Will run with query status:open label:legacy-ledger and owner jane.doe@example.com"
+    out = await LLMSummarizer(completer(quoted)).summarize(
+        prompt="x", tool="Bash", tool_args={"command": quoted}, **K
+    )
+    assert out == "Requests to run tool Bash (gate release_ok): needs release approval"
+
+
+async def test_template_for_tools_never_uses_the_args():
+    out = await TemplateSummarizer().summarize(prompt=PROMPT, tool="Bash", tool_args=ARGS, **K)
+    assert out.startswith("Requests to run tool Bash") and "jane" not in out
+    assert "legacy" not in out

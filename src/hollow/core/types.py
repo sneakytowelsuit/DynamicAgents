@@ -902,7 +902,19 @@ class Summarizer(Protocol):
     """Writes the 1-2 sentence description approvers see INSTEAD of the raw prompt. Must not
     quote the prompt or include personal data, credentials or content details."""
 
-    async def summarize(self, *, prompt: str, skill: str | None, gate: str, reason: str) -> str: ...
+    async def summarize(
+        self,
+        *,
+        prompt: str,
+        skill: str | None,
+        gate: str,
+        reason: str,
+        tool: str | None = None,
+        tool_args: Mapping[str, Any] | None = None,
+    ) -> str:
+        """`tool`/`tool_args` are passed only for TOOL-stage approvals: describe the intended
+        call under the same rules (no quoting, no PII, no values from the arguments)."""
+        ...
 
 
 # ---------------------------------------------------------------------------

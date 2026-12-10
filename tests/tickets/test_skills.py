@@ -24,10 +24,28 @@ def test_ticket_skills_parse_and_reference_registered_gates() -> None:
     skills = {m.name: m for m in asyncio.run(LocalSkillSource(ROOT / "skills").list_skills())}
     desk, admin = skills["ticket-desk"], skills["ticket-admin"]
     assert desk.requires == ("ticket_writer",)
-    assert admin.requires == ("bulk_close_approved",)
+    assert admin.requires == ()  # loads freely; the gate is per tool (hollow.yaml tool_gates)
     assert "mcp__tickets__create_ticket" in desk.allowed_tools
     assert "mcp__tickets__close_stale_tickets" in admin.allowed_tools
     assert "mcp__tickets__close_stale_tickets" not in desk.allowed_tools
-    for g in (*desk.requires, *admin.requires):
+    for g in (*desk.requires, "bulk_close_approved"):
         assert default_registry.get(g) is not None
     assert default_registry.get("bulk_close_approved").on_deny.value == "ask"
+    assert default_registry.get("bulk_close_approved").scope == "call"
+
+
+def test_demo_config_gates_only_the_dangerous_tool() -> None:
+    from hollow.core.config import load_config
+    from hollow.core.gates import GateEngine
+    from hollow.core.types import ToolCall
+
+    _load_gates()
+    cfg = load_config(ROOT / "hollow.yaml")
+    eng = GateEngine(default_registry)
+    eng.configure_tools(cfg.tool_gates, [m.to_spec() for m in cfg.mcp_servers])
+
+    def gates(tool: str) -> tuple[str, ...]:
+        return eng.gates_for_tool(ToolCall(f"mcp__tickets__{tool}", {}, "", "tickets"), None)
+
+    assert gates("close_stale_tickets") == ("bulk_close_approved",)
+    assert gates("whoami") == () and gates("list_tickets") == ()
