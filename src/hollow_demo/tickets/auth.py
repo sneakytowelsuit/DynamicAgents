@@ -207,23 +207,39 @@ class Verifier:
                 what="actor attestation",
                 algorithms=("ES256", "RS256"),
             )
-            if str(a["sub"]) != ident.sub:
-                raise AuthError("actor attestation is for a different subject")
-            approvals = a.get("approvals") or []
-            ident = Identity(
-                **{
-                    **ident.__dict__,
-                    "approvals": tuple(str(x) for x in approvals),
-                    "attested": True,
-                    # the token's own `act` wins; the attestation fills the gap
-                    **(
-                        {}
-                        if act
-                        else {
-                            "act": a.get("act") if isinstance(a.get("act"), dict) else None,
-                            "act_source": "attestation",
-                        }
-                    ),
-                }
-            )
+            a_act = a.get("act") if isinstance(a.get("act"), dict) else None
+            a_actor = str(a_act["sub"]) if a_act and a_act.get("sub") else None
+            approvals = tuple(str(x) for x in (a.get("approvals") or []))
+            if ident.azp == s.agent_client and a_actor == s.agent_client:
+                # Delegation fallback (agent_for_user): the trusted AGENT presents its own
+                # client-credentials token plus hollow's signed attestation naming the user.
+                # Only the configured agent client may do this, and only when the attestation's
+                # actor IS that agent; then the user becomes the subject and the agent the actor.
+                ident = Identity(
+                    sub=str(a["sub"]),
+                    preferred_username=None,
+                    azp=ident.azp,
+                    aud=ident.aud,
+                    jti=ident.jti,
+                    act=a_act,
+                    act_source="attestation",
+                    approvals=approvals,
+                    attested=True,
+                )
+            elif str(a["sub"]) == ident.sub:
+                # A token for the same subject plus an attestation: record the approvals; the
+                # token's own `act` (if any) wins over the attestation's.
+                ident = Identity(
+                    **{
+                        **ident.__dict__,
+                        "approvals": approvals,
+                        "attested": True,
+                        **({} if act else {"act": a_act, "act_source": "attestation"}),
+                    }
+                )
+            else:
+                raise AuthError(
+                    "actor attestation does not match the caller: it must name this token's "
+                    "subject, or be presented by the agent client acting as its actor"
+                )
         return ident

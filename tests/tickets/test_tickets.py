@@ -149,3 +149,30 @@ def test_attestation_for_another_audience_rejected(desk: Desk) -> None:
     )
     r = desk.call("whoami", token=desk.user_token(), headers={"X-Hollow-Actor": token})
     assert r["http"] == 401
+
+
+def test_agent_token_plus_attestation_acts_for_the_user(desk: Desk) -> None:
+    """agent_for_user fallback: the agent's own token + hollow's attestation naming alice."""
+    att = desk.attestation("alice-id", approvals=["ap-7"])
+    out = sc(desk.call("create_ticket", {"title": "t", "body": "b"},
+                       token=desk.agent_token(), headers={"X-Hollow-Actor": att}))  # fmt: skip
+    a = out["attribution"]
+    assert a["sub"] == "alice-id" and a["azp"] == "hollow-agent"
+    assert a["act"] == {"sub": "hollow-agent"} and a["act_source"] == "attestation"
+    assert out["ticket"]["created_by"] == "alice-id"
+    assert out["ticket"]["created_via"] == "hollow-agent"
+    assert out["ticket"]["approvals"] == ["ap-7"]
+
+
+def test_only_the_agent_client_can_act_for_another_user(desk: Desk) -> None:
+    """A non-agent caller can't use an attestation to impersonate someone else."""
+    att = desk.attestation("mallory-id")
+    r = desk.call("whoami", token=desk.user_token(), headers={"X-Hollow-Actor": att})
+    assert r["http"] == 401
+    other_client = desk.kc.sign(
+        {"iss": "http://localhost:8180/realms/hollow", "sub": "sa-x", "aud": "tickets-mcp",
+         "azp": "some-other-client"}
+    )  # fmt: skip
+    r = desk.call("whoami", token=other_client, headers={"X-Hollow-Actor": att})
+    assert r["http"] == 401
+
