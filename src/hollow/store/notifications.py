@@ -254,7 +254,10 @@ class PostgresNotificationStore(_Fanout):
             rows = await conn.fetch(
                 "SELECT r.approval_id, r.approver, r.remind_at, a.state, a.skill, a.gate,"
                 " a.session_id FROM approval_reminders r JOIN approvals a ON a.id = r.approval_id"
-                " WHERE r.remind_at <= $1 ORDER BY r.remind_at FOR UPDATE OF r SKIP LOCKED", now,
+                " WHERE r.remind_at <= $1 ORDER BY r.remind_at"
+                # SHARE on the approval: a concurrent decide() waits, so its later resolve()
+                # always sees the notification we insert here.
+                " FOR UPDATE OF r SKIP LOCKED FOR SHARE OF a", now,
             )  # fmt: skip
             for r in rows:
                 await conn.execute(

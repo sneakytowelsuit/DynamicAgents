@@ -6,10 +6,14 @@ rule for every endpoint: a caller who may not see an approval gets 404; one who 
 allowed the action gets 403.
 """
 
-from collections.abc import Awaitable, Callable
+import asyncio
+import contextlib
+import json
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Header, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from hollow.core import problems as P
@@ -40,6 +44,13 @@ class ReminderBody(BaseModel):
 
 class ExtendBody(BaseModel):
     deadline: float | str
+
+
+class ReadBody(BaseModel):
+    ids: list[str] | None = None  # None / omitted = all of the caller's
+
+
+KEEPALIVE_S = 15.0
 
 
 class StandingBody(BaseModel):
@@ -118,13 +129,81 @@ def install_approvals_v2(
         )
 
     @app.get("/api/notifications")
-    async def notifications(p: Me) -> list[dict[str, Any]]:
-        """The caller's own notifications (due reminders). Never anyone else's."""
-        return get_cp().notifications(p)
+    async def notifications(p: Me, unread: bool = False) -> list[dict[str, Any]]:
+        """The caller's own notifications (resolved ones hidden). Never anyone else's."""
+        return await get_cp().notifications(p, unread_only=unread)
+
+    @app.post("/api/notifications/read")
+    async def read_notifications(p: Me, body: ReadBody | None = None) -> dict[str, int]:
+        """Mark some (`ids`) or all of the caller's notifications read. Never deletes."""
+        return {"read": await get_cp().mark_notifications_read(p, body.ids if body else None)}
 
     @app.delete("/api/notifications")
     async def clear_notifications(p: Me) -> dict[str, int]:
-        return {"cleared": get_cp().clear_notifications(p)}
+        """Kept for older clients: same as marking everything read."""
+        return {"cleared": await get_cp().clear_notifications(p)}
+
+    @app.get("/api/notifications/stream")
+    async def notifications_stream(
+        request: Request, p: Me, last_event_id: str | None = Header(default=None)
+    ) -> StreamingResponse:
+        """SSE of the caller's notifications: first the unread backlog (only the ones after
+        `Last-Event-ID`, a notification id, when that is given), then live pushes. The
+        subscription is opened BEFORE the backlog is read, so nothing falls in the gap;
+        clients de-duplicate by id."""
+        cp = get_cp()
+        sub = cp.stores.notifications.subscribe(p.subject)
+        await sub.start()
+        backlog = list(await cp.stores.notifications.list(p.subject, include_resolved=True))
+        if last_event_id:
+            ids = [n.id for n in backlog]
+            if last_event_id in ids:
+                backlog = backlog[ids.index(last_event_id) + 1 :]
+        backlog = [n for n in backlog if n.read_at is None and n.resolved_at is None]
+
+        async def frame(n: Any) -> str:
+            data = json.dumps(await cp.notification_json(n), default=str)
+            return f"id: {n.id}\nevent: notification\ndata: {data}\n\n"
+
+        async def stream() -> AsyncIterator[str]:
+            seen: set[str] = set()
+            nxt: asyncio.Future[Any] | None = None
+            yield ": connected\n\n"
+            try:
+                for n in backlog:
+                    seen.add(n.id)
+                    yield await frame(n)
+                while True:
+                    if nxt is None:
+                        nxt = asyncio.ensure_future(anext(sub))
+                    done, _ = await asyncio.wait({nxt}, timeout=KEEPALIVE_S)
+                    if not done:
+                        if await request.is_disconnected():
+                            return
+                        yield ": keep-alive\n\n"
+                        continue
+                    try:
+                        n = nxt.result()
+                    except StopAsyncIteration:
+                        return
+                    finally:
+                        nxt = None
+                    if n.id not in seen:
+                        seen.add(n.id)
+                        yield await frame(n)
+            finally:
+                if nxt is not None:
+                    nxt.cancel()
+                    with contextlib.suppress(BaseException):
+                        await nxt
+                with contextlib.suppress(Exception):
+                    await sub.aclose()
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/api/standing-approvals", status_code=201)
     async def create_standing(body: StandingBody, p: Me) -> Any:

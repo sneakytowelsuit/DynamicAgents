@@ -4,8 +4,8 @@ Needs the same env as the API for stores/runtime: HOLLOW_DATABASE_URL (must be P
 in-memory store cannot be shared between processes) and HOLLOW_RUNTIME_URL/HOLLOW_RUNTIME_SECRET.
 Temporal: HOLLOW_TEMPORAL_ADDRESS / _NAMESPACE / _TASK_QUEUE (or hollow.yaml's orchestrator).
 
-Run it with `orchestrator.embed_worker: false` on the API. Caveat: reminder *notifications* live
-in the API's memory, so a standalone worker can time reminders but not show them (logs only).
+Run it with `orchestrator.embed_worker: false` on the API. Reminder notifications are durable
+(the `notifications` table), so a standalone worker delivers them exactly like an embedded one.
 """
 
 from __future__ import annotations

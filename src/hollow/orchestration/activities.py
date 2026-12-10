@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
 
 from temporalio import activity
@@ -31,14 +31,9 @@ class HollowActivities:
         self,
         stores: Stores,
         client: RuntimeClient,
-        deliver_reminders: Callable[[], Awaitable[Any]] | None = None,
     ) -> None:
         self.stores = stores
         self.client = client
-        # Turning a due snooze into an approver notification. Notifications live in the API
-        # process's memory (ControlPlane.deliver_reminders), so this callback is only meaningful
-        # when the worker is embedded in the API. Standalone workers just log.
-        self._deliver_reminders = deliver_reminders
 
     @activity.defn(name=DELIVER_RESUME)
     async def deliver_resume(self, inp: ResumeInput) -> str:
@@ -81,6 +76,7 @@ class HollowActivities:
         approval it expired (same event the sweeper emits), then report whether OURS was one."""
         expired = await self.stores.approvals.expire_due(time.time())
         for a in expired:
+            await self.stores.notifications.resolve(approval_id=a.id, at=time.time())
             evs = await self.stores.events.since(a.session_id, 0)
             rid = next((s.event.request_id for s in reversed(evs) if s.event.request_id), "")
             await self.stores.events.append(
@@ -101,10 +97,11 @@ class HollowActivities:
 
     @activity.defn(name=DELIVER_REMINDERS)
     async def deliver_reminders(self) -> int:
-        if self._deliver_reminders is None:
-            log.warning("reminder due but this worker cannot notify approvers (not embedded)")
-            return 0
-        return int(await self._deliver_reminders() or 0)
+        """Durable: the store claims the due rows and inserts the notifications in one
+        transaction, so an embedded or a standalone worker behaves the same."""
+        return await self.stores.notifications.deliver_due_reminders(
+            time.time(), self.stores.approvals
+        )
 
     def all(self) -> list[Callable[..., Any]]:
         return [

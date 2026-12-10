@@ -28,6 +28,4 @@ def build_orchestrator(
         raise RuntimeError(
             "orchestrator.kind=temporal needs the extra: uv sync --extra temporal"
         ) from e
-    return TemporalOrchestrator(
-        stores, client, cfg.temporal, deliver_reminders=cp.deliver_reminders
-    )
+    return TemporalOrchestrator(stores, client, cfg.temporal)

@@ -322,7 +322,8 @@ def test_snooze_notifies_only_that_approver(server: Server):
         assert other.get("/api/notifications").json() == []
     assert server.client().get("/api/notifications").status_code == 401
     assert dave.delete("/api/notifications").json() == {"cleared": 1}
-    assert dave.get("/api/notifications").json() == []
+    assert dave.get("/api/notifications?unread=1").json() == []  # read, not deleted
+    assert dave.get("/api/notifications").json()[0]["read_at"] is not None
     assert dave.get("/api/approvals").json()[0]["my_reminder_at"] is None  # delivered once
 
 

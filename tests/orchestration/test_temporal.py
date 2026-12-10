@@ -63,7 +63,6 @@ class Env:
     runtime: FakeRuntime
     client: Client
     starter: TemporalStarter
-    reminders: list[int]
     session_id: str
 
     async def new_approval(self, **kw: Any):
@@ -93,16 +92,11 @@ async def env(temporal_address: str) -> AsyncIterator[Env]:
     async with open_stores(None) as stores:
         sid = f"s-{uuid.uuid4().hex[:6]}"
         await stores.sessions.create(SessionRecord(id=sid, owner=OWNER, title="t", created_at=0.0))
-        runtime, reminders = FakeRuntime(), []
+        runtime = FakeRuntime()
 
-        async def notify() -> int:  # stands in for ControlPlane.deliver_reminders
-            n = len(await stores.approvals.due_reminders(time.time()))
-            reminders.append(n)
-            return n
-
-        acts = HollowActivities(stores, runtime, notify)  # type: ignore[arg-type]
+        acts = HollowActivities(stores, runtime)  # type: ignore[arg-type]
         async with make_worker(client, cfg, acts):
-            yield Env(stores, runtime, client, TemporalStarter(client, queue), reminders, sid)
+            yield Env(stores, runtime, client, TemporalStarter(client, queue), sid)
 
 
 async def test_granted_resume_delivered_exactly_once_despite_duplicate_relay(env: Env):
@@ -175,9 +169,13 @@ async def test_snooze_reminder_fires_once(env: Env):
     from hollow.orchestration.models import Snooze
 
     await env.starter.ensure_lifecycle(a.id, snoozed=Snooze("boss", remind))
-    await eventually(lambda: sum(env.reminders) >= 1)
+    for _ in range(100):  # the activity writes a DURABLE notification (no API process needed)
+        if await env.stores.notifications.list("boss"):
+            break
+        await asyncio.sleep(0.1)
     await asyncio.sleep(1.5)
-    assert sum(env.reminders) == 1  # raised once, row consumed
+    (note,) = await env.stores.notifications.list("boss")  # raised once, row consumed
+    assert note.type == "reminder" and note.approval_id == a.id
     # a decision stops the workflow
     handle = env.client.get_workflow_handle(lifecycle_id(a.id))
     await handle.signal("decided")
