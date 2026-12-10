@@ -43,7 +43,9 @@ reminder at all. The "waiting for the user" retry hint (`Host._waiting`) is also
   (recipient = session owner, `session_id`, `data.calls = [tool names]`, dedupe
   `wait:<session>:<tool>`). The host's next turn that carries a user token reads the
   unresolved ones for that session, adds the retry hint, and resolves them. The owner sees
-  "session X needs you" in the bell, and the hint survives restarts.
+  "session X needs you" in the bell, and the hint survives restarts. (Built: if the same tool
+  waits again after the earlier notification was resolved, the host adds a new one with a
+  `:<epoch-ms>` suffix on the dedupe key, since the plain key is taken for good.)
 * Web: the bell subscribes to the stream, shows unread notifications, marks them read, and
   deep-links to the approval or session.
 
