@@ -212,3 +212,28 @@ The **platform's session ID is canonical**, and approvals always return to that 
   one workflow per approval, a signal on decision, a timer for expiry, and an activity that calls
   `RuntimeClient`. Rationale: the platform owns resume, and waiting is just database rows. Temporal
   earns its place once there are multi-step approval workflows: quorum, escalation, approval chains.
+
+## Errors as RFC 9457 Problem Details (agreed 2026-12-09)
+
+Every failed gate outcome, and every HTTP error from the API and the runtime, is a **`Problem`**
+(`core/types.py`). Its standard members are `type`, `title`, `status`, `detail` and `instance`;
+everything else is an extension member, serialised at the top level.
+
+* **Types.** A type is `problems.base_uri` + slug: `gate-denied`, `gate-halted`,
+  `approval-required`, `gate-error`, `gate-timeout`, `policy-denied`, and the aggregate
+  `gates-failed`. The base URI defaults to `urn:hollow:problem:`. A deployment may set
+  `https://<host>/api/problems/`, which the API serves as documentation pages (gate
+  descriptions included).
+* **Gate extension members:** `category` (halted|timeout|error|policy|denied|approval_required),
+  `gate`, `skill`, `stage`, `verdict`, `on_deny`, `retryable`, `approval_id`, `approvers`
+  ({roles, min_level, allow_self}), `session_id` and `request_id`.
+* **Extensibility.** A predicate can return
+  `GateResult.deny(reason, problem_type=..., extensions={...})`. A relative `problem_type` is
+  resolved against the base URI. Extensions may not override the standard members.
+* **Several failures.** Following RFC 9457 §3, `Decision.problem()` returns the most urgent
+  problem as the primary one and lists every failure in the `problems` extension member.
+* **Where Problems appear:**
+  * `gate`, `halted` and `approval_requested` events (`problem` / `problems`);
+  * the denial text the model receives (human-readable sentence plus compact `problem+json`);
+  * every 4xx/5xx response, with `Content-Type: application/problem+json`;
+  * the web app's cards and error toasts.

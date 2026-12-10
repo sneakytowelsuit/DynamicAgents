@@ -172,18 +172,65 @@ class GateResult:
     verdict: Verdict
     reason: str | None = None  # always set for DENY/PENDING; surfaced to the model and user
     approval_id: str | None = None
+    # RFC 9457 extension points for gate authors: a custom problem `type` (URI reference;
+    # relative values are resolved against `problems.base_uri`) and extra members. Standard
+    # members (type/title/status/detail/instance) can't be overridden via `problem_extensions`.
+    problem_type: str | None = None
+    problem_extensions: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
     def allow(cls) -> GateResult:
         return cls(Verdict.ALLOW)
 
     @classmethod
-    def deny(cls, reason: str) -> GateResult:
-        return cls(Verdict.DENY, reason)
+    def deny(
+        cls,
+        reason: str,
+        *,
+        problem_type: str | None = None,
+        extensions: Mapping[str, Any] | None = None,
+    ) -> GateResult:
+        return cls(Verdict.DENY, reason, None, problem_type, dict(extensions or {}))
 
     @classmethod
     def pending(cls, reason: str, approval_id: str) -> GateResult:
         return cls(Verdict.PENDING, reason, approval_id)
+
+
+@dataclass(frozen=True)
+class Problem:
+    """RFC 9457 Problem Details. Serialised with `to_dict()`: standard members plus
+    `extensions` flattened at the top level (RFC 9457 §3.2), None members omitted.
+    Media type when sent over HTTP: PROBLEM_MEDIA_TYPE."""
+
+    type: str = "about:blank"  # URI reference identifying the problem kind
+    title: str | None = None  # short, human-readable summary of the TYPE (stable per type)
+    status: int | None = None  # the HTTP status this maps to (advisory inside events)
+    detail: str | None = None  # explanation specific to THIS occurrence
+    instance: str | None = None  # URI reference identifying this occurrence
+    extensions: Mapping[str, Any] = field(default_factory=dict)
+
+    STANDARD = frozenset({"type", "title", "status", "detail", "instance"})
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {k: v for k, v in self.extensions.items() if k not in self.STANDARD}
+        for k in ("type", "title", "status", "detail", "instance"):
+            v = getattr(self, k)
+            if v is not None:
+                out[k] = v
+        return out
+
+
+PROBLEM_MEDIA_TYPE = "application/problem+json"
+
+#: Problem type slugs (appended to `problems.base_uri`). Clients switch on the full `type`.
+PROBLEM_GATE_DENIED = "gate-denied"  # a gate said no; model continues without the skill
+PROBLEM_GATE_HALTED = "gate-halted"  # a halt-mode gate said no; the request ended
+PROBLEM_APPROVAL_REQUIRED = "approval-required"  # ask-mode gate; approval pending
+PROBLEM_GATE_ERROR = "gate-error"  # predicate raised / bad return / unknown gate (fail closed)
+PROBLEM_GATE_TIMEOUT = "gate-timeout"  # predicate exceeded gate_timeout_s (fail closed)
+PROBLEM_POLICY_DENIED = "policy-denied"  # per-request allow/deny globs excluded the skill
+PROBLEM_GATES_FAILED = "gates-failed"  # aggregate; see Decision.problem()
 
 
 @dataclass(frozen=True)
@@ -215,6 +262,7 @@ class GateOutcome:
     gate: str
     result: GateResult
     on_deny: OnDeny  # effective mode (skill override applied)
+    problem: Problem | None = None  # set by the engine for every non-ALLOW outcome
 
 
 @dataclass(frozen=True)
@@ -242,6 +290,36 @@ class Decision:
             for o in self.outcomes
             if o.result.reason and o.result.verdict is not Verdict.ALLOW
         ]
+
+    #: Urgency for choosing the primary problem (lower = more urgent). Keyed by the
+    #: `category` extension the engine sets on every gate problem.
+    _URGENCY = {
+        "halted": 0,
+        "timeout": 1,
+        "error": 1,
+        "policy": 2,
+        "denied": 3,
+        "approval_required": 4,
+    }
+
+    def problem(self) -> Problem | None:
+        """The decision as ONE RFC 9457 problem, or None when allowed.
+
+        RFC 9457 §3 recommends returning the most relevant/urgent problem when several occur:
+        the primary is chosen by urgency (halted > timeout/error > policy > denied >
+        approval_required). With >1 failures, the extension member `problems` lists every
+        individual problem (as dicts) so nothing is lost."""
+        probs = [o.problem for o in self.outcomes if o.problem is not None]
+        if not probs:
+            return None
+        probs.sort(key=lambda p: self._URGENCY.get(str(p.extensions.get("category")), 9))
+        primary = probs[0]
+        if len(probs) == 1:
+            return primary
+        ext = {**primary.extensions, "problems": [p.to_dict() for p in probs]}
+        return Problem(
+            primary.type, primary.title, primary.status, primary.detail, primary.instance, ext
+        )
 
 
 # ---------------------------------------------------------------------------
