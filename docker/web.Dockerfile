@@ -22,6 +22,8 @@ ENV VITE_OIDC_AUTHORITY=${VITE_OIDC_AUTHORITY} \
 RUN pnpm build
 
 FROM ${NGINX_IMAGE}
-COPY docker/nginx/default.conf /etc/nginx/conf.d/default.conf
+# Rendered by the image's entrypoint (envsubst) into /etc/nginx/conf.d/default.conf.
+ENV NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1
+COPY docker/nginx/default.conf.template /etc/nginx/templates/default.conf.template
 COPY --from=build /web/dist /usr/share/nginx/html
 EXPOSE 5173

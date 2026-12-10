@@ -173,9 +173,15 @@ async def test_layered_jev_skipped_when_too_large(skills, ctx):
     assert "skipped" in res.detail["errors"]["jev"] and "llm" in res.detail["errors"]
 
 
-def test_factory(monkeypatch):
+def _no_backends(monkeypatch):
+    """Nothing available: no keys, no CLI env var, and no SDK-bundled claude binary."""
     for k in ("TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "HOLLOW_CLAUDE_CLI"):
         monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr("hollow.router.factory._bundled_cli_present", lambda: False)
+
+
+def test_factory(monkeypatch):
+    _no_backends(monkeypatch)
     assert build_router(None) is None and build_router({}) is None
     assert build_router({"kind": "none"}) is None
     assert isinstance(build_router({"kind": "triggers"}), TriggerRouter)
@@ -271,8 +277,7 @@ def test_factory_llm_provider(monkeypatch, tmp_path):
     fake = tmp_path / "claude"
     fake.write_text("#!/bin/sh\n")
     fake.chmod(0o755)
-    for k in ("TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "HOLLOW_CLAUDE_CLI"):
-        monkeypatch.delenv(k, raising=False)
+    _no_backends(monkeypatch)
     cfg = {"kind": "llm"}
     assert isinstance(build_router(cfg), TriggerRouter)  # auto, nothing available
     monkeypatch.setenv("HOLLOW_CLAUDE_CLI", str(fake))
@@ -290,3 +295,13 @@ def test_factory_llm_provider(monkeypatch, tmp_path):
     assert isinstance(
         build_router({"kind": "llm", "llm": {"provider": "claude_cli"}}), TriggerRouter
     )
+
+
+def test_factory_uses_sdk_bundled_cli_when_env_unset(monkeypatch):
+    """Containers: HOLLOW_CLAUDE_CLI unset, so the SDK-bundled CLI is used (cli_path None)."""
+    from hollow.router import ClaudeCLIClassifier
+
+    _no_backends(monkeypatch)
+    monkeypatch.setattr("hollow.router.factory._bundled_cli_present", lambda: True)
+    r = build_router({"kind": "llm"})
+    assert isinstance(r, LLMRouter) and isinstance(r.classifier, ClaudeCLIClassifier)

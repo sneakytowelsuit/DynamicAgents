@@ -31,7 +31,9 @@ Schema (every key optional; an empty/missing section or ``kind: none`` -> no rou
         cli_path_env: HOLLOW_CLAUDE_CLI   # claude_cli only: env var naming the claude binary
 
 ``provider: auto`` uses the Anthropic API when ``api_key_env`` is set, else the Claude CLI
-(subscription login) when ``cli_path_env`` names an executable, else the backend is disabled.
+(subscription login) when ``cli_path_env`` names an executable, or, if that variable is unset,
+when the claude-agent-sdk wheel's bundled CLI is present (containers). Otherwise the backend is
+disabled.
 
 A backend whose API key env var is unset is disabled with a warning (never a crash). The
 trigger layer is always present in ``layered``. Requesting a single backend whose key is
@@ -85,7 +87,14 @@ def _build_llm(cfg: Mapping[str, Any], default_threshold: float) -> Router | Non
     key = os.environ.get(env, "").strip()
     cli_env = cfg.get("cli_path_env", "HOLLOW_CLAUDE_CLI")
     cli = os.environ.get(cli_env, "").strip()
-    cli_ok = bool(cli) and os.access(cli, os.X_OK) and os.path.isfile(cli)
+    if cli:
+        cli_ok = os.access(cli, os.X_OK) and os.path.isfile(cli)
+    else:
+        # No explicit binary (e.g. in the docker image): use the claude CLI bundled in the
+        # claude-agent-sdk wheel. cli=None lets the SDK locate it itself. (On NixOS the bundled
+        # binary can't run; the dev shell always sets HOLLOW_CLAUDE_CLI, so this path isn't hit.)
+        cli_ok = _bundled_cli_present()
+        cli = None
     if provider == "auto":
         provider = "anthropic" if key else "claude_cli" if cli_ok else "none"
     model = cfg.get("model", "claude-haiku-5-5")
@@ -145,3 +154,12 @@ def build_router(config: Mapping[str, Any] | None) -> Router | None:
         jev_timeout=float(lay.get("jev_timeout", 5.0)),
         llm_timeout=float(lay.get("llm_timeout", 20.0)),
     )
+
+
+def _bundled_cli_present() -> bool:
+    try:
+        import claude_agent_sdk
+    except ImportError:
+        return False
+    bundled = os.path.join(os.path.dirname(claude_agent_sdk.__file__), "_bundled", "claude")
+    return os.path.isfile(bundled) and os.access(bundled, os.X_OK)

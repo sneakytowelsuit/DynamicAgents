@@ -1,0 +1,49 @@
+# Template: the stock nginx entrypoint runs envsubst on /etc/nginx/templates/*.template into
+# /etc/nginx/conf.d/ (inside the image's http {} block). Only variables that are SET in the
+# environment are substituted, so nginx's own $vars below are left alone.
+#
+# NGINX_LOCAL_RESOLVERS is filled by the entrypoint from /etc/resolv.conf when
+# NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1 (set in web.Dockerfile). This is Docker's 127.0.0.11 or
+# Podman's aardvark-dns, so the same file works on both.
+server {
+    listen 5173;
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Re-resolve `api` at request time. A literal `proxy_pass http://api:8000` is resolved ONCE
+    # at startup, so recreating the api container (new IP) left nginx answering 502.
+    resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;
+
+    # REST + SSE. The path is passed through unchanged (same as Vite's dev proxy): with a
+    # variable and no URI part, nginx forwards the original request URI.
+    location /api/ {
+        set $api_upstream http://api:8000;
+        proxy_pass $api_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # SSE: never buffer or compress, and keep idle streams open.
+        proxy_buffering off;
+        proxy_cache off;
+        gzip off;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+
+    # Hashed build assets are immutable.
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        try_files $uri =404;
+    }
+
+    # SPA fallback (the OIDC redirect lands on /?code=...).
+    location / {
+        add_header Cache-Control "no-cache";
+        try_files $uri /index.html;
+    }
+}

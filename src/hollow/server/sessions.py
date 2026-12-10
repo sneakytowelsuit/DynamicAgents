@@ -16,6 +16,7 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from hollow.core import rbac
@@ -317,6 +318,7 @@ class OutboxWorker:
                         sid,
                         f"approval:{aid}",
                         rec.owner,
+                        prompt=await self._continuation_prompt(aid, m.payload),
                         approval_id=aid,
                         user_token=None,
                     )
@@ -328,6 +330,18 @@ class OutboxWorker:
                     log.warning("resume delivery failed (%s): %s", m.id, e)
                 await self.stores.outbox.retry_later(m.id, f"{type(e).__name__}: {e}", delay)
         return len(msgs)
+
+    async def _continuation_prompt(self, aid: str, payload: Mapping[str, Any]) -> str | None:
+        """Name the approver (not their IdP subject id) in the continuation turn. None lets the
+        runtime fall back to its own wording."""
+        name = payload.get("decided_by_name")
+        a = await self.stores.approvals.get(aid)
+        if not name or a is None:
+            return None
+        if a.state is ApprovalState.GRANTED:
+            return f"Approval for {a.skill} was granted by {name}; continue the original request."
+        note = f" ({a.note})" if a.note else ""
+        return f"Approval for {a.skill} was {a.state.value} by {name}{note}."
 
     async def run(self) -> None:
         while not self._stop.is_set():

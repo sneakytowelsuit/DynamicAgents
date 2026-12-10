@@ -34,7 +34,12 @@ async def decide_and_enqueue(
     ok, why = rbac.can_approve(principal, approval, hierarchy)
     if not ok:
         raise rbac.ApprovalForbidden(why)
-    payload = {"approval_id": approval_id, "granted": granted}
+    # decided_by_name: the runtime only stores subjects; the continuation prompt shows a name.
+    payload = {
+        "approval_id": approval_id,
+        "granted": granted,
+        "decided_by_name": principal.name or principal.subject,
+    }
     if enqueue:
         return await stores.decide_and_enqueue(
             approval_id,
