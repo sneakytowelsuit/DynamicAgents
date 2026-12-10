@@ -5,10 +5,19 @@ Schema (every key optional; an empty/missing section or ``kind: none`` -> no rou
     router:
       kind: layered            # layered | triggers | jev | llm | none   (default layered)
       threshold: 0.5           # default P threshold for jev and llm backends
+      probe_on_start: null     # true/false forces the start-up probe for jev AND llm (see below)
       layered:
-        small_prompt_tokens: 2000   # prompts below this (chars/4) go to Jev, else the LLM
+        # Jev is primary for every prompt whose estimated size (chars/4) fits; the LLM answers
+        # larger prompts and any prompt Jev fails or times out on. `auto` (default) =
+        #   jev_context_tokens - jev_safety_margin_tokens - per-skill question overhead.
+        jev_max_prompt_tokens: auto   # or an int
+        jev_context_tokens: 32000
+        jev_safety_margin_tokens: 4000   # chars/4 is rough; code/non-English tokenize denser
+        trigger_mode: fallback      # fallback: trigger hits only count if no model answered;
+                                    # union: always merged in (fooled by name-mention traps)
         jev_timeout: 5.0            # seconds
         llm_timeout: 20.0
+        small_prompt_tokens: null   # DEPRECATED alias of jev_max_prompt_tokens (warns)
       jev:
         enabled: true
         model: jev-latest
@@ -19,6 +28,7 @@ Schema (every key optional; an empty/missing section or ``kind: none`` -> no rou
         api_key_env: TYPESAFE_API_KEY
         base_url: null
         timeout: 10.0               # HTTP timeout
+        probe_on_start: true        # one tiny Choice call at start-up to verify key/model/endpoint
       llm:
         enabled: true
         provider: auto              # auto | anthropic | claude_cli
@@ -28,6 +38,7 @@ Schema (every key optional; an empty/missing section or ``kind: none`` -> no rou
         max_tokens: 4096
         api_key_env: ANTHROPIC_API_KEY
         timeout: 30.0               # seconds (claude_cli is slower; 30 is sensible)
+        probe_on_start: false       # a probe is a billable model call; key/binary checks always run
         cli_path_env: HOLLOW_CLAUDE_CLI   # claude_cli only: env var naming the claude binary
 
 ``provider: auto`` uses the Anthropic API when ``api_key_env`` is set, else the Claude CLI
@@ -35,8 +46,11 @@ Schema (every key optional; an empty/missing section or ``kind: none`` -> no rou
 when the claude-agent-sdk wheel's bundled CLI is present (containers). Otherwise the backend is
 disabled.
 
-A backend whose API key env var is unset is disabled with a warning (never a crash). The
-trigger layer is always present in ``layered``. Requesting a single backend whose key is
+A backend whose API key env var is unset is disabled with an ERROR log (never a crash) and
+reported as degraded by ``router.health()``. Backend failures are classified (transient vs
+configuration, see ``hollow.router.health``); configuration failures log ERROR once and mark the
+backend degraded while requests keep falling back. The trigger layer is always present in
+``layered``. Requesting a single backend whose key is
 missing degrades to triggers-only.
 """
 
@@ -44,23 +58,30 @@ from __future__ import annotations
 
 import logging
 import os
+import warnings
 from collections.abc import Mapping
 from typing import Any
 
 from hollow.core.types import Router
-from hollow.router.layered import LayeredRouter
+from hollow.router.layered import JEV_CONTEXT_TOKENS, JEV_SAFETY_MARGIN_TOKENS, LayeredRouter
 from hollow.router.triggers import TriggerRouter
 
 log = logging.getLogger(__name__)
 
 
-def _build_jev(cfg: Mapping[str, Any], default_threshold: float) -> Router | None:
+def _build_jev(
+    cfg: Mapping[str, Any],
+    default_threshold: float,
+    disabled: dict[str, str],
+    probe: bool | None = None,
+) -> Router | None:
     if not cfg.get("enabled", True):
         return None
     env = cfg.get("api_key_env", "TYPESAFE_API_KEY")
     key = os.environ.get(env, "").strip()
     if not key:
-        log.warning("router: Jev disabled, %s is not set", env)
+        log.error("router: Jev disabled, %s is not set", env)
+        disabled["jev"] = f"{env} is not set"
         return None
     from hollow.router.jev import JevRouter
 
@@ -73,15 +94,22 @@ def _build_jev(cfg: Mapping[str, Any], default_threshold: float) -> Router | Non
         api_key=key,
         base_url=cfg.get("base_url"),
         timeout=cfg.get("timeout"),
+        probe_on_start=bool(cfg.get("probe_on_start", True) if probe is None else probe),
     )
 
 
-def _build_llm(cfg: Mapping[str, Any], default_threshold: float) -> Router | None:
+def _build_llm(
+    cfg: Mapping[str, Any],
+    default_threshold: float,
+    disabled: dict[str, str],
+    probe: bool | None = None,
+) -> Router | None:
     if not cfg.get("enabled", True):
         return None
     provider = cfg.get("provider", "auto")
     if provider not in ("auto", "anthropic", "claude_cli"):
-        log.warning("router: unknown llm provider %r, LLM backend disabled", provider)
+        log.error("router: unknown llm provider %r, LLM backend disabled", provider)
+        disabled["llm"] = f"unknown llm provider {provider!r}"
         return None
     env = cfg.get("api_key_env", "ANTHROPIC_API_KEY")
     key = os.environ.get(env, "").strip()
@@ -103,7 +131,8 @@ def _build_llm(cfg: Mapping[str, Any], default_threshold: float) -> Router | Non
 
     if provider == "anthropic":
         if not key:
-            log.warning("router: LLM backend disabled, %s is not set", env)
+            log.error("router: LLM backend disabled, %s is not set", env)
+            disabled["llm"] = f"{env} is not set"
             return None
         from hollow.router.llm import AnthropicClassifier
 
@@ -116,7 +145,8 @@ def _build_llm(cfg: Mapping[str, Any], default_threshold: float) -> Router | Non
         )
     elif provider == "claude_cli":
         if not cli_ok:
-            log.warning("router: LLM backend disabled, %s is not an executable", cli_env)
+            log.error("router: LLM backend disabled, %s is not an executable", cli_env)
+            disabled["llm"] = f"{cli_env}={cli!r} is not an executable"
             return None
         from hollow.router.claude_cli import ClaudeCLIClassifier
 
@@ -124,9 +154,14 @@ def _build_llm(cfg: Mapping[str, Any], default_threshold: float) -> Router | Non
             model=model, cli_path=cli, timeout=float(cfg.get("timeout", 30.0))
         )
     else:
-        log.warning("router: LLM backend disabled, neither %s nor %s is usable", env, cli_env)
+        log.error("router: LLM backend disabled, neither %s nor %s is usable", env, cli_env)
+        disabled["llm"] = f"neither {env} nor {cli_env} is usable"
         return None
-    return LLMRouter(classifier, threshold=threshold)
+    return LLMRouter(
+        classifier,
+        threshold=threshold,
+        probe_on_start=bool(cfg.get("probe_on_start", False) if probe is None else probe),
+    )
 
 
 def build_router(config: Mapping[str, Any] | None) -> Router | None:
@@ -140,19 +175,44 @@ def build_router(config: Mapping[str, Any] | None) -> Router | None:
     threshold = float(config.get("threshold", 0.5))
     if kind == "triggers":
         return TriggerRouter()
-    jev = _build_jev(config.get("jev") or {}, threshold) if kind in ("layered", "jev") else None
-    llm = _build_llm(config.get("llm") or {}, threshold) if kind in ("layered", "llm") else None
+    disabled: dict[str, str] = {}
+    probe = config.get("probe_on_start")
+    probe = None if probe is None else bool(probe)
+    jev = (
+        _build_jev(config.get("jev") or {}, threshold, disabled, probe)
+        if kind in ("layered", "jev")
+        else None
+    )
+    llm = (
+        _build_llm(config.get("llm") or {}, threshold, disabled, probe)
+        if kind in ("layered", "llm")
+        else None
+    )
     if kind == "jev":
         return jev or TriggerRouter()
     if kind == "llm":
         return llm or TriggerRouter()
     lay = config.get("layered") or {}
+    limit = lay.get("jev_max_prompt_tokens", "auto")
+    if "small_prompt_tokens" in lay and lay["small_prompt_tokens"] is not None:
+        msg = (
+            "router.layered.small_prompt_tokens is deprecated; use jev_max_prompt_tokens "
+            "(Jev is now primary for every prompt that fits its context)"
+        )
+        log.warning(msg)
+        warnings.warn(msg, DeprecationWarning, stacklevel=2)
+        if limit in (None, "auto"):
+            limit = lay["small_prompt_tokens"]
     return LayeredRouter(
         jev=jev,
         llm=llm,
-        small_prompt_tokens=int(lay.get("small_prompt_tokens", 2000)),
+        jev_max_prompt_tokens=None if limit in (None, "auto") else int(limit),
+        jev_context_tokens=int(lay.get("jev_context_tokens", JEV_CONTEXT_TOKENS)),
+        jev_safety_margin_tokens=int(lay.get("jev_safety_margin_tokens", JEV_SAFETY_MARGIN_TOKENS)),
         jev_timeout=float(lay.get("jev_timeout", 5.0)),
         llm_timeout=float(lay.get("llm_timeout", 20.0)),
+        disabled=disabled,
+        trigger_mode=str(lay.get("trigger_mode", "fallback")),
     )
 
 

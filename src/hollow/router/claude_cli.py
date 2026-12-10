@@ -34,6 +34,12 @@ class ClaudeCLIClassifier:
         self._max_turns = max_turns
         self._query_fn = query_fn
 
+    def check_config(self) -> str | None:
+        path = self._cli_path or os.environ.get("HOLLOW_CLAUDE_CLI")
+        if path and not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            return f"claude CLI {path!r} is not an executable file"
+        return None
+
     @staticmethod
     def schema(skills: Sequence[SkillManifest]) -> dict[str, Any]:
         from hollow.router.llm import AnthropicClassifier

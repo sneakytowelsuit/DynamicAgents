@@ -22,6 +22,7 @@ forwards the control plane's body and the session header unchanged.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
@@ -60,9 +61,7 @@ def create_runtime_app(host: AgentHost, secret: str | None) -> FastAPI:
             state["status"], state["changed"] = status, int(time.time())
         return {"status": status, "time_of_last_update": state["changed"]}
 
-    @app.post("/invocations", response_model=None)
-    async def invocations(request: Request) -> Any:
-        raw = await request.body()
+    def verify(request: Request, raw: bytes) -> None:
         if secret is not None:
             ts = request.headers.get(TS_HEADER, "")
             sig = request.headers.get(SIG_HEADER, "")
@@ -72,6 +71,19 @@ def create_runtime_app(host: AgentHost, secret: str | None) -> FastAPI:
                 fresh = False
             if not (fresh and hmac.compare_digest(sig, sign(secret, ts, raw))):
                 raise ProblemError(P.unauthorized("bad or missing signature", base_uri=_base(app)))
+
+    @app.get("/health")
+    async def health(request: Request) -> dict[str, Any]:
+        """Detailed health (router backends, with reasons). Signed like /invocations (empty
+        body) because reasons are operational detail; /ping stays open for platform probes.
+        Always HTTP 200: `degraded` means "serving through fallbacks", not "restart me"."""
+        verify(request, b"")
+        return await host.health()
+
+    @app.post("/invocations", response_model=None)
+    async def invocations(request: Request) -> Any:
+        raw = await request.body()
+        verify(request, raw)
         try:
             body = json.loads(raw)
             if not isinstance(body, dict):
@@ -120,12 +132,13 @@ async def _build() -> FastAPI:
     secret = os.environ.get("HOLLOW_RUNTIME_SECRET")
     if not secret:
         raise SystemExit("HOLLOW_RUNTIME_SECRET is required for the runtime service")
-    return create_runtime_app(host, secret)
+    app = create_runtime_app(host, secret)
+    # key/binary checks + probes run in the background so a slow probe never delays serving
+    app.state.router_checks = asyncio.create_task(host.start_router_checks())
+    return app
 
 
 def main() -> None:
-    import asyncio
-
     import uvicorn
 
     logging.basicConfig(level=logging.INFO)

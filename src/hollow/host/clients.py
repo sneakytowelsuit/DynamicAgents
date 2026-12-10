@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import logging
 import time
+from typing import Any
 
 import httpx
 
@@ -35,6 +36,9 @@ class LocalRuntimeClient:
 
     async def invoke(self, request: InvokeRequest) -> None:
         await self.host.submit(request)
+
+    async def health(self) -> dict[str, Any]:
+        return await self.host.health()
 
 
 class HttpRuntimeClient:
@@ -92,3 +96,16 @@ class HttpRuntimeClient:
             if attempt < self.retries:
                 await asyncio.sleep(self.backoff_s * 2**attempt)
         raise RuntimeError(f"runtime unreachable after {self.retries + 1} attempts: {last}")
+
+    async def health(self) -> dict[str, Any]:
+        """GET {base_url}/health (signed). Never raises: an unreachable runtime is reported."""
+        ts = str(int(time.time()))
+        headers = {TS_HEADER: ts, SIG_HEADER: sign(self.secret, ts, b"")}
+        try:
+            r = await self._client.get(f"{self.base_url}/health", headers=headers, timeout=5.0)
+            if r.status_code != 200:
+                return {"status": "degraded", "reason": f"runtime /health returned {r.status_code}"}
+            data = r.json()
+            return data if isinstance(data, dict) else {"status": "degraded", "reason": "bad body"}
+        except Exception as e:
+            return {"status": "degraded", "reason": f"runtime unreachable: {type(e).__name__}: {e}"}

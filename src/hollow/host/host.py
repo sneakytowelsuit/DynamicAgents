@@ -129,6 +129,32 @@ class AgentHost:
     def busy(self) -> bool:
         return bool(self._tasks)
 
+    async def health(self, *, probe: bool = False) -> dict[str, Any]:
+        """Detailed runtime health: `status` is `ok` or `degraded` (never an error: a degraded
+        router still serves requests through its fallbacks)."""
+        router = self.runtime.router
+        fn = getattr(router, "health", None)
+        if router is None:
+            comp: dict[str, Any] = {"status": "disabled", "reason": "no router configured"}
+        elif fn is None:
+            comp = {"status": "ok", "router": getattr(router, "name", "?")}
+        else:
+            try:
+                comp = await fn(probe=probe)
+            except Exception as e:  # health must not raise
+                comp = {"status": "degraded", "reason": f"{type(e).__name__}: {e}"}
+        status = "degraded" if comp.get("status") == "degraded" else "ok"
+        return {"status": status, "busy": self.busy, "components": {"router": comp}}
+
+    async def start_router_checks(self) -> None:
+        """Start-up key/binary checks and the configured probes (logs ERROR on misconfig)."""
+        fn = getattr(self.runtime.router, "startup", None)
+        if fn is not None:
+            try:
+                await fn()
+            except Exception:
+                log.exception("router start-up checks failed")
+
     async def aclose(self) -> None:
         for t in list(self._tasks):
             t.cancel()

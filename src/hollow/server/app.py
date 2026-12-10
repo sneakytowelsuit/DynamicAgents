@@ -171,6 +171,8 @@ def create_app(
         worker: OutboxWorker = holder["worker"]
         cp: ControlPlane = holder["cp"]
         tasks = [asyncio.create_task(worker.run())]
+        if host is not None:  # key/binary checks + probes, off the startup path
+            tasks.append(asyncio.create_task(host.start_router_checks()))
 
         async def sweeper() -> None:
             while True:
@@ -226,8 +228,19 @@ def create_app(
             raise ProblemError(P.not_found("session not found", base_uri=base)) from None
 
     @app.get("/healthz")
-    async def healthz() -> dict[str, str]:
-        return {"status": "ok"}
+    async def healthz() -> dict[str, Any]:
+        """`ok` or `degraded` (always HTTP 200, so orchestrators don't kill a pod that is
+        serving through router fallbacks). The runtime component comes from the in-process host or,
+        in remote mode, from the runtime's /health through the client (when it offers one)."""
+        comps: dict[str, Any] = {"control_plane": {"status": "ok"}}
+        fn = getattr(client, "health", None)
+        if fn is not None:
+            try:
+                comps["runtime"] = await asyncio.wait_for(fn(), 6.0)
+            except Exception as e:
+                comps["runtime"] = {"status": "degraded", "reason": f"{type(e).__name__}: {e}"}
+        bad = any(c.get("status") == "degraded" for c in comps.values())
+        return {"status": "degraded" if bad else "ok", "components": comps}
 
     @app.get("/api/problems/{slug}")
     async def problem_docs(slug: str) -> dict[str, Any]:

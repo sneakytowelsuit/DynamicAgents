@@ -19,12 +19,13 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from hollow.core.types import RequestContext, RouteResult, SkillManifest, SkillPrediction
+from hollow.router.health import HealthTracker
 
 LOAD = "load"
 SKIP = "skip"
 NONE_LABEL = "none"
 MAX_OPTIONS = 255
-DEFAULT_MAX_PROMPT_CHARS = 80_000  # ~20k tokens, comfortably under Jev's ~32k context
+DEFAULT_MAX_PROMPT_CHARS = 112_000  # backstop only: ~28k tokens = 32k context - 4k margin
 
 _LOAD_SUFFIX = " Choose this when the request needs this capability to be completed."
 _SKIP_TEXT = (
@@ -57,6 +58,8 @@ class JevRouter:
         api_key: str | None = None,
         base_url: str | None = None,
         timeout: float | None = None,
+        probe_on_start: bool = True,
+        key_present: bool = True,
     ) -> None:
         if strategy not in ("per_skill", "single_choice"):
             raise ValueError(f"unknown jev strategy {strategy!r}")
@@ -72,6 +75,9 @@ class JevRouter:
         self.top_k = top_k
         self.batch_size = max(1, min(batch_size, MAX_OPTIONS))
         self.max_prompt_chars = max_prompt_chars
+        self.probe_on_start = probe_on_start
+        self.tracker = HealthTracker("jev")
+        self.key_present = key_present
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -98,6 +104,41 @@ class JevRouter:
         )
 
     async def route(
+        self, prompt: str, skills: Sequence[SkillManifest], ctx: RequestContext
+    ) -> RouteResult:
+        try:
+            res = await self._route(prompt, skills, ctx)
+        except Exception as e:  # classify + remember, then let the caller fall back
+            self.tracker.failure(e)
+            raise
+        if skills:
+            self.tracker.success()
+        return res
+
+    async def probe(self) -> None:
+        """One tiny Choice call (a fraction of a cent) to verify key, model and endpoint."""
+        try:
+            await self._call(
+                "ping",
+                {
+                    "probe": self._choice(
+                        {LOAD: "The text is a greeting.", SKIP: "It is not."}, "Is this a greeting?"
+                    )
+                },
+            )
+        except Exception as e:
+            self.tracker.failure(e)
+            return
+        self.tracker.success()
+
+    async def health(self, *, probe: bool = False) -> dict[str, Any]:
+        if probe:
+            await self.probe()
+        return self.tracker.snapshot(
+            name=self.name, model=self.model, strategy=self.strategy, key_present=self.key_present
+        )
+
+    async def _route(
         self, prompt: str, skills: Sequence[SkillManifest], ctx: RequestContext
     ) -> RouteResult:
         if not skills:

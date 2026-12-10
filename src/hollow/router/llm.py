@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 from hollow.core.types import RequestContext, RouteResult, SkillManifest, SkillPrediction
+from hollow.router.health import HealthTracker
 
 
 @dataclass(frozen=True)
@@ -29,15 +31,53 @@ class LLMClassifier(Protocol):
 
 
 class LLMRouter:
-    def __init__(self, classifier: LLMClassifier, *, threshold: float = 0.5) -> None:
+    def __init__(
+        self,
+        classifier: LLMClassifier,
+        *,
+        threshold: float = 0.5,
+        probe_on_start: bool = False,
+    ) -> None:
         self.classifier = classifier
         self.threshold = threshold
+        self.probe_on_start = probe_on_start  # a probe is a real (billable) model call
+        self.tracker = HealthTracker("llm")
 
     @property
     def name(self) -> str:
         return f"llm:{self.classifier.model}"
 
     async def route(
+        self, prompt: str, skills: Sequence[SkillManifest], ctx: RequestContext
+    ) -> RouteResult:
+        try:
+            res = await self._route(prompt, skills, ctx)
+        except Exception as e:  # classify + remember, then let the caller fall back
+            self.tracker.failure(e)
+            raise
+        if skills:
+            self.tracker.success()
+        return res
+
+    async def probe(self) -> None:
+        probe_skill = SkillManifest(name="probe", description="Greets people", source="probe")
+        try:
+            await self.classifier.classify("hello", [probe_skill])
+        except Exception as e:
+            self.tracker.failure(e)
+            return
+        self.tracker.success()
+
+    async def health(self, *, probe: bool = False) -> dict[str, Any]:
+        check = getattr(self.classifier, "check_config", None)
+        problem = check() if check else None
+        if problem:
+            self.tracker.mark_config_error(problem)
+        elif probe:
+            await self.probe()
+        return self.tracker.snapshot(name=self.name, model=self.classifier.model)
+
+    async def _route(
         self, prompt: str, skills: Sequence[SkillManifest], ctx: RequestContext
     ) -> RouteResult:
         if not skills:
@@ -89,6 +129,11 @@ class AnthropicClassifier:
         self.model = model
         self.effort = effort
         self.max_tokens = max_tokens
+
+    def check_config(self) -> str | None:
+        if self._client is None and not (self._api_key or os.environ.get("ANTHROPIC_API_KEY")):
+            return "no Anthropic API key configured"
+        return None
 
     def _get_client(self) -> Any:
         if self._client is None:

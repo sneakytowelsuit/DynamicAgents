@@ -139,8 +139,22 @@ async def test_layered_small_uses_jev_and_merges(skills, ctx):
     r = LayeredRouter(jev=_jev({"deploy": 0.6, "review": 0.9}), llm=_llm())
     res = await r.route("please deploy", skills, ctx)
     got = {p.skill: (p.probability, p.backend) for p in res.predictions}
-    assert got == {"deploy": (1.0, "triggers"), "review": (0.9, "jev")}
+    assert got == {"deploy": (0.6, "jev"), "review": (0.9, "jev")}
     assert res.detail["path"] == ["triggers", "jev"] and res.detail["errors"] == {}
+
+
+async def test_layered_triggers_do_not_override_model(skills, ctx):
+    """Name-mention traps fire triggers; the model's verdict wins by default."""
+    r = LayeredRouter(jev=_jev({}))
+    res = await r.route("poem about how to deploy", skills, ctx)
+    assert res.predictions == () and res.detail["triggers"]["matched"] == ["deploy"]
+    u = LayeredRouter(jev=_jev({}), trigger_mode="union")
+    assert [p.skill for p in (await u.route("deploy", skills, ctx)).predictions] == ["deploy"]
+
+
+async def test_layered_triggers_used_when_no_model_answers(skills, ctx):
+    res = await LayeredRouter(jev=Boom(), llm=Boom()).route("deploy", skills, ctx)
+    assert [p.skill for p in res.predictions] == ["deploy"] and res.detail["triggers_used"]
 
 
 async def test_layered_large_uses_llm(skills, ctx):
@@ -155,7 +169,7 @@ async def test_layered_fallbacks(skills, ctx):
     res = await r.route("deploy", skills, ctx)
     assert res.detail["path"] == ["triggers", "llm"]
     assert "down" in res.detail["errors"]["jev"]
-    assert {p.skill for p in res.predictions} == {"deploy", "review"}
+    assert {p.skill for p in res.predictions} == {"review"}  # triggers are fallback-only
 
 
 async def test_layered_all_fail_triggers_only(skills, ctx):
@@ -167,10 +181,32 @@ async def test_layered_all_fail_triggers_only(skills, ctx):
     assert res.detail["backend_used"] is None
 
 
-async def test_layered_jev_skipped_when_too_large(skills, ctx):
-    r = LayeredRouter(jev=_jev({"review": 1}), llm=Boom(), jev_context_tokens=10)
+async def test_layered_oversized_prompt_goes_to_llm_first(skills, ctx):
+    r = LayeredRouter(jev=_jev({"deploy": 1}), llm=_llm(), jev_max_prompt_tokens=10)
     res = await r.route("z" * 400, skills, ctx)
-    assert "skipped" in res.detail["errors"]["jev"] and "llm" in res.detail["errors"]
+    assert res.detail["path"] == ["triggers", "llm"] and res.detail["chosen"] == "llm"
+    assert "exceeds Jev budget" in res.detail["jev_skipped"]
+
+
+async def test_layered_oversized_falls_back_to_truncated_jev(skills, ctx):
+    r = LayeredRouter(jev=_jev({"review": 1}), llm=Boom(), jev_max_prompt_tokens=10)
+    res = await r.route("z" * 400, skills, ctx)
+    assert res.detail["path"] == ["triggers", "jev"] and res.detail["jev_truncated"]
+    assert "llm" in res.detail["errors"]
+
+
+async def test_layered_jev_primary_for_medium_prompts(skills, ctx):
+    """Previously >2000 tokens went to the LLM; now Jev handles everything that fits."""
+    r = LayeredRouter(jev=_jev({"review": 1}), llm=Boom())
+    res = await r.route("z" * 40_000, skills, ctx)  # ~10k tokens
+    assert res.detail["backend_used"] == "jev" and res.detail["jev_limit_tokens"] > 20_000
+
+
+def test_jev_limit_auto_accounts_for_margin_and_overhead(skills):
+    r = LayeredRouter(jev_context_tokens=32_000, jev_safety_margin_tokens=4_000)
+    limit = r.jev_limit(skills)
+    assert 27_000 < limit < 28_000
+    assert LayeredRouter(jev_max_prompt_tokens=123).jev_limit(skills) == 123
 
 
 def _no_backends(monkeypatch):
@@ -187,6 +223,7 @@ def test_factory(monkeypatch):
     assert isinstance(build_router({"kind": "triggers"}), TriggerRouter)
     r = build_router({"kind": "layered"})
     assert isinstance(r, LayeredRouter) and r.jev is None and r.llm is None
+    assert set(r.disabled) == {"jev", "llm"}  # key/binary absence is reported, not silent
     assert isinstance(build_router({"kind": "jev"}), TriggerRouter)
     monkeypatch.setenv("TYPESAFE_API_KEY", "k")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
@@ -305,3 +342,27 @@ def test_factory_uses_sdk_bundled_cli_when_env_unset(monkeypatch):
     monkeypatch.setattr("hollow.router.factory._bundled_cli_present", lambda: True)
     r = build_router({"kind": "llm"})
     assert isinstance(r, LLMRouter) and isinstance(r.classifier, ClaudeCLIClassifier)
+
+
+def test_factory_layered_limits_and_deprecated_key(monkeypatch, caplog):
+    _no_backends(monkeypatch)
+    r = build_router({"layered": {"jev_max_prompt_tokens": 5000, "jev_safety_margin_tokens": 1}})
+    assert r.jev_max_prompt_tokens == 5000 and r.jev_safety_margin_tokens == 1
+    assert build_router({"layered": {}}).jev_max_prompt_tokens is None
+    with pytest.warns(DeprecationWarning, match="small_prompt_tokens"):
+        old = build_router({"layered": {"small_prompt_tokens": 1234}})
+    assert old.jev_max_prompt_tokens == 1234
+    with pytest.warns(DeprecationWarning):  # the new key wins when both are present
+        both = build_router({"layered": {"small_prompt_tokens": 1, "jev_max_prompt_tokens": 9}})
+    assert both.jev_max_prompt_tokens == 9
+
+
+def test_factory_probe_defaults(monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "k")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    r = build_router({"kind": "layered"})
+    assert r.jev.probe_on_start is True and r.llm.probe_on_start is False
+    r = build_router({"kind": "layered", "probe_on_start": False})
+    assert r.jev.probe_on_start is False
+    r = build_router({"llm": {"probe_on_start": True}, "kind": "layered"})
+    assert r.llm.probe_on_start is True

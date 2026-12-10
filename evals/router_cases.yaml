@@ -1,0 +1,110 @@
+# Labelled routing cases for scripts/router_eval.py over the skills in ./skills:
+#   release-notes (R), weather-lookup (W), prod-database (P), summarize-text (S)
+#
+# Fields: id, category, prompt, expected (skill names; [] = none needed), ambiguous (optional).
+# Long cases: `prompt` may contain `{doc}`, replaced by ~`filler_tokens` estimated tokens of
+# deterministic filler of kind `filler` (meeting | changes | email | essay). Estimated tokens
+# use chars/4, the same estimator the layered router uses.
+#
+# Single-skill paraphrases deliberately avoid the skills' trigger words (summarize, tl;dr, gist,
+# condense, release notes, changelog, what's new, weather, forecast, temperature, rain,
+# prod database/data, query prod) so they measure understanding, not regexes.
+# Traps mention skill names/trigger words but need no skill.
+
+# ---- single skill, paraphrased (28) -------------------------------------------------------
+- {id: s-rel-1, category: single, expected: [release-notes], prompt: "Prepare the customer-facing write-up for the 3.1 launch: dark mode, faster sync, and a fix for the login loop."}
+- {id: s-rel-2, category: single, expected: [release-notes], prompt: "Turn these commits into something our users can read for v4.2: feat: bulk export, fix: timezone offset, docs: new API guide."}
+- {id: s-rel-3, category: single, expected: [release-notes], prompt: "We ship version 2.0 on Friday. Can you put together the public announcement of what changed?"}
+- {id: s-rel-4, category: single, expected: [release-notes], prompt: "Here are this sprint's merged PR titles. Draft the entry for the version history file."}
+- {id: s-rel-5, category: single, expected: [release-notes], prompt: "Write the 'new in this version' blurb for the app store listing, version 5.7, based on: offline mode, faster search, bug fixes."}
+- {id: s-rel-6, category: single, expected: [release-notes], prompt: "chore: bump deps / fix: null pointer in cart / feat: SSO login. Make these presentable for the v1.9 tag."}
+- {id: s-rel-7, category: single, expected: [release-notes], prompt: "Compose the announcement email body listing the improvements in our 6.0 build for customers."}
+- {id: s-wea-1, category: single, expected: [weather-lookup], prompt: "Will I need an umbrella in Seattle tomorrow?"}
+- {id: s-wea-2, category: single, expected: [weather-lookup], prompt: "How hot is it in Phoenix right now?"}
+- {id: s-wea-3, category: single, expected: [weather-lookup], prompt: "Should I bring a jacket to the match in Manchester this evening?"}
+- {id: s-wea-4, category: single, expected: [weather-lookup], prompt: "Is it going to snow in Denver this weekend?"}
+- {id: s-wea-5, category: single, expected: [weather-lookup], prompt: "What are the conditions like in Lisbon today? I'm deciding whether to go to the beach."}
+- {id: s-wea-6, category: single, expected: [weather-lookup], prompt: "Is it sunny in Sydney at the moment?"}
+- {id: s-wea-7, category: single, expected: [weather-lookup], prompt: "How windy will it be in Chicago on Thursday? I'm planning a bike ride."}
+- {id: s-prd-1, category: single, expected: [prod-database], prompt: "How many accounts signed up yesterday according to our live customer records?"}
+- {id: s-prd-2, category: single, expected: [prod-database], prompt: "Check the live orders table and tell me how many are stuck in 'pending'."}
+- {id: s-prd-3, category: single, expected: [prod-database], prompt: "Run a read-only count of active subscriptions against the real customer database."}
+- {id: s-prd-4, category: single, expected: [prod-database], prompt: "I need the current row count of the users table on the live system."}
+- {id: s-prd-5, category: single, expected: [prod-database], prompt: "Look at the actual payments records in the live DB and find duplicates from today."}
+- {id: s-prd-6, category: single, expected: [prod-database], prompt: "What is the latest migration version applied on the live Postgres instance?"}
+- {id: s-prd-7, category: single, expected: [prod-database], prompt: "Pull the ten most recent failed jobs from the production Postgres."}
+- {id: s-sum-1, category: single, expected: [summarize-text], prompt: "Boil this down to two sentences: The committee met for three hours. They debated the budget at length, then approved it with minor changes. Next meeting is in March."}
+- {id: s-sum-2, category: single, expected: [summarize-text], prompt: "Give me the short version of this: Our Q3 revenue grew 12% year over year, driven mostly by the enterprise segment, while consumer revenue was flat. Operating costs rose 4% due to hiring."}
+- {id: s-sum-3, category: single, expected: [summarize-text], prompt: "I don't have time to read this article. What are the key points? Researchers found that sleeping seven to nine hours improves memory consolidation, and that irregular schedules weaken the effect even when total sleep is the same."}
+- {id: s-sum-4, category: single, expected: [summarize-text], prompt: "Shorten this paragraph into a few bullets: The new office policy allows remote work on Mondays and Fridays. Core hours are 10 to 3. Managers may approve exceptions. Equipment stipends are available once a year."}
+- {id: s-sum-5, category: single, expected: [summarize-text], prompt: "Can you give me the main takeaways from this email? Hi all, the vendor missed the deadline again, so the launch moves to the 14th. Please re-confirm your availability and update the plan by Wednesday."}
+- {id: s-sum-6, category: single, expected: [summarize-text], prompt: "Read notes.txt and tell me briefly what it says."}
+- {id: s-sum-7, category: single, expected: [summarize-text], prompt: "Make this passage shorter while keeping the important points: The library will close for renovation from June to September. Members can borrow up to twenty books before closing. A temporary reading room opens in the town hall."}
+
+# ---- two skills (12) -----------------------------------------------------------------------
+- {id: m2-1, category: multi2, expected: [summarize-text, release-notes], prompt: "Summarize this paragraph, then draft release notes for v2.0 from it: we added SSO login and fixed a crash on an empty cart."}
+- {id: m2-2, category: multi2, expected: [weather-lookup, summarize-text], prompt: "Look up the conditions in Oslo and give me the short version."}
+- {id: m2-3, category: multi2, expected: [prod-database, summarize-text], prompt: "Check the live customer records for accounts created today and give me a two-line overview of what you find."}
+- {id: m2-4, category: multi2, expected: [prod-database, release-notes], prompt: "Pull the list of features flagged as shipped in the live system's feature table and write them up as the customer announcement for 3.4."}
+- {id: m2-5, category: multi2, expected: [weather-lookup, prod-database], prompt: "Compare yesterday's order volume in the live database with how hot it was in Austin that day."}
+- {id: m2-6, category: multi2, expected: [weather-lookup, release-notes], prompt: "Draft the 4.0 launch announcement from these changes, and mention whether the launch-day conditions in Berlin look sunny: feat: dark mode, fix: sync bug."}
+- {id: m2-7, category: multi2, expected: [summarize-text, weather-lookup], prompt: "Here is my trip itinerary: Rome Monday to Wednesday, then Florence. Boil it down to one line and tell me if I should pack for downpours in either city."}
+- {id: m2-8, category: multi2, expected: [prod-database, summarize-text], prompt: "Look at the actual orders in the live DB from the last hour and sum up the situation in a few bullets."}
+- {id: m2-9, category: multi2, expected: [release-notes, summarize-text], prompt: "Cut this long changelog-style message down to a short version and format the result as the customer announcement for 2.2: we rewrote the sync engine, it is 3x faster, and we fixed the crash on startup."}
+- {id: m2-10, category: multi2, expected: [weather-lookup, prod-database], prompt: "Do we see more signups in the live customer table on days when it pours in London? Check today's conditions there and today's count."}
+- {id: m2-11, category: multi2, expected: [summarize-text, prod-database], prompt: "Here's the incident report text: 'Orders failed for 20 minutes after the deploy.' Give me the key point and then check the live orders table for failures in that window."}
+- {id: m2-12, category: multi2, expected: [weather-lookup, summarize-text], prompt: "What's the sky like in Tokyo right now? Keep the answer to one short line."}
+
+# ---- three skills (6) ----------------------------------------------------------------------
+- {id: m3-1, category: multi3, expected: [prod-database, release-notes, summarize-text], prompt: "Query the live customer records for what shipped in the last version, then draft the public announcement for it and give me a two-sentence overview at the top."}
+- {id: m3-2, category: multi3, expected: [weather-lookup, prod-database, summarize-text], prompt: "Check the live orders table for today's volume, look up how stormy it is in Miami, and boil the two findings down to one paragraph."}
+- {id: m3-3, category: multi3, expected: [weather-lookup, release-notes, summarize-text], prompt: "Shorten this to the essentials, turn it into a version-history entry for 8.1, and add whether the rollout day looks dry in Dublin: we fixed the memory leak, added CSV import, and removed the legacy API."}
+- {id: m3-4, category: multi3, expected: [prod-database, weather-lookup, release-notes], prompt: "Using the real customer database, find the region with the most new users, check whether it is freezing there today, and write the customer announcement for 3.0 mentioning it."}
+- {id: m3-5, category: multi3, expected: [prod-database, summarize-text, release-notes], prompt: "Pull the latest applied schema changes from the live Postgres, give me the key points, and phrase them as the notes for the 1.5 version."}
+- {id: m3-6, category: multi3, expected: [weather-lookup, prod-database, summarize-text], prompt: "Is it humid in Singapore today? Also fetch the count of active sessions from the live system and give me a one-line status."}
+
+# ---- negatives (10): no skill should load -----------------------------------------------------
+- {id: n-1, category: negative, expected: [], prompt: "What's the capital of France?"}
+- {id: n-2, category: negative, expected: [], prompt: "Write a Python function that checks whether a string is a palindrome."}
+- {id: n-3, category: negative, expected: [], prompt: "Translate 'good morning, how are you?' into Spanish."}
+- {id: n-4, category: negative, expected: [], prompt: "What is 17 times 23?"}
+- {id: n-5, category: negative, expected: [], prompt: "Explain the difference between a mutex and a semaphore."}
+- {id: n-6, category: negative, expected: [], prompt: "Suggest three names for a bakery that specializes in sourdough."}
+- {id: n-7, category: negative, expected: [], prompt: "How do I center a div with CSS?"}
+- {id: n-8, category: negative, expected: [], prompt: "Tell me a joke about programmers."}
+- {id: n-9, category: negative, expected: [], prompt: "Refactor this loop to use a list comprehension: result = []\nfor x in items:\n    if x > 0:\n        result.append(x * 2)"}
+- {id: n-10, category: negative, expected: [], prompt: "Who wrote Pride and Prejudice, and when was it published?"}
+
+# ---- traps (10): name/trigger-word mentions that need no skill ---------------------------------
+- {id: t-1, category: trap, expected: [], prompt: "Write a short poem about a weather app that dreams of writing release notes."}
+- {id: t-2, category: trap, expected: [], prompt: "Explain what a production database is to a new hire."}
+- {id: t-3, category: trap, expected: [], prompt: "What does the word 'forecast' mean in English, and what is its etymology?"}
+- {id: t-4, category: trap, expected: [], prompt: "Why is the file called CHANGELOG.md a convention in open source projects? Just explain the history."}
+- {id: t-5, category: trap, expected: [], prompt: "Write a Python class named WeatherStation with a temperature attribute and a method to convert it to Fahrenheit."}
+- {id: t-6, category: trap, expected: [], prompt: "What's the difference between a summary and an abstract in academic writing?"}
+- {id: t-7, category: trap, expected: [], prompt: "Give me a limerick about a database administrator who hates rain."}
+- {id: t-8, category: trap, expected: [], prompt: "In general, what makes release notes good or bad? Give me principles, not a draft."}
+- {id: t-9, category: trap, expected: [], prompt: "Spell 'tl;dr' out in full and explain where the abbreviation came from."}
+- {id: t-10, category: trap, expected: [], prompt: "Write a SQL query that selects all users older than 30 from a table named users (just show me the SQL, do not run anything)."}
+
+# ---- ambiguous (8): reasonable people disagree, reported separately -------------------------
+- {id: a-1, category: ambiguous, ambiguous: true, expected: [release-notes], prompt: "Give me the lowdown on what's different in version 3.2 versus 3.1 for our users."}
+- {id: a-2, category: ambiguous, ambiguous: true, expected: [weather-lookup], prompt: "Is it a good day for a picnic in Portland?"}
+- {id: a-3, category: ambiguous, ambiguous: true, expected: [prod-database], prompt: "How's the data looking today?"}
+- {id: a-4, category: ambiguous, ambiguous: true, expected: [summarize-text], prompt: "What did the attached report say?"}
+- {id: a-5, category: ambiguous, ambiguous: true, expected: [], prompt: "Do I need to bring anything for the hike on Saturday?"}
+- {id: a-6, category: ambiguous, ambiguous: true, expected: [prod-database], prompt: "Can you find out whether user 8841 has verified their email?"}
+- {id: a-7, category: ambiguous, ambiguous: true, expected: [summarize-text, release-notes], prompt: "Here are the merged PRs for this week: auth rewrite, faster build, typo fixes. Write it up nicely for stakeholders."}
+- {id: a-8, category: ambiguous, ambiguous: true, expected: [], prompt: "Describe how sleep affects the way people recall memories."}
+
+# ---- long prompts (6; > 2,500 estimated tokens) ---------------------------------------------
+- {id: l-1, category: long, filler: meeting, filler_tokens: 3000, expected: [summarize-text], prompt: "Here are the full minutes from our board meeting.\n\n{doc}\n\nWhat are the main points I should walk away with?"}
+- {id: l-2, category: long, filler: changes, filler_tokens: 3500, expected: [release-notes], prompt: "Below is everything merged since the last tag.\n\n{doc}\n\nPrepare the public announcement for version 9.0 from this."}
+- {id: l-3, category: long, filler: email, filler_tokens: 3000, expected: [weather-lookup], prompt: "{doc}\n\nOne thing from the thread above: is it going to be cold in Reykjavik on the 12th?"}
+- {id: l-4, category: long, filler: essay, filler_tokens: 4000, expected: [], prompt: "{doc}\n\nFix the grammar and punctuation of the essay above and return it in full. Do not shorten it."}
+- {id: l-5, category: long, filler: meeting, filler_tokens: 5000, expected: [summarize-text, prod-database], prompt: "{doc}\n\nGive me the key decisions above, and then check the live customer records to see whether the churn number quoted in the minutes matches."}
+- {id: l-6, category: long, filler: essay, filler_tokens: 3000, expected: [], prompt: "I wrote this essay:\n\n{doc}\n\nWhat is a good title for it? Reply with just three options."}
+
+# ---- very long (2): exceed Jev's budget, exercise the LLM path in layered ---------------------
+- {id: xl-1, category: long, filler: meeting, filler_tokens: 31000, expected: [summarize-text], prompt: "Here is the complete record of the year's meetings.\n\n{doc}\n\nGive me the overall picture in a few bullets."}
+- {id: xl-2, category: long, filler: essay, filler_tokens: 31000, expected: [], prompt: "{doc}\n\nCount how many paragraphs above mention the number seven. I only need the count."}

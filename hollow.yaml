@@ -13,15 +13,23 @@ preconditions: []
 base_tools: [Skill, Read, Glob, Grep]
 
 # Router schema is defined in src/hollow/router/factory.py.
-# Layered: triggers (always, free) + Jev for small prompts + Haiku for large prompts.
-# Backends degrade gracefully: no TYPESAFE_API_KEY -> Jev is skipped and small prompts fall
-# through to the LLM backend (Haiku); no ANTHROPIC_API_KEY -> Haiku runs via the Claude CLI on
-# the subscription login (HOLLOW_CLAUDE_CLI); neither -> triggers only.
+# Layered: triggers (free; fallback only) + Jev as primary for every prompt that fits its 32k
+# context (estimated: 32000 - 4000 margin - per-skill question overhead, ~27.6k tokens) + Haiku
+# for larger prompts or when Jev errors/times out. Backends degrade gracefully: no
+# TYPESAFE_API_KEY -> Jev is reported degraded (ERROR logged once) and everything goes to the
+# LLM; no ANTHROPIC_API_KEY -> Haiku runs via the Claude CLI on the subscription login
+# (HOLLOW_CLAUDE_CLI); neither -> triggers only. Health: GET /health (runtime), /healthz (control).
 router:
   kind: layered
-  threshold: 0.5
+  # Sweep over evals/router_cases.yaml (74 core cases, scripts/router_eval.py): Jev per_skill F1 is
+  # flat (0.961) for thresholds 0.15-0.30 and decays above (0.932 at 0.5). 0.25 is the middle of
+  # that plateau, a round value that doesn't sit on its edge. Lower P(load) is right because the
+  # misses at 0.5 were secondary skills in multi-skill prompts that scored 0.3-0.5.
+  threshold: 0.25
   layered:
-    small_prompt_tokens: 2000
+    jev_max_prompt_tokens: auto   # or an int; auto = 32000 - jev_safety_margin_tokens - overhead
+    jev_safety_margin_tokens: 4000
+    trigger_mode: fallback
     jev_timeout: 5.0
     llm_timeout: 35.0        # must exceed llm.timeout so the backend's own timeout fires first
   jev:
@@ -29,11 +37,13 @@ router:
     model: jev-latest
     strategy: per_skill
     timeout: 10.0
+    probe_on_start: true     # one tiny Choice call at start-up
   llm:
     enabled: true
     provider: auto           # anthropic if ANTHROPIC_API_KEY, else claude_cli, else disabled
     model: claude-haiku-5-5
     timeout: 30.0            # the CLI path is slower (~seconds of startup)
+    probe_on_start: false    # billable; key/binary checks always run
 
 # Claude SDK adapter settings (see ClaudeSDKAdapter.from_config).
 harness:

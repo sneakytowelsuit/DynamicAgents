@@ -25,7 +25,7 @@ def say(c, sid, prompt):
 
 def test_health_and_auth(server: Server):
     anon = server.client()
-    assert anon.get("/healthz").json() == {"status": "ok"}
+    assert anon.get("/healthz").json()["status"] == "ok"
     assert anon.get("/api/me").status_code == 401
     me = server.client("dave", "director").get("/api/me").json()
     assert me["subject"] == "dave" and me["level"] == "director"
