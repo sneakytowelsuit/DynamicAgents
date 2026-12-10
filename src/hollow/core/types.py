@@ -246,7 +246,7 @@ class ToolCall:
     """The call a TOOL-stage gate is judging. `args` are visible to predicates but are never
     shown to approvers (they see a summary, like prompts)."""
 
-    name: str  # full harness name: mcp__<server>__<tool>, mcp__hollow_skills__<x>, or "Bash"
+    name: str  # full harness name: mcp__<server>__<tool>, mcp__skills__<skill>__<script>, or "Bash"
     args: Mapping[str, Any] = field(default_factory=dict)
     args_digest: str = ""  # sha256 of canonical JSON args (gateway.app.args_digest)
     server: str | None = None  # MCP server name; None for harness built-ins

@@ -87,7 +87,7 @@ def make(*, scope="call", standing=False, **kw):
         standing=st,
         approvals_config=ApprovalsConfig(summary_review="optional"),
         approval_ttl_s=1000,
-        tool_gates={"Bash": ("op_gate",), "mcp__hollow_skills__*": ("always",)},
+        tool_gates={"Bash": ("op_gate",), "mcp__skills__*": ("always",)},
         servers=[SERVER],
         **kw,
     )
@@ -131,7 +131,7 @@ def test_gate_names_union_and_globs():
     # built-ins and skill-script tools use the engine-level globs over the full name
     assert eng.gates_for_tool(tc("Bash", server=None), None) == ("op_gate",)
     assert eng.gates_for_tool(tc("Read", server=None), None) == ()
-    assert eng.gates_for_tool(tc("x", server="hollow_skills"), None) == ("always",)
+    assert eng.gates_for_tool(tc("x", server="skills"), None) == ("always",)
 
 
 async def test_no_gates_is_free():

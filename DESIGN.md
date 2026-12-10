@@ -25,6 +25,12 @@ prompt ─▶ [1] PRECONDITION gates ─▶ [2] ROUTE ─▶ [3] ROUTE-stage gat
 * **On-deny modes** (set per gate, and overridable per skill with `hollow-on-deny`):
   `deny` means the model continues without the skill. `halt` ends the request. `ask` opens a
   session-scoped approval and the skill stays unavailable until it is granted.
+* **Stages.** `PRECONDITION`, `ROUTE`, `LOAD`, and (wave 4) `TOOL`: a gate on one tool call,
+  evaluated at the gateway (MCP and skill-script tools) and in the `PreToolUse` hook (harness
+  built-ins) by one engine method. Operator `tool_gates` union a skill's
+  `metadata.hollow-tool-requires`; a skill can only add. Approval scope per gate: `call` (these
+  exact args, consumed once) or `tool` (any args until expiry). See
+  `docs/phase3-gateway-identity.md` (per-tool gating) and `docs/wave4.md`.
 * **Approvals** are tied to a session. They may resolve in seconds (REPL prompt) or weeks
   (phase 3: Temporal workflow waiting on a signal; on grant the session resumes).
 * **Router is only a predictor.** The model still discovers and loads skills itself. Routing
@@ -47,6 +53,7 @@ allowed-tools: Bash(git:*) Bash(./scripts/deploy.sh:*) Read   # spec (experiment
 metadata:
   hollow-requires: "business_hours change_approved"            # gate names, space-separated
   hollow-on-deny: "ask"                                         # optional override: deny|halt|ask
+  hollow-tool-requires: "mcp__x__danger=sign_off Bash=shell_ok"  # optional per-tool gates (add to the operator's)
   hollow-triggers: "\\b(deploy|ship|release)\\b"                # optional regex for the free router layer
 ---
 ```
@@ -227,7 +234,8 @@ everything else is an extension member, serialised at the top level.
 * **Gate extension members:** `category` (halted|timeout|error|policy|denied|approval_required),
   `gate`, `skill`, `stage`, `verdict`, `on_deny`, `retryable`, `approvable`, `next_steps`,
   `required` ({roles, min_level}, from `require_role`/`require_level`), `approval_id`,
-  `approvers` ({roles, min_level, allow_self}), `session_id` and `request_id`.
+  `approvers` ({roles, min_level, allow_self}), `session_id` and `request_id`. TOOL-stage
+  problems (`stage: "tool"`) also carry `tool` and, for approval-required, `scope` (`call` | `tool`).
 * **Extensibility.** A predicate can return
   `GateResult.deny(reason, problem_type=..., extensions={...})`. A relative `problem_type` is
   resolved against the base URI. Extensions may not override the standard members.

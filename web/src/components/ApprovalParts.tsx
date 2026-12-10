@@ -42,3 +42,20 @@ export function StateBadges({ a }: { a: Approval }) {
     </span>
   )
 }
+
+/** Per-tool approvals: which tool, and what a grant covers. Renders nothing for load gates. */
+export function ToolScope({ a }: { a: Approval }) {
+  if (!a.tool) return null
+  const once = a.scope !== 'tool'
+  return (
+    <p className="small tool-scope">
+      Tool <code>{a.tool}</code> ·{' '}
+      <strong>{once ? 'this exact call, once' : 'this tool for the session'}</strong>
+      <span className="muted">
+        {once
+          ? ' (the same tool with different arguments needs a new approval)'
+          : ' (any arguments, until the approval expires)'}
+      </span>
+    </p>
+  )
+}
