@@ -1,5 +1,5 @@
 import { fetchEventSource } from '@microsoft/fetch-event-source'
-import type { HollowEventEnvelope, StreamHandlers } from './types'
+import type { HollowEventEnvelope, Notification, StreamHandlers, StreamStatus } from './types'
 
 /** Parse one SSE `data:` payload. Returns null for anything that is not a valid envelope. */
 export function parseEnvelope(data: string, sseId?: string): HollowEventEnvelope | null {
@@ -21,6 +21,22 @@ export function parseEnvelope(data: string, sseId?: string): HollowEventEnvelope
   }
 }
 
+export interface SseOptions {
+  url: string
+  getToken: () => Promise<string | null>
+  renew: () => Promise<string | null>
+  /** sent as Last-Event-ID on (re)connect */
+  lastEventId: string | null
+  /** Called per message. Returns the id to resume from afterwards, or null to keep the old one. */
+  onMessage: (data: string, sseId: string | undefined, lastId: string | null) => string | null
+  onStatus?: (s: StreamStatus) => void
+  signal: AbortSignal
+  fetchImpl?: typeof fetch
+  /** backoff in ms for attempt n (0-based); overridable for tests */
+  backoff?: (attempt: number) => number
+  maxAttempts?: number
+}
+
 export interface StreamOptions {
   url: string
   getToken: () => Promise<string | null>
@@ -29,7 +45,6 @@ export interface StreamOptions {
   handlers: StreamHandlers
   signal: AbortSignal
   fetchImpl?: typeof fetch
-  /** backoff in ms for attempt n (0-based); overridable for tests */
   backoff?: (attempt: number) => number
   maxAttempts?: number
 }
@@ -47,22 +62,22 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * Long-lived SSE read with a fresh bearer token per connection, Last-Event-ID resume and
- * exponential backoff. Resolves only when aborted (or on a fatal 403/404).
+ * Long-lived authenticated SSE read: a fresh bearer token per connection, Last-Event-ID resume
+ * and exponential backoff. Resolves only when aborted (or on a fatal 401/403/404).
  */
-export async function runStream(opts: StreamOptions): Promise<void> {
-  const { handlers, signal } = opts
+export async function runSse(opts: SseOptions): Promise<void> {
+  const { signal } = opts
   const backoff = opts.backoff ?? defaultBackoff
   let lastId = opts.lastEventId
   let attempt = 0
   let renewed = false
-  handlers.onStatus?.('connecting')
+  opts.onStatus?.('connecting')
 
   while (!signal.aborted) {
     const token = await opts.getToken()
     const headers: Record<string, string> = { Accept: 'text/event-stream' }
     if (token) headers.Authorization = `Bearer ${token}`
-    if (lastId !== null) headers['Last-Event-ID'] = String(lastId)
+    if (lastId !== null) headers['Last-Event-ID'] = lastId
     try {
       await fetchEventSource(opts.url, {
         headers,
@@ -73,7 +88,7 @@ export async function runStream(opts: StreamOptions): Promise<void> {
           if (res.ok && (res.headers.get('content-type') ?? '').includes('text/event-stream')) {
             attempt = 0
             renewed = false
-            handlers.onStatus?.('open')
+            opts.onStatus?.('open')
             return
           }
           if (res.status === 401 && !renewed) {
@@ -88,10 +103,8 @@ export async function runStream(opts: StreamOptions): Promise<void> {
         },
         onmessage(msg) {
           if (!msg.data) return
-          const env = parseEnvelope(msg.data, msg.id)
-          if (!env) return
-          if (lastId === null || env.seq > lastId) lastId = env.seq
-          handlers.onEvent(env)
+          const next = opts.onMessage(msg.data, msg.id, lastId)
+          if (next !== null) lastId = next
         },
         onclose() {
           throw new Error('stream closed by server')
@@ -103,16 +116,62 @@ export async function runStream(opts: StreamOptions): Promise<void> {
     } catch (e) {
       if (signal.aborted) break
       if (e instanceof FatalStreamError) {
-        handlers.onStatus?.('closed')
+        opts.onStatus?.('closed')
         return
       }
-      handlers.onStatus?.('reconnecting')
+      opts.onStatus?.('reconnecting')
       if (opts.maxAttempts !== undefined && attempt + 1 >= opts.maxAttempts) {
-        handlers.onStatus?.('closed')
+        opts.onStatus?.('closed')
         return
       }
       await sleep(backoff(attempt++), signal)
     }
   }
-  handlers.onStatus?.('closed')
+  opts.onStatus?.('closed')
+}
+
+/** A session's event stream (numeric `seq` ids, never going backwards). */
+export function runStream(opts: StreamOptions): Promise<void> {
+  const { handlers } = opts
+  return runSse({
+    ...opts,
+    lastEventId: opts.lastEventId === null ? null : String(opts.lastEventId),
+    onStatus: handlers.onStatus,
+    onMessage(data, sseId, lastId) {
+      const env = parseEnvelope(data, sseId)
+      if (!env) return null
+      handlers.onEvent(env)
+      return lastId === null || env.seq > Number(lastId) ? String(env.seq) : null
+    },
+  })
+}
+
+/** Parse one notification SSE payload; null for anything that is not a notification. */
+export function parseNotification(data: string): Notification | null {
+  try {
+    const obj = JSON.parse(data) as Partial<Notification> | null
+    if (!obj || typeof obj !== 'object' || typeof obj.id !== 'string' || typeof obj.type !== 'string') return null
+    return obj as Notification
+  } catch {
+    return null
+  }
+}
+
+/** The caller's notification stream (ids are notification ids; the server replays the unread backlog). */
+export function runNotificationStream(
+  opts: Omit<SseOptions, 'onMessage' | 'lastEventId'> & {
+    lastEventId?: string | null
+    onNotification: (n: Notification) => void
+  },
+): Promise<void> {
+  return runSse({
+    ...opts,
+    lastEventId: opts.lastEventId ?? null,
+    onMessage(data, sseId) {
+      const n = parseNotification(data)
+      if (!n) return null
+      opts.onNotification(n)
+      return sseId ?? n.id
+    },
+  })
 }

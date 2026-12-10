@@ -148,15 +148,22 @@ export interface ReminderResult {
   warning: ReminderWarning | null
 }
 
+export type NotificationType = 'reminder' | 'waiting_for_user' | 'skill_update'
+
 export interface Notification {
   id: string
-  type: string
-  approval_id: string
-  skill: string | null
-  gate: string
-  summary: string | null
-  remind_at: number
+  type: NotificationType
+  data: Record<string, unknown>
   created_at: number
+  read_at: number | null
+  resolved_at: number | null
+  session_id: string | null
+  approval_id: string | null
+  // flattened reminder fields (also present in `data`)
+  skill: string | null
+  gate: string | null
+  summary: string | null
+  remind_at: number | null
 }
 
 export interface StandingApproval {
@@ -207,8 +214,11 @@ export interface Api {
   updateSummary(id: string, summary: string | undefined, share: boolean): Promise<Approval>
   setReminder(id: string, remindAt: number): Promise<ReminderResult>
   extendDeadline(id: string, deadline: number): Promise<Approval>
-  listNotifications(): Promise<Notification[]>
-  clearNotifications(): Promise<{ cleared: number }>
+  listNotifications(unreadOnly?: boolean): Promise<Notification[]>
+  /** Mark the caller's notifications read (all when `ids` is omitted). Never deletes. */
+  markNotificationsRead(ids?: string[]): Promise<{ read: number }>
+  /** Live notification feed (unread backlog first); resumes with Last-Event-ID and reconnects. */
+  streamNotifications(onNotification: (n: Notification) => void, signal: AbortSignal, onStatus?: (s: StreamStatus) => void): Promise<void>
   listStanding(scope?: StandingScope): Promise<StandingApproval[]>
   createStanding(input: StandingInput): Promise<StandingApproval>
   revokeStanding(id: string): Promise<StandingApproval>

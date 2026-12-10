@@ -1,4 +1,4 @@
-import { runStream } from './sse'
+import { runNotificationStream, runStream } from './sse'
 import {
   ApiError,
   ProblemError,
@@ -18,6 +18,7 @@ import {
   type SessionDetail,
   type SessionSummary,
   type StreamHandlers,
+  type StreamStatus,
 } from './types'
 
 export interface TokenSource {
@@ -108,8 +109,21 @@ export class HttpApi implements Api {
     this.request<ReminderResult>('POST', `/api/approvals/${encodeURIComponent(id)}/reminder`, { remind_at: remindAt })
   extendDeadline = (id: string, deadline: number) =>
     this.request<Approval>('POST', `/api/approvals/${encodeURIComponent(id)}/extend`, { deadline })
-  listNotifications = () => this.request<Notification[]>('GET', '/api/notifications')
-  clearNotifications = () => this.request<{ cleared: number }>('DELETE', '/api/notifications')
+  listNotifications = (unreadOnly = false) =>
+    this.request<Notification[]>('GET', `/api/notifications${unreadOnly ? '?unread=1' : ''}`)
+  markNotificationsRead = (ids?: string[]) =>
+    this.request<{ read: number }>('POST', '/api/notifications/read', ids ? { ids } : {})
+  streamNotifications(onNotification: (n: Notification) => void, signal: AbortSignal, onStatus?: (s: StreamStatus) => void) {
+    return runNotificationStream({
+      url: `${this.base}/api/notifications/stream`,
+      getToken: this.tokens.getToken,
+      renew: this.tokens.renew,
+      onNotification,
+      onStatus,
+      signal,
+      fetchImpl: this.fetchImpl,
+    })
+  }
   listStanding = (scope: StandingScope = 'mine') =>
     this.request<StandingApproval[]>('GET', `/api/standing-approvals?scope=${scope}`)
   createStanding = (input: StandingInput) => this.request<StandingApproval>('POST', '/api/standing-approvals', input)

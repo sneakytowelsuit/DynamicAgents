@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseEnvelope, runStream } from './sse'
+import { parseEnvelope, parseNotification, runNotificationStream, runStream } from './sse'
 import type { HollowEventEnvelope, StreamStatus } from './types'
 
 describe('parseEnvelope', () => {
@@ -58,5 +58,38 @@ describe('runStream', () => {
     expect(calls[2]?.last).toBe('2')
     expect(got.map((e) => e.seq)).toEqual([1, 2, 3])
     expect(statuses).toContain('reconnecting')
+  })
+})
+
+describe('runNotificationStream', () => {
+  const note = (id: string, extra: object = {}) =>
+    `id: ${id}\nevent: notification\ndata: ${JSON.stringify({ id, type: 'reminder', data: {}, created_at: 1, read_at: null, resolved_at: null, session_id: null, approval_id: 'a', ...extra })}\n\n`
+
+  it('parses notifications, ignores junk, and resumes with the last notification id', async () => {
+    const lasts: (string | undefined)[] = []
+    const ctl = new AbortController()
+    const got: string[] = []
+    const fetchImpl = (async (_url: unknown, init: RequestInit) => {
+      lasts.push((init.headers as Record<string, string>)['Last-Event-ID'])
+      if (lasts.length === 1) return sseResponse(`${note('n1')}data: not json\n\n${note('n2')}`)
+      return sseResponse(note('n3'))
+    }) as unknown as typeof fetch
+    await runNotificationStream({
+      url: '/api/notifications/stream',
+      getToken: async () => 'tok',
+      renew: async () => 'tok',
+      onNotification: (n) => (got.push(n.id), n.id === 'n3' && ctl.abort()),
+      signal: ctl.signal,
+      fetchImpl,
+      backoff: () => 1,
+    })
+    expect(got).toEqual(['n1', 'n2', 'n3'])
+    expect(lasts).toEqual([undefined, 'n2'])
+  })
+
+  it('parseNotification rejects anything without an id and a type', () => {
+    expect(parseNotification('{}')).toBeNull()
+    expect(parseNotification('[1]')).toBeNull()
+    expect(parseNotification(JSON.stringify({ id: 'x', type: 'reminder' }))?.id).toBe('x')
   })
 })

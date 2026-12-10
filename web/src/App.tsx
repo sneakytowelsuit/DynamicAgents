@@ -10,6 +10,7 @@ import { Header } from './components/Header'
 import { Notifications } from './components/Notifications'
 import { StandingPage } from './components/StandingPage'
 import { Sidebar, type View } from './components/Sidebar'
+import { markRead, upsertNotification } from './state/notifications'
 import { ToastProvider, toastError, useToast } from './components/Toasts'
 
 function Shell({ api, onLogout }: { api: Api; onLogout: () => void }) {
@@ -47,6 +48,14 @@ function Shell({ api, onLogout }: { api: Api; onLogout: () => void }) {
     }
   }, [api])
 
+  // Live pushes (and the unread backlog on connect); the slow poll above still reconciles
+  // anything resolved elsewhere (an approval decided, expired or superseded).
+  useEffect(() => {
+    const ctl = new AbortController()
+    void api.streamNotifications((n) => setNotes((cur) => upsertNotification(cur, n)), ctl.signal)
+    return () => ctl.abort()
+  }, [api])
+
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void pollApprovals()
@@ -70,7 +79,12 @@ function Shell({ api, onLogout }: { api: Api; onLogout: () => void }) {
   return (
     <div className="app">
       <Header me={me} onLogout={onLogout}>
-        <Notifications api={api} items={notes} onOpen={() => setView({ kind: 'approvals' })} onChanged={() => void pollApprovals()} />
+        <Notifications
+          api={api}
+          items={notes}
+          onOpen={(t) => setView(t)}
+          onRead={(ids) => setNotes((cur) => markRead(cur, ids, Date.now() / 1000))}
+        />
       </Header>
       <div className="body">
         <Sidebar sessions={sessions} view={view} approvalCount={count} onSelect={setView} onCreate={() => void create()} creating={creating} />

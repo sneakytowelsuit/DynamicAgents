@@ -53,7 +53,9 @@ describe('HttpApi approvals v2', () => {
     await rec.setReminder('a1', 5)
     await rec.extendDeadline('a1', 9)
     await rec.listNotifications()
-    await rec.clearNotifications()
+    await rec.listNotifications(true)
+    await rec.markNotificationsRead(['n1'])
+    await rec.markNotificationsRead()
     await rec.listStanding('covering')
     await rec.createStanding({ requester: 'bob', gate: 'g', duration_s: 60 })
     await rec.revokeStanding('s 1')
@@ -65,7 +67,9 @@ describe('HttpApi approvals v2', () => {
       'POST /api/approvals/a1/reminder',
       'POST /api/approvals/a1/extend',
       'GET /api/notifications',
-      'DELETE /api/notifications',
+      'GET /api/notifications?unread=1',
+      'POST /api/notifications/read',
+      'POST /api/notifications/read',
       'GET /api/standing-approvals?scope=covering',
       'POST /api/standing-approvals',
       'DELETE /api/standing-approvals/s%201',
@@ -75,5 +79,7 @@ describe('HttpApi approvals v2', () => {
     expect(calls[2]?.body).toEqual({ summary: 'S', share: true })
     expect(calls[3]?.body).toEqual({ share: false })
     expect(calls[4]?.body).toEqual({ remind_at: 5 })
+    expect(calls[8]?.body).toEqual({ ids: ['n1'] })
+    expect(calls[9]?.body).toEqual({})
   })
 })
