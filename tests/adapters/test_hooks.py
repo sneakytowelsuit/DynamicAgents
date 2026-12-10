@@ -237,3 +237,16 @@ def test_concurrent_sessions_have_separate_state(tmp_path, n):
     b, _, _ = make(tmp_path / "b", [manifest("x")])
     a.loaded.add("x")
     assert "x" not in b.loaded and a.queue is not b.queue
+
+
+async def test_bash_absolute_workspace_paths_match_relative_patterns(tmp_path):
+    rn = manifest("rn", ["Bash(printf:*)", "Bash(python3 .claude/skills/rn/scripts/:*)"])
+    st, h, _ = make(tmp_path, [rn])
+    await h.pre_tool_use(pre("Skill", skill="rn"))
+    ws = st.workspace
+    ok = f"printf 'a\\n' | python3 {ws}/.claude/skills/rn/scripts/fmt.py 1.2"
+    assert decided(await h.pre_tool_use(pre("Bash", command=ok)))[0] == "allow"
+    escape = f"python3 {ws}/.claude/skills/rn/scripts/../../../../evil.py"
+    assert decided(await h.pre_tool_use(pre("Bash", command=escape)))[0] == "deny"
+    other = "python3 /tmp/elsewhere/.claude/skills/rn/scripts/fmt.py"
+    assert decided(await h.pre_tool_use(pre("Bash", command=other)))[0] == "deny"

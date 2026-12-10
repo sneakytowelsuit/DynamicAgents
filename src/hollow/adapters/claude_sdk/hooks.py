@@ -145,7 +145,7 @@ class HookLogic:
                 return pre_decision(
                     False, f"Blocked: {outside} is outside this session's workspace."
                 )
-        if st.ledger.permits(name, tool_input):
+        if st.ledger.permits(name, self._workspace_relative(name, tool_input)):
             return pre_decision(True)
         unlockers = self._unlockers(name, tool_input)
         if unlockers:
@@ -154,7 +154,29 @@ class HookLogic:
             )
         else:
             hint = " No available skill unlocks it."
+        allowed = sorted(
+            p for ps in st.ledger.unlocked_by().values() for p in ps if p.startswith(f"{name}(")
+        )
+        if allowed:
+            # Let the model self-correct (e.g. drop an interpreter flag it improvised).
+            hint += (
+                f" Loaded skills permit only these {name} forms (paths relative to the "
+                f"working directory; every piped/chained part must match): {', '.join(allowed)}."
+            )
         return pre_decision(False, f"Tool '{name}' is not permitted for this input.{hint}")
+
+    def _workspace_relative(self, name: str, tool_input: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Skill `allowed-tools` patterns are written relative to the session workspace
+        (e.g. `Bash(python3 .claude/skills/x/scripts/:*)`), but models often use absolute
+        paths. Rewrite `<workspace>/` to `` in Bash commands before the ledger check. Any
+        resulting `..` escape is still rejected by the ledger."""
+        cmd = tool_input.get("command")
+        if name != "Bash" or not isinstance(cmd, str):
+            return tool_input
+        ws = self.state.workspace
+        for prefix in {f"{ws}/", f"{os.path.realpath(ws)}/"}:
+            cmd = cmd.replace(prefix, "")
+        return {**tool_input, "command": cmd}
 
     # -- bypass protection --------------------------------------------------------------
 
