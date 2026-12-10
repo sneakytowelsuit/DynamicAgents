@@ -106,3 +106,17 @@ def test_admin_audit_filters(api: TestClient) -> None:
     bad = api.get("/api/audit?limit=0", headers=a)
     assert bad.status_code == 422 and bad.headers["content-type"].startswith(PJ)
     assert api.get("/api/audit", headers=a).json()[1]["problem"] == {"status": 403}
+
+
+def test_audit_routes_are_mounted_on_the_real_app():
+    """Regression: the router existed but create_app never included it (404 in the E2E).
+    FastAPI keeps included routers as one opaque entry, so probe with a real request:
+    without credentials the route must answer 401, not 404."""
+    from fastapi.testclient import TestClient
+
+    from hollow.server.app import create_app
+
+    client = TestClient(create_app())
+    for path in ("/api/audit", "/api/sessions/s1/audit"):
+        r = client.get(path)
+        assert r.status_code == 401, (path, r.status_code, r.text)

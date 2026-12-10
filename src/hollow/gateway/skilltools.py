@@ -156,7 +156,11 @@ class RunResult:
 
 async def run(tool: SkillTool, args: Mapping[str, Any], workspace: Path) -> RunResult:
     """Run the script in the session workspace: no shell, scrubbed env, timeout, capped output."""
-    cmd = [sys.executable if tool.script.suffix == ".py" else "bash", str(tool.script)]
+    # Resolve against the process cwd BEFORE switching cwd to the workspace; relative paths
+    # would otherwise be resolved twice.
+    workspace = await asyncio.to_thread(workspace.resolve)
+    script = await asyncio.to_thread(tool.script.resolve)
+    cmd = [sys.executable if script.suffix == ".py" else "bash", str(script)]
     cmd += build_argv(tool, args)
     stdin = render(tool.stdin, args).encode() if tool.stdin is not None else None
     proc = await asyncio.create_subprocess_exec(

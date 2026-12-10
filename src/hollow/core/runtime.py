@@ -192,7 +192,9 @@ class HollowRuntime:
     def workspace_for(self, session_id: str) -> Path:
         if not _SAFE_ID.fullmatch(session_id) or ".." in session_id:
             raise ValueError(f"unsafe session id {session_id!r}")
-        return self.config.workspace_root / session_id
+        # Absolute: subprocesses run with cwd=workspace, so relative paths (the default
+        # `.state/sessions`) would otherwise be resolved twice (found in the container E2E).
+        return (self.config.workspace_root / session_id).resolve()
 
     def skills_dir(self, workspace: Path) -> Path:
         """Where visible skills are materialized for a workspace (config.skills_subdir)."""

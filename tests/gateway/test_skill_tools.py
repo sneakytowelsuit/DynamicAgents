@@ -118,3 +118,18 @@ def test_argv_template_drops_missing_optionals():
     assert st.build_argv(t, {"v": "1"}) == ["--v", "1", "pre-1"]
     assert st.build_argv(t, {"v": ["a", "b"], "opt": "o"}) == ["--v", "a\nb", "o", "pre-a\nb"]
     assert sys.executable  # run() uses the interpreter, never a shell
+
+
+async def test_run_with_relative_paths(tmp_path, monkeypatch):
+    """Containers use a RELATIVE workspace root (.state/sessions). Script and cwd must not be
+    resolved twice (regression from the container E2E)."""
+    from hollow.gateway.skilltools import run
+
+    monkeypatch.chdir(tmp_path)
+    ws = Path(".state/sessions/s1")
+    skills = ws / ".claude/skills"
+    shutil.copytree(REPO / "skills/release-notes", skills / "release-notes")
+    tool = discover(skills)["release_notes__format_notes"]
+    assert not tool.script.is_absolute()
+    res = await run(tool, {"version": "2.0.0", "changes": ["feat: add Z"]}, ws)
+    assert "## 2.0.0" in res.output and "- add Z" in res.output, res

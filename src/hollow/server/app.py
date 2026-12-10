@@ -464,6 +464,11 @@ def create_app(
     # --- approvals v2 (docs/approvals-v2.md): re-request, summary review, snooze, standing ---
     install_approvals_v2(app, get_cp=get_cp, me=me, base=base)
 
+    # --- audit log (docs/phase3-gateway-identity.md): owner per session, admins across all ---
+    from hollow.server.audit import audit_router
+
+    app.include_router(audit_router(lambda: get_cp().stores, me, hierarchy, base))
+
     return app
 
 
