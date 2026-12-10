@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from hollow.core import rbac
 from hollow.core.types import (
@@ -86,6 +87,7 @@ async def _decide_skill_update(
     decided = await stores.approvals.decide(
         approval.id, granted=granted, decided_by=principal.subject, note=note
     )
+    await stores.notifications.resolve(approval_id=approval.id, at=time.time())
     source = approval.session_id.removeprefix(SKILL_UPDATE_SESSION_PREFIX)
     if approval.skill is None or approval.skill_digest is None:
         return decided

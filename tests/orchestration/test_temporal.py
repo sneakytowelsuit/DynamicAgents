@@ -170,11 +170,11 @@ async def test_snooze_reminder_fires_once(env: Env):
 
     await env.starter.ensure_lifecycle(a.id, snoozed=Snooze("boss", remind))
     for _ in range(100):  # the activity writes a DURABLE notification (no API process needed)
-        if await env.stores.notifications.list("boss"):
+        if await env.stores.notifications.list("boss", {"boss"}):
             break
         await asyncio.sleep(0.1)
     await asyncio.sleep(1.5)
-    (note,) = await env.stores.notifications.list("boss")  # raised once, row consumed
+    (note,) = await env.stores.notifications.list("boss", {"boss"})  # raised once, row consumed
     assert note.type == "reminder" and note.approval_id == a.id
     # a decision stops the workflow
     handle = env.client.get_workflow_handle(lifecycle_id(a.id))

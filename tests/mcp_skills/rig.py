@@ -75,6 +75,7 @@ def make_source(remote: Remote, stores: Any, **kw: Any) -> McpSkillSource:
         approvals=stores.approvals,
         broker=kw.pop("broker", StaticCredentialBroker()),
         audit=stores.audit,
+        notifications=kw.pop("notifications", stores.notifications),
         **kw,
     )
 

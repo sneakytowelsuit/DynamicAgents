@@ -92,3 +92,20 @@ def test_default_approvers_admin_only():
     a = Approval("x", "s", None, "g", "r", "alice", approvers=eng.default_approvers)
     assert not can_approve(Principal("bob", roles=frozenset({"director"})), a, H)[0]
     assert can_approve(Principal("bob", roles=frozenset({"admin"})), a, H)[0]
+
+
+def test_recipients_of_expands_levels_and_policy_recipients_match():
+    from hollow.core.rbac import policy_recipients, recipients_of
+
+    mgr = Principal("m", roles=frozenset({"manager", "oncall"}))
+    assert recipients_of(mgr, H) == {
+        "m", "role:oncall", "role:manager", "role:senior", "role:user",
+    }  # fmt: skip
+    admin = recipients_of(Principal("a", roles=frozenset({"admin"})), H)
+    assert {"a", "role:admin", "role:manager"} <= admin
+    assert recipients_of(Principal("n"), H) == {"n"}
+    pol = ApproverPolicy(roles=frozenset({"dba", "oncall"}), min_level="manager")
+    assert policy_recipients(pol) == ["role:dba", "role:manager", "role:oncall"]
+    assert policy_recipients(ApproverPolicy()) == []
+    # a manager-level policy reaches directors and admins through expansion
+    assert set(policy_recipients(ApproverPolicy(min_level="manager"))) <= admin

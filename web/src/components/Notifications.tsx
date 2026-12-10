@@ -15,10 +15,25 @@ export function describe(n: Notification) {
     )
   }
   if (n.type === 'skill_update') {
+    const str = (v: unknown) => (typeof v === 'string' && v ? v : null)
+    const source = str(n.data.source)
+    const skill = str(n.data.skill) ?? n.skill ?? 'skill'
+    const summary = str(n.data.summary)
+    const from = str(n.data.from_digest)
+    const to = str(n.data.to_digest)
     return (
       <>
-        <strong>Skill update to review:</strong> <code>{n.skill ?? n.gate ?? 'skill'}</code>
-        {n.summary && <> — {n.summary}</>}
+        <strong>Skill update held for review:</strong>{' '}
+        <code>
+          {source ? `${source}/` : ''}
+          {skill}
+        </code>
+        {summary && <div className="muted small">{summary}</div>}
+        {to && (
+          <div className="muted small">
+            {from ?? 'new'} → {to}
+          </div>
+        )}
       </>
     )
   }

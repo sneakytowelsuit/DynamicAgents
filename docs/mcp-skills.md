@@ -117,6 +117,15 @@ session events, and every resume path (outbox worker, Temporal relay and activit
 
   The role comes from the IdP like any approver role. The requester is the source itself, so
   `allow_self` has nobody to apply to.
+* **Reviewers are notified.** Opening a review adds one `skill_update` notification per role in
+  the reviewers policy (`role:<r>` for each role, plus `role:<min_level>`, which level expansion
+  extends to every higher level; so the default reaches every admin). Dedupe key
+  `review:<approval_id>:<recipient>`; `data = {source, skill, summary, from_digest, to_digest}`
+  (digests shortened to 12 characters). It shows in the bell ("Skill update held for review:
+  source/skill" plus the diff) and links to Approvals. It is resolved when the review is decided or
+  expires: by `ControlPlane.decide`, by `decide_and_enqueue`, and, if the approval was decided some
+  other way, by the source's next reconcile. A holder of two policy roles sees two notifications.
+  Decided reviews stay in the approvals inbox's non-"requested" views for eligible reviewers.
 * Stale-while-review: while a version is held the baseline stays in `list_skills()` and `fetch()`.
   If a first version is held, the skill is simply not offered.
 

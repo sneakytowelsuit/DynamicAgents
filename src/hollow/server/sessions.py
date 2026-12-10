@@ -200,6 +200,7 @@ class ControlPlane:
         summarizer: Summarizer | None = None,
         default_approvers: ApproverPolicy | None = None,
         gate_approvers: Callable[[str], ApproverPolicy | None] | None = None,
+        review_sources: Sequence[str] = (),
     ):
         self.stores = stores
         self.client = client
@@ -210,6 +211,8 @@ class ControlPlane:
         self.summarizer: Summarizer = summarizer or TemplateSummarizer()
         self._default_approvers = default_approvers or ApproverPolicy(min_level="admin")
         self._gate_approvers = gate_approvers
+        # Names of the remote skill sources whose `skill_update` reviews the inbox history shows.
+        self.review_sources = tuple(review_sources)
         self.known: dict[str, Principal] = {}
         self._sum_locks: dict[str, asyncio.Lock] = {}
         # Set by the app lifespan (hollow.orchestration): told about approval lifecycle changes.
@@ -522,13 +525,27 @@ class ControlPlane:
                 for a in await self.stores.approvals.list_for_session(r.id)
                 if state == "all" or a.state.value == state
             ]
+            # Reviews belong to a skill source, not a session owner: show the decided ones to
+            # whoever the reviewers policy lets decide (the inbox filter below keeps `mine`).
+            for src in self.review_sources:
+                for a in await self.stores.approvals.list_for_session(
+                    f"{SKILL_UPDATE_SESSION_PREFIX}{src}"
+                ):
+                    if (state == "all" or a.state.value == state) and rbac.can_approve(
+                        principal, a, self.hierarchy
+                    )[0]:
+                        items.append(a)
         out = []
         for a in items:
             mine = a.requested_by == principal.subject
             if not mine and a.state is ApprovalState.REQUESTED and not self._released(a):
                 continue  # unreviewed summaries never reach approvers
             v = await self._view(a, principal)
-            if v["can_decide"] or mine:
+            if (
+                v["can_decide"]
+                or mine
+                or (a.kind == "skill_update" and a.state is not ApprovalState.REQUESTED)
+            ):
                 out.append(v)
         return out
 
@@ -822,6 +839,11 @@ class ControlPlane:
 
     # -- notifications (approver-scoped) ---------------------------------------------------
 
+    def recipients(self, principal: Principal) -> frozenset[str]:
+        """The notification addresses this caller may see: their subject and `role:<r>` for each
+        (level-expanded) role."""
+        return rbac.recipients_of(principal, self.hierarchy)
+
     async def notification_json(self, n: Notification) -> dict[str, Any]:
         """Wire form. The approval summary is looked up at read time (never stored in the
         notification), so it is only shown while the requester has it released."""
@@ -848,7 +870,9 @@ class ControlPlane:
     async def notifications(
         self, principal: Principal, unread_only: bool = False
     ) -> list[dict[str, Any]]:
-        rows = await self.stores.notifications.list(principal.subject, unread_only=unread_only)
+        rows = await self.stores.notifications.list(
+            principal.subject, self.recipients(principal), unread_only=unread_only
+        )
         return [await self.notification_json(n) for n in rows]
 
     async def mark_notifications_read(
@@ -856,7 +880,9 @@ class ControlPlane:
     ) -> int:
         """Marks the caller's own notifications read (never deletes); other people's ids are
         simply not matched."""
-        return await self.stores.notifications.mark_read(principal.subject, ids, at=time.time())
+        return await self.stores.notifications.mark_read(
+            principal.subject, self.recipients(principal), ids, at=time.time()
+        )
 
     async def clear_notifications(self, principal: Principal) -> int:
         return await self.mark_notifications_read(principal, None)

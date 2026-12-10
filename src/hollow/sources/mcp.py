@@ -35,6 +35,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from hollow.core.rbac import policy_recipients
 from hollow.core.types import (
     SKILL_UPDATE_SESSION_PREFIX,
     ApprovalState,
@@ -48,6 +49,8 @@ from hollow.core.types import (
     CredentialUnavailable,
     IdentityMode,
     McpServerSpec,
+    Notification,
+    NotificationStore,
     Principal,
     RequestContext,
     SkillBundle,
@@ -93,6 +96,7 @@ class McpSkillSource:
         refresh_s: float = 300.0,
         connector: Connector = http_connector,
         audit: AuditLog | None = None,
+        notifications: NotificationStore | None = None,
         clock: Callable[[], float] = time.time,
     ):
         self.name = name
@@ -106,6 +110,7 @@ class McpSkillSource:
         self.refresh_s = refresh_s
         self.connector = connector
         self.audit = audit
+        self.notifications = notifications
         self.clock = clock
         self._session_id = f"{SKILL_UPDATE_SESSION_PREFIX}{name}"
         self._lock = asyncio.Lock()
@@ -333,6 +338,44 @@ class McpSkillSource:
             args_digest=version.digest,  # one open review per version
         )
         await self.versions.record(dataclasses.replace(version, approval_id=approval.id))
+        await self._notify_reviewers(approval.id, version, baseline, summary)
+
+    async def _notify_reviewers(
+        self, approval_id: str, version: SkillVersion, baseline: SkillVersion | None, summary: str
+    ) -> None:
+        """One `skill_update` notification per role address of the reviewers policy (the bell of
+        every holder shows it; resolved with the review). Best effort: the review itself, in the
+        approvals inbox, is the source of truth."""
+        if self.notifications is None:
+            return
+        data = {
+            "source": self.name,
+            "skill": version.skill,
+            "summary": summary,
+            "from_digest": baseline.digest[:12] if baseline else None,
+            "to_digest": version.digest[:12],
+        }
+        try:
+            for recipient in policy_recipients(self.reviewers):
+                await self.notifications.add(
+                    Notification(
+                        id=uuid.uuid4().hex[:16],
+                        recipient=recipient,
+                        type="skill_update",
+                        data=data,
+                        created_at=self.clock(),
+                        dedupe_key=f"review:{approval_id}:{recipient}",
+                        approval_id=approval_id,
+                    )
+                )
+        except Exception:
+            log.exception(
+                "skill source %s: could not notify reviewers of %s", self.name, approval_id
+            )
+
+    async def _resolve_notifications(self, approval_id: str) -> None:
+        if self.notifications is not None:
+            await self.notifications.resolve(approval_id=approval_id, at=self.clock())
 
     async def _reconcile_reviews(self) -> None:
         """Apply decisions the version store has not seen (e.g. the decide hook failed after the
@@ -343,6 +386,8 @@ class McpSkillSource:
             a = await self.approvals.get(v.approval_id)
             if a is None:
                 continue
+            if a.state is not ApprovalState.REQUESTED:
+                await self._resolve_notifications(a.id)  # decided/expired elsewhere
             if a.state is ApprovalState.GRANTED:
                 await self.versions.set_state(
                     self.name, v.skill, v.digest, "approved", decided_by=a.decided_by

@@ -46,6 +46,18 @@ reminder at all. The "waiting for the user" retry hint (`Host._waiting`) is also
   "session X needs you" in the bell, and the hint survives restarts. (Built: if the same tool
   waits again after the earlier notification was resolved, the host adds a new one with a
   `:<epoch-ms>` suffix on the dedupe key, since the plain key is taken for good.)
+* **Role recipients** (built after the first cut). `Notification.recipient` is a subject or
+  `role:<name>`. A principal's recipient set is `{subject} | {"role:" + r for r in
+  hierarchy.expand(roles)}` (`core/rbac.recipients_of`), so `role:admin` reaches every admin and
+  `role:manager` every manager and above. The `NotificationStore` contract takes the viewer and
+  that set: `list(viewer, recipients, ...)`, `mark_read(viewer, recipients, ids, at=)`,
+  `subscribe(recipients)`. **Read state is per viewer** for every notification, kept in
+  `notification_reads (notification_id, subject, read_at)` (migration `0008`, which backfills
+  from the old `read_at` column; the column is no longer written or read), and `read_at` in a
+  returned Notification is this viewer's. Marking read never affects another viewer, a non-member
+  of the recipient never sees or marks the row, and a role notification is pushed to every live
+  subscriber whose set contains it. `resolve(approval_id=...)` is global. The first user is
+  `skill_update` (section 2): opening a review notifies each role of its reviewers policy.
 * Web: the bell subscribes to the stream, shows unread notifications, marks them read, and
   deep-links to the approval or session.
 

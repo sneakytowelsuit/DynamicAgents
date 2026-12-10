@@ -153,9 +153,11 @@ def install_approvals_v2(
         clients de-duplicate by id. A resolution is pushed as the same event with
         `resolved_at` set and no `id:` line; clients remove it."""
         cp = get_cp()
-        sub = cp.stores.notifications.subscribe(p.subject)
+        sub = cp.stores.notifications.subscribe(cp.recipients(p))
         await sub.start()
-        backlog = list(await cp.stores.notifications.list(p.subject, include_resolved=True))
+        backlog = list(
+            await cp.stores.notifications.list(p.subject, cp.recipients(p), include_resolved=True)
+        )
         if last_event_id:
             ids = [n.id for n in backlog]
             if last_event_id in ids:

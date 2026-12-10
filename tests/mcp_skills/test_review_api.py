@@ -4,6 +4,7 @@ and deciding resumes no session (docs/wave4.md section 2)."""
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from collections.abc import Iterator
@@ -207,3 +208,76 @@ def test_per_source_reviewer_role_replaces_admin(live_role: Live) -> None:
         rev.post(f"/api/approvals/{card['id']}/decision", json={"granted": True}).status_code == 200
     )
     assert "text-stats" in skills(rev)
+
+
+# ---------------------------------------------------------------- reviewer notifications
+
+
+def notes(c: httpx.Client, unread: bool = False) -> list[dict]:
+    r = c.get("/api/notifications" + ("?unread=1" if unread else ""))
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_admins_are_notified_of_a_held_update_per_viewer_and_it_resolves(live: Live) -> None:
+    alice, dave = live.client("alice", "admin"), live.client("dave", "admin")
+    bob, mgr = live.client("bob"), live.client("mgr", "manager")
+    skills(alice)  # first refresh holds text-stats and opens the review
+    (card,) = inbox(alice)
+    (na,) = notes(alice)
+    assert na["type"] == "skill_update" and na["approval_id"] == card["id"]
+    assert na["data"]["source"] == "mcp:skills" and na["data"]["skill"] == "text-stats"
+    assert "adds script scripts/word_stats.py" in na["data"]["summary"]
+    assert na["data"]["to_digest"] == card["skill_digest"][:12]
+    assert na["data"]["from_digest"] is None
+    assert [n["id"] for n in notes(dave)] == [na["id"]]  # every admin
+    assert notes(bob) == [] and notes(mgr) == []  # isolation: not a reviewer
+    # polling again never duplicates (dedupe key review:<approval>:role:admin)
+    live.tick()
+    skills(alice)
+    assert len(notes(alice)) == 1
+    # read is per viewer
+    assert alice.post("/api/notifications/read", json={"ids": [na["id"]]}).json() == {"read": 1}
+    assert notes(alice, unread=True) == [] and len(notes(dave, unread=True)) == 1
+    assert bob.post("/api/notifications/read", json={"ids": [na["id"]]}).json() == {"read": 0}
+    # deciding resolves it for all admins
+    r = dave.post(f"/api/approvals/{card['id']}/decision", json={"granted": True})
+    assert r.status_code == 200
+    assert notes(alice) == [] and notes(dave) == []
+
+
+def test_review_notification_goes_to_the_configured_reviewer_role_only(live_role: Live) -> None:
+    admin, rev = live_role.client("root", "admin"), live_role.client("carol", "skill-reviewer")
+    skills(admin)
+    assert notes(admin) == []
+    (n,) = notes(rev)
+    assert n["type"] == "skill_update"
+
+
+def test_admin_stream_receives_the_review_notification(live: Live) -> None:
+    admin, bob = live.client("root", "admin"), live.client("bob")
+    threading.Timer(0.3, lambda: skills(admin)).start()
+    frames = []
+    with admin.stream("GET", "/api/notifications/stream", timeout=8.0) as r:
+        assert r.status_code == 200
+        for line in r.iter_lines():
+            if line.startswith("data: "):
+                frames.append(json.loads(line[6:]))
+                break
+    assert frames[0]["type"] == "skill_update" and frames[0]["data"]["skill"] == "text-stats"
+    assert notes(bob) == []
+
+
+def test_decided_reviews_stay_in_the_reviewers_history(live: Live) -> None:
+    admin, user = live.client("root", "admin"), live.client("alice")
+    mgr = live.client("m", "manager")
+    skills(admin)
+    (card,) = inbox(admin)
+    admin.post(f"/api/approvals/{card['id']}/decision", json={"granted": True})
+    assert inbox(admin) == []  # no longer pending
+    for state in ("granted", "all"):
+        (done,) = admin.get(f"/api/approvals?state={state}").json()
+        assert done["id"] == card["id"] and done["state"] == "granted"
+    assert admin.get("/api/approvals?state=rejected").json() == []
+    for other in (user, mgr):  # only eligible reviewers see the history
+        assert other.get("/api/approvals?state=granted").json() == []
