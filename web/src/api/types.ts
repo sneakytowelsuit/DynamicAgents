@@ -93,7 +93,6 @@ export interface Approval {
   /** per-tool gating: the tool the approval is for, and what a grant covers (never the args) */
   tool?: string | null
   scope?: 'call' | 'tool' | null
-  kind?: 'gate' | 'skill_update'
   requested_by: string
   requested_by_name?: string | null
   approvers?: ApproverPolicy
