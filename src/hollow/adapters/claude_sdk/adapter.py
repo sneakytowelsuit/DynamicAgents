@@ -35,6 +35,7 @@ from hollow.adapters.claude_sdk.session import SessionState
 from hollow.adapters.claude_sdk.transcripts import ClaudeTranscriptBridge
 from hollow.core.gates import GateEngine
 from hollow.core.ledger import SessionLedger
+from hollow.core.runtime import halted_data
 from hollow.core.types import (
     CapabilityLedger,
     HollowEvent,
@@ -278,7 +279,7 @@ class ClaudeSDKAdapter:
             return HollowEvent(type_, req.session_id, req.request_id, data)
 
         if plan.halted:
-            yield ev("halted", reasons=list(plan.halt_reasons))
+            yield ev("halted", **halted_data(plan.halt_reasons, plan.decisions))
             yield ev("done", halted=True)
             return
 

@@ -1,7 +1,8 @@
 """Example gate predicates, wired by hollow.yaml (`gate_modules: [gates.example]`).
 
 Predicates get a GateContext and may return a bool (False -> the gate's `message`) or a
-GateResult with a specific reason. Sync or async.
+GateResult with a specific reason. Sync or async. `GateResult.deny(..., problem_type=...,
+extensions={...})` customises the RFC 9457 problem a failure produces (see network_available).
 """
 
 from __future__ import annotations
@@ -18,11 +19,19 @@ from hollow.core.types import ApproverPolicy, GateContext, GateResult
 def network_available(ctx: GateContext) -> GateResult:
     """Cheap TCP connect to a public resolver; `policy.attributes['offline']` forces failure."""
     if ctx.request.policy.attributes.get("offline"):
-        return GateResult.deny("Network is disabled for this request (policy attribute offline).")
+        return GateResult.deny(
+            "Network is disabled for this request (policy attribute offline).",
+            problem_type="network-unavailable",  # resolved against problems.base_uri
+            extensions={"retry_after_s": 60, "retryable": True, "reason_code": "offline_policy"},
+        )
     try:
         socket.create_connection(("1.1.1.1", 53), timeout=2).close()
     except OSError as e:
-        return GateResult.deny(f"Cannot reach the network ({e.__class__.__name__}: {e}).")
+        return GateResult.deny(
+            f"Cannot reach the network ({e.__class__.__name__}: {e}).",
+            problem_type="network-unavailable",
+            extensions={"retry_after_s": 60, "retryable": True, "reason_code": "unreachable"},
+        )
     return GateResult.allow()
 
 

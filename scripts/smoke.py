@@ -27,7 +27,8 @@ async def main() -> None:
     import_gate_modules(cfg)
     approvals = InMemoryApprovalStore()
     engine = GateEngine(
-        default_registry, approvals, default_approvers=cfg.rbac.default_approvers.to_policy()
+        default_registry, approvals, default_approvers=cfg.rbac.default_approvers.to_policy(),
+        base_uri=cfg.problems.base_uri,
     )
     adapter = ClaudeSDKAdapter.from_config(cfg, engine, model="claude-haiku-5-5", max_turns=6)
     rt = HollowRuntime(cfg, [LocalSkillSource(ROOT / "skills")], engine, None, adapter.factory)

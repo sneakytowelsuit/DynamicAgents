@@ -11,8 +11,10 @@ import inspect
 import logging
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from fnmatch import fnmatchcase
 
+from hollow.core.problems import DEFAULT_BASE_URI, gate_problem
 from hollow.core.types import (
     Approval,
     ApprovalState,
@@ -112,6 +114,7 @@ class GateEngine:
         timeout_s: float = 10.0,
         default_approvers: ApproverPolicy | None = None,
         approval_ttl_s: float = 7 * 24 * 3600.0,
+        base_uri: str = DEFAULT_BASE_URI,
     ):
         self.registry = registry or default_registry
         self.approvals = approvals
@@ -119,6 +122,7 @@ class GateEngine:
         # Used for ASK gates that don't declare `approvers`. Fail-safe default: admins only.
         self.default_approvers = default_approvers or ApproverPolicy(min_level="admin")
         self.approval_ttl_s = approval_ttl_s
+        self.base_uri = base_uri  # RFC 9457 problem type base (config: problems.base_uri)
 
     async def preconditions(self, ctx: RequestContext, names: Sequence[str]) -> Decision:
         return await self._decide(Stage.PRECONDITION, ctx, None, names, override=None)
@@ -126,7 +130,11 @@ class GateEngine:
     async def evaluate(self, stage: Stage, ctx: RequestContext, skill: SkillManifest) -> Decision:
         policy = check_policy(ctx.policy, skill.name)
         if policy.verdict is not Verdict.ALLOW:
-            outcome = GateOutcome(POLICY_GATE, policy, OnDeny.DENY)
+            outcome = self._with_problem(
+                GateOutcome(POLICY_GATE, policy, OnDeny.DENY),
+                GateContext(stage, ctx, skill),
+                category="policy",
+            )
             return _aggregate(stage, skill.name, [outcome])
         return await self._decide(stage, ctx, skill, skill.requires, override=skill.on_deny)
 
@@ -146,17 +154,50 @@ class GateEngine:
         spec = self.registry.get(name)
         if spec is None:
             reason = f"gate '{name}' is not registered (failing closed)"
-            return GateOutcome(name, GateResult.deny(reason), _no_ask(override))
+            out = GateOutcome(name, GateResult.deny(reason), _no_ask(override))
+            return self._with_problem(out, gctx, category="error")
         mode = override or spec.on_deny
-        result, errored = await self._call(spec, gctx)
-        if errored:
+        result, failure = await self._call(spec, gctx)
+        if failure:
             mode = _no_ask(mode)  # a broken gate must not be bypassable by approval
         elif result.verdict is Verdict.DENY and mode is OnDeny.ASK:
             result = await self._ask(spec, gctx, result)
-        return GateOutcome(name, result, mode)
+        return self._with_problem(
+            GateOutcome(name, result, mode),
+            gctx,
+            category=failure,
+            approvers=(spec.approvers or self.default_approvers)
+            if result.verdict is Verdict.PENDING
+            else None,
+        )
 
-    async def _call(self, spec: GateSpec, gctx: GateContext) -> tuple[GateResult, bool]:
-        """Run the predicate. Returns (result, errored). Never raises.
+    def _with_problem(
+        self,
+        outcome: GateOutcome,
+        gctx: GateContext,
+        *,
+        category: str | None = None,
+        approvers: ApproverPolicy | None = None,
+    ) -> GateOutcome:
+        """Attach the RFC 9457 problem to a non-ALLOW outcome."""
+        if outcome.result.verdict is Verdict.ALLOW:
+            return outcome
+        req = gctx.request
+        problem = gate_problem(
+            outcome,
+            stage=gctx.stage,
+            skill=gctx.skill.name if gctx.skill else None,
+            base_uri=self.base_uri,
+            session_id=req.session_id,
+            request_id=req.request_id,
+            approvers=approvers,
+            category=category,
+        )
+        return replace(outcome, problem=problem)
+
+    async def _call(self, spec: GateSpec, gctx: GateContext) -> tuple[GateResult, str | None]:
+        """Run the predicate. Returns (result, failure) where failure is None, "error" or
+        "timeout" (the predicate itself failed; fail closed). Never raises.
 
         Async predicates run on the loop; sync ones in a worker thread (so they can't block
         other sessions) and must therefore be thread-safe. The timeout applies to both, but a
@@ -171,20 +212,22 @@ class GateEngine:
                 if inspect.isawaitable(raw):
                     raw = await raw
         except TimeoutError:
-            return GateResult.deny(f"gate '{spec.name}' timed out after {self.timeout_s}s"), True
+            return GateResult.deny(
+                f"gate '{spec.name}' timed out after {self.timeout_s}s"
+            ), "timeout"
         except Exception as e:
             log.exception("gate %s raised", spec.name)
-            return GateResult.deny(f"gate '{spec.name}' errored: {type(e).__name__}: {e}"), True
+            return GateResult.deny(f"gate '{spec.name}' errored: {type(e).__name__}: {e}"), "error"
         if isinstance(raw, GateResult):
             if raw.verdict is Verdict.DENY and not raw.reason:
-                return GateResult.deny(spec.message or f"gate '{spec.name}' denied"), False
-            return raw, False
+                return GateResult.deny(spec.message or f"gate '{spec.name}' denied"), None
+            return raw, None
         if isinstance(raw, bool):
             if raw:
-                return GateResult.allow(), False
-            return GateResult.deny(spec.message or f"gate '{spec.name}' denied"), False
+                return GateResult.allow(), None
+            return GateResult.deny(spec.message or f"gate '{spec.name}' denied"), None
         bad = f"gate '{spec.name}' returned {type(raw).__name__}, expected bool or GateResult"
-        return GateResult.deny(bad), True
+        return GateResult.deny(bad), "error"
 
     async def _ask(self, spec: GateSpec, gctx: GateContext, failed: GateResult) -> GateResult:
         store = self.approvals or gctx.request.approvals

@@ -88,6 +88,9 @@ def test_busy_is_409_and_sse_mode(env):
         raw, h = signed(body("s1", "r2", "again"))
         r = c.post("/invocations", content=raw, headers=h)
         assert r.status_code == 409 and r.headers["x-amzn-ErrorType"] == "Busy"
+        assert r.headers["content-type"].startswith("application/problem+json")
+        assert r.json()["type"].endswith("session-busy") and r.json()["retryable"] is True
+        assert r.headers["retry-after"] == str(r.json()["retry_after_s"])
         c.portal.call(asyncio.sleep, 0)  # same loop as the app
         c.portal.call(lambda: adapter.release.set())
         time.sleep(0.2)
@@ -128,3 +131,28 @@ async def test_http_client_signs_retries_and_maps_busy(env):
     bad = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(403)))
     with pytest.raises(RuntimeError, match="403"):
         await HttpRuntimeClient("http://rt", SECRET, client=bad).invoke(req)
+
+
+def test_runtime_errors_are_problem_json(env):
+    host, _ = env.host()
+    c = TestClient(create_runtime_app(host, SECRET))
+    pj = "application/problem+json"
+    r = c.post("/invocations", content=b"{}")
+    assert r.status_code == 401 and r.headers["content-type"].startswith(pj)
+    assert r.json()["type"].endswith("unauthorized")
+    assert r.json()["instance"].startswith("urn:uuid:")
+    raw, h = signed(body(None))  # no session id anywhere
+    r = c.post("/invocations", content=raw, headers=h)
+    assert r.status_code == 400 and r.headers["content-type"].startswith(pj)
+    assert r.json()["type"].endswith("bad-request") and "session id" in r.json()["detail"]
+    raw = b"not json"
+    ts = str(int(time.time()))
+    h = {TS_HEADER: ts, SIG_HEADER: sign(SECRET, ts, raw)}
+    r = c.post("/invocations", content=raw, headers=h)
+    assert r.status_code == 400 and r.json()["detail"].startswith("invalid JSON")
+    c.post("/invocations", content=signed(body("s9"))[0], headers=signed(body("s9"))[1])
+    eve = InvokeRequest(InvokeKind.MESSAGE, "s9", "r9", Principal("eve"), prompt="x")
+    raw, h = signed(request_to_json(eve))
+    r = c.post("/invocations", content=raw, headers=h)
+    assert r.status_code == 403 and r.headers["content-type"].startswith(pj)
+    assert r.headers["x-amzn-ErrorType"] == "NotOwner" and r.json()["type"].endswith("forbidden")

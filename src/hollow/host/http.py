@@ -31,12 +31,14 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse
 
+from hollow.core import problems as P
 from hollow.host.clients import ALT_SESSION_HEADER, SESSION_HEADER, SIG_HEADER, TS_HEADER, sign
-from hollow.host.errors import HostError
+from hollow.host.errors import BadRequest
 from hollow.host.host import AgentHost
+from hollow.host.problem_http import ProblemError, install_problem_handlers
 from hollow.host.wire import request_from_json
 
 log = logging.getLogger(__name__)
@@ -44,8 +46,11 @@ MAX_SKEW_S = 300
 
 
 def create_runtime_app(host: AgentHost, secret: str | None) -> FastAPI:
-    """`secret=None` disables auth (tests / local only)."""
+    """`secret=None` disables auth (tests / local only). Every error is
+    `application/problem+json` (RFC 9457); HostErrors map via their `http_status`."""
     app = FastAPI(title="hollow-runtime")
+    base_uri = getattr(getattr(host, "config", None), "problems", None)
+    install_problem_handlers(app, base_uri.base_uri if base_uri else P.DEFAULT_BASE_URI)
     state = {"status": "Healthy", "changed": int(time.time())}
 
     @app.get("/ping")
@@ -66,30 +71,27 @@ def create_runtime_app(host: AgentHost, secret: str | None) -> FastAPI:
             except ValueError:
                 fresh = False
             if not (fresh and hmac.compare_digest(sig, sign(secret, ts, raw))):
-                raise HTTPException(401, "bad or missing signature")
+                raise ProblemError(P.unauthorized("bad or missing signature", base_uri=_base(app)))
         try:
             body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ValueError("body must be an object")
         except ValueError as e:
-            raise HTTPException(400, f"invalid JSON: {e}") from None
+            raise BadRequest(f"invalid JSON: {e}") from None
         header_sid = request.headers.get(SESSION_HEADER) or request.headers.get(ALT_SESSION_HEADER)
-        try:
-            req = request_from_json(body, session_id=header_sid)
-            if "text/event-stream" in request.headers.get("accept", ""):
-                turn_stream = host.invoke_stream(req)
-                first = await anext(turn_stream, None)  # checks + lease run before streaming
-                return StreamingResponse(_sse(first, turn_stream), media_type="text/event-stream")
-            await host.submit(req)
-        except HostError as e:
-            return JSONResponse(
-                {"detail": str(e)},
-                status_code=e.http_status,
-                headers={"x-amzn-ErrorType": type(e).__name__},
-            )
+        req = request_from_json(body, session_id=header_sid)
+        if "text/event-stream" in request.headers.get("accept", ""):
+            turn_stream = host.invoke_stream(req)
+            first = await anext(turn_stream, None)  # checks + lease run before streaming
+            return StreamingResponse(_sse(first, turn_stream), media_type="text/event-stream")
+        await host.submit(req)
         return {"status": "accepted", "session_id": req.session_id, "request_id": req.request_id}
 
     return app
+
+
+def _base(app: FastAPI) -> str:
+    return getattr(app.state, "problem_base_uri", None) or P.DEFAULT_BASE_URI
 
 
 async def _sse(first: Any, rest: AsyncIterator[Any]) -> AsyncIterator[str]:

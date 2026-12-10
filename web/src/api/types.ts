@@ -109,10 +109,57 @@ export interface Api {
   ): Promise<void>
 }
 
+/** RFC 9457 Problem Details: standard members plus top-level extension members. */
+export interface Problem {
+  type: string
+  title?: string
+  status?: number
+  detail?: string
+  instance?: string
+  // gate problems (hollow extension members)
+  category?: string
+  gate?: string
+  skill?: string
+  stage?: string
+  retryable?: boolean
+  approval_id?: string
+  approvers?: ApproverPolicy
+  problems?: Problem[]
+  errors?: { loc: string; msg: string; type?: string }[]
+  [extension: string]: unknown
+}
+
+export const PROBLEM_MEDIA_TYPE = 'application/problem+json'
+
 export class ApiError extends Error {
   status: number
   constructor(status: number, message: string) {
     super(message)
     this.status = status
   }
+}
+
+/** An HTTP error whose body was application/problem+json. */
+export class ProblemError extends ApiError {
+  problem: Problem
+  constructor(problem: Problem, status: number) {
+    super(status, problem.detail || problem.title || `HTTP ${status}`)
+    this.problem = problem
+  }
+}
+
+/** Title + detail for a toast or inline error, from a ProblemError or any other error. */
+export function describeError(e: unknown, fallback: string): { title: string; detail?: string } {
+  if (e instanceof ProblemError) {
+    const { title, detail } = e.problem
+    return { title: title || fallback, detail: detail && detail !== title ? detail : undefined }
+  }
+  return { title: e instanceof Error ? e.message : fallback }
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+
+/** Narrow unknown event data to a Problem (must at least carry a string `type`). */
+export function asProblem(v: unknown): Problem | undefined {
+  return isObj(v) && typeof v.type === 'string' ? (v as Problem) : undefined
 }

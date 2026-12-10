@@ -20,16 +20,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from hollow.core import problems as P
 from hollow.core.config import HollowConfig, import_gate_modules, load_config
 from hollow.core.gates import GateRegistry, default_registry
 from hollow.core.rbac import ApprovalForbidden
 from hollow.core.types import OnDeny, Policy, Principal, RuntimeClient, SkillSource
 from hollow.host import AgentHost, HttpRuntimeClient, LocalRuntimeClient
+from hollow.host.problem_http import (
+    ProblemError,
+    busy_headers,
+    describe,
+    install_problem_handlers,
+)
 from hollow.host.stores import Stores, open_stores
 from hollow.server.auth import Authenticator, AuthSettings
 from hollow.server.sessions import (
@@ -38,6 +45,8 @@ from hollow.server.sessions import (
     InvalidId,
     NotFound,
     OutboxWorker,
+    SessionBusy,
+    approval_json,
     envelope,
     public,
 )
@@ -110,6 +119,7 @@ def create_app(
     if cfg is None:
         cfg = load_config(cfg_path)
     hierarchy = cfg.rbac.hierarchy()
+    base = cfg.problems.base_uri
     auth = authenticator or Authenticator(AuthSettings.from_env(), hierarchy)
 
     def make_catalog(h: AgentHost | None) -> Catalog:
@@ -189,6 +199,7 @@ def create_app(
 
     app = FastAPI(title="hollow", lifespan=lifespan)
     app.state.authenticator = auth
+    install_problem_handlers(app, base)
     app.state.holder = holder
     origins = cors_origins or os.environ.get("HOLLOW_CORS_ORIGINS", "http://localhost:5173").split(
         ","
@@ -212,11 +223,20 @@ def create_app(
         try:
             return await get_cp().get_owned(session_id, p)
         except NotFound:
-            raise HTTPException(404, "session not found") from None
+            raise ProblemError(P.not_found("session not found", base_uri=base)) from None
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/api/problems/{slug}")
+    async def problem_docs(slug: str) -> dict[str, Any]:
+        """Documentation for a problem type (unauthenticated: the type URI may point here)."""
+        reg = holder["catalog"].registry if "catalog" in holder else default_registry
+        doc = describe(slug, reg)
+        if doc is None:
+            raise ProblemError(P.not_found(f"unknown problem type '{slug}'", base_uri=base))
+        return doc
 
     @app.get("/api/me")
     async def get_me(p: Me) -> dict[str, Any]:
@@ -255,9 +275,13 @@ def create_app(
         try:
             rec = await get_cp().create(p, body.title if body else None, body.id if body else None)
         except InvalidId as e:
-            raise HTTPException(422, str(e)) from None
+            raise ProblemError(
+                P.validation(
+                    str(e), [{"loc": "body.id", "msg": str(e), "type": "pattern"}], base_uri=base
+                )
+            ) from None
         except Conflict as e:
-            raise HTTPException(409, str(e)) from None
+            raise ProblemError(P.conflict(str(e), base_uri=base)) from None
         return public(rec)
 
     @app.get("/api/sessions")
@@ -283,8 +307,11 @@ def create_app(
         )
         try:
             rid = await get_cp().start_turn(rec, p, body.prompt, policy, bearer_token(request))
+        except SessionBusy as e:
+            prob = P.busy(str(e), base_uri=base)
+            raise ProblemError(prob, busy_headers(prob)) from None
         except Conflict as e:
-            raise HTTPException(409, str(e)) from None
+            raise ProblemError(P.conflict(str(e), base_uri=base)) from None
         return {"request_id": rid}
 
     @app.get("/api/sessions/{session_id}/events")
@@ -353,11 +380,15 @@ def create_app(
         try:
             return await get_cp().decide(p, approval_id, body.granted, body.note)
         except NotFound:
-            raise HTTPException(404, "approval not found") from None
+            raise ProblemError(P.not_found("approval not found", base_uri=base)) from None
         except ApprovalForbidden as e:
-            raise HTTPException(403, str(e)) from None
+            ext: dict[str, Any] = {"approval_id": approval_id}
+            a = await get_cp().stores.approvals.get(approval_id)
+            if a is not None:
+                ext["approvers"] = approval_json(a)["approvers"]
+            raise ProblemError(P.forbidden(str(e), base_uri=base, **ext)) from None
         except Conflict as e:
-            raise HTTPException(409, str(e)) from None
+            raise ProblemError(P.conflict(str(e), base_uri=base, approval_id=approval_id)) from None
 
     return app
 

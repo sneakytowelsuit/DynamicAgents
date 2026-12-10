@@ -48,6 +48,10 @@ class Conflict(Exception):
     pass
 
 
+class SessionBusy(Conflict):
+    """A turn is already running in the session (retryable)."""
+
+
 class InvalidId(ValueError):
     pass
 
@@ -165,7 +169,7 @@ class ControlPlane:
         try:
             await self.client.invoke(req)
         except Busy as e:
-            raise Conflict("a turn is already running in this session") from e
+            raise SessionBusy("a turn is already running in this session") from e
         return rid
 
     # -- approvals -----------------------------------------------------------------------

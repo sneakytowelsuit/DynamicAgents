@@ -1,6 +1,9 @@
 import { runStream } from './sse'
 import {
   ApiError,
+  ProblemError,
+  PROBLEM_MEDIA_TYPE,
+  asProblem,
   type Api,
   type Approval,
   type ApprovalState,
@@ -17,15 +20,21 @@ export interface TokenSource {
   renew: () => Promise<string | null>
 }
 
-async function errorMessage(res: Response): Promise<string> {
+/** Parse an error response: a typed ProblemError for application/problem+json, otherwise an
+ * ApiError with the best message we can find (legacy `{detail}` bodies, status text). */
+async function toError(res: Response): Promise<ApiError> {
+  const isProblem = (res.headers.get('content-type') ?? '').includes(PROBLEM_MEDIA_TYPE)
   try {
-    const body = (await res.json()) as { detail?: unknown }
-    if (typeof body.detail === 'string') return body.detail
-    if (body.detail !== undefined) return JSON.stringify(body.detail)
+    const body: unknown = await res.json()
+    const problem = asProblem(body)
+    if (isProblem && problem) return new ProblemError({ ...problem, status: problem.status ?? res.status }, res.status)
+    const detail = (body as { detail?: unknown } | null)?.detail
+    if (typeof detail === 'string') return new ApiError(res.status, detail)
+    if (detail !== undefined) return new ApiError(res.status, JSON.stringify(detail))
   } catch {
     /* not json */
   }
-  return res.statusText || `HTTP ${res.status}`
+  return new ApiError(res.status, res.statusText || `HTTP ${res.status}`)
 }
 
 export class HttpApi implements Api {
@@ -41,7 +50,7 @@ export class HttpApi implements Api {
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
     const attempt = async (token: string | null) => {
-      const headers: Record<string, string> = { Accept: 'application/json' }
+      const headers: Record<string, string> = { Accept: `application/json, ${PROBLEM_MEDIA_TYPE}` }
       if (token) headers.Authorization = `Bearer ${token}`
       if (body !== undefined) headers['Content-Type'] = 'application/json'
       return this.fetchImpl(this.base + path, {
@@ -55,7 +64,7 @@ export class HttpApi implements Api {
       // token expired: renew then retry exactly once
       res = await attempt(await this.tokens.renew())
     }
-    if (!res.ok) throw new ApiError(res.status, await errorMessage(res))
+    if (!res.ok) throw await toError(res)
     return (await res.json()) as T
   }
 

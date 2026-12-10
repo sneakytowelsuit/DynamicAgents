@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useReducer, useRef, useState, type FormEvent } from 'react'
-import { ApiError, type Api, type PolicyInput, type StreamStatus } from '../api/types'
+import { ApiError, ProblemError, type Api, type PolicyInput, type StreamStatus } from '../api/types'
 import { chatReducer, initialChatState } from '../state/reducer'
 import { ChatRow } from './Cards'
-import { useToast } from './Toasts'
+import { toastError, useToast } from './Toasts'
 
 function parseList(s: string): string[] | undefined {
   const l = s.split(',').map((x) => x.trim()).filter(Boolean)
@@ -81,8 +81,8 @@ export function ChatView({ api, sessionId }: { api: Api; sessionId: string }) {
         dispatch({ type: 'sent', requestId: request_id, prompt: text })
         setPrompt('')
       } catch (err) {
-        if (err instanceof ApiError && err.status === 409) toast('A turn is already running in this session.', 'error')
-        else toast(err instanceof Error ? err.message : 'Send failed', 'error')
+        if (err instanceof ApiError && err.status === 409 && !(err instanceof ProblemError)) toast('A turn is already running in this session.', 'error')
+        else toastError(toast, err, 'Send failed')
       } finally {
         setSending(false)
       }

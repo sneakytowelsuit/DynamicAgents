@@ -170,7 +170,7 @@ class HollowRuntime:
                 if o.result.verdict is Verdict.PENDING:
                     yield _approval_event(ev, d, o)
         if plan.halted:
-            yield ev("halted", reasons=list(plan.halt_reasons))
+            yield ev("halted", **halted_data(plan.halt_reasons, plan.decisions))
             yield ev("done", halted=True)
             return
 
@@ -210,6 +210,30 @@ def _hidden_note(name: str, d: Decision) -> str:
 
 
 def decision_summary(d: Decision) -> dict[str, Any]:
+    """The `gate` event payload. `problem` (RFC 9457, see Decision.problem) is absent when
+    allowed; each outcome carries its own `problem` when it failed."""
+    out = _decision_fields(d)
+    prob = d.problem()
+    if prob is not None:
+        out["problem"] = prob.to_dict()
+    return out
+
+
+def halted_data(
+    reasons: Sequence[str], decisions: Sequence[Decision], **extra: Any
+) -> dict[str, Any]:
+    """The `halted` event payload: `reasons` (kept) + `problems` (every failed gate problem
+    of the halting decisions, most urgent first)."""
+    probs = []
+    for d in decisions:
+        if d.halt or (d.stage is Stage.PRECONDITION and not d.allowed):
+            p = d.problem()
+            if p is not None:
+                probs.append(p.to_dict())
+    return {"reasons": list(reasons), "problems": probs, **extra}
+
+
+def _decision_fields(d: Decision) -> dict[str, Any]:
     return {
         "stage": d.stage.value,
         "skill": d.skill,
@@ -223,6 +247,7 @@ def decision_summary(d: Decision) -> dict[str, Any]:
                 "reason": o.result.reason,
                 "on_deny": o.on_deny.value,
                 "approval_id": o.result.approval_id,
+                **({"problem": o.problem.to_dict()} if o.problem else {}),
             }
             for o in d.outcomes
         ],
@@ -250,4 +275,5 @@ def _approval_event(ev: Callable[..., HollowEvent], d: Decision, o: GateOutcome)
         skill=d.skill,
         gate=o.gate,
         reason=o.result.reason,
+        **({"problem": o.problem.to_dict()} if o.problem else {}),
     )

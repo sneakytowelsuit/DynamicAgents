@@ -37,6 +37,7 @@ def decision(verdict, *, halt=False, reason="nope", approval_id=None, skill="s")
 
 class FakeEngine:
     def __init__(self, decisions=None, pre=None):
+        self.base_uri = "urn:hollow:problem:"
         self.decisions = decisions or {}
         self.pre = pre
         self.calls = []

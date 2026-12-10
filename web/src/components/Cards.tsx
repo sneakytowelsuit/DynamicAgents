@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react'
+import type { Problem } from '../api/types'
 import type { ChatItem } from '../state/reducer'
 
 function Card({ tone, title, children }: { tone: string; title: ReactNode; children?: ReactNode }) {
@@ -13,6 +14,48 @@ function Card({ tone, title, children }: { tone: string; title: ReactNode; child
 function Reasons({ reasons }: { reasons: string[] }) {
   if (!reasons.length) return null
   return <ul className="reasons">{reasons.map((r, i) => <li key={i}>{r}</li>)}</ul>
+}
+
+/** An RFC 9457 problem: title + detail up front, gate/skill/stage chips, an approvers hint for
+ * approval-required, and the raw JSON behind a disclosure. */
+export function ProblemBlock({ problem, hidden = [] }: { problem: Problem; hidden?: string[] }) {
+  const ap = problem.approvers
+  const approvers = ap
+    ? [
+        ap.roles?.length ? `role ${ap.roles.join(' / ')}` : null,
+        ap.min_level ? `level ${ap.min_level}+` : null,
+      ]
+        .filter(Boolean)
+        .join(' or ')
+    : ''
+  const chips = (
+    [
+      ['gate', problem.gate],
+      ['skill', problem.skill],
+      ['stage', problem.stage],
+    ] as [string, string | undefined][]
+  ).filter((c): c is [string, string] => !!c[1] && !hidden.includes(c[0]))
+  return (
+    <div className="problem">
+      <p>
+        <strong>{problem.title ?? problem.type}</strong>
+        {problem.detail && <>: {problem.detail}</>}
+      </p>
+      {chips.length > 0 && (
+        <p className="muted small">
+          {chips.map(([k, v], i) => <span key={k}>{i > 0 && ' · '}{k} <code>{v}</code></span>)}
+          {problem.retryable === true && <> · retryable</>}
+        </p>
+      )}
+      {problem.type.endsWith('approval-required') && approvers && (
+        <p className="muted small">Can be approved by: {approvers}{ap?.allow_self ? ' (requester allowed)' : ''}</p>
+      )}
+      <details className="problem-raw">
+        <summary>Details</summary>
+        <pre>{JSON.stringify(problem, null, 2)}</pre>
+      </details>
+    </div>
+  )
 }
 
 function ToolRow({ item }: { item: Extract<ChatItem, { kind: 'tool' }> }) {
@@ -54,7 +97,7 @@ export function ChatRow({ item }: { item: ChatItem }) {
             {g.halt && <span className="badge bad">halt</span>}
           </>
         }>
-          <Reasons reasons={g.reasons} />
+          {g.problem ? <ProblemBlock problem={g.problem} hidden={['skill', 'stage']} /> : <Reasons reasons={g.reasons} />}
           {g.outcomes.length > 0 && (
             <ul className="outcomes">
               {g.outcomes.map((o, i) => (
@@ -70,7 +113,7 @@ export function ChatRow({ item }: { item: ChatItem }) {
     case 'approval_requested':
       return (
         <Card tone="warn" title="Waiting for approval">
-          <p>{item.reason}</p>
+          {item.problem ? <ProblemBlock problem={item.problem} hidden={['skill']} /> : <p>{item.reason}</p>}
           <p className="muted small">
             {item.skill && <>Skill <code>{item.skill}</code> · </>}
             {item.gate && <>gate <code>{item.gate}</code> · </>}
@@ -86,7 +129,13 @@ export function ChatRow({ item }: { item: ChatItem }) {
         </Card>
       )
     case 'halted':
-      return <Card tone="bad" title="Request halted"><Reasons reasons={item.reasons} /></Card>
+      return (
+        <Card tone="bad" title="Request halted">
+          {item.problems.length > 0
+            ? item.problems.map((p, i) => <ProblemBlock key={i} problem={p} />)
+            : <Reasons reasons={item.reasons} />}
+        </Card>
+      )
     case 'error':
       return <Card tone="bad" title="Error"><pre className="wrap">{item.message}</pre></Card>
     case 'done': {

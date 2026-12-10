@@ -237,3 +237,38 @@ everything else is an extension member, serialised at the top level.
   * the denial text the model receives (human-readable sentence plus compact `problem+json`);
   * every 4xx/5xx response, with `Content-Type: application/problem+json`;
   * the web app's cards and error toasts.
+
+### Writing gates that return problems
+
+```python
+@gate("network_available")
+def network_available(ctx):
+    return GateResult.deny(
+        "Cannot reach the network.",
+        problem_type="network-unavailable",       # relative: resolved against problems.base_uri
+        extensions={"retry_after_s": 60, "retryable": True},
+    )
+```
+
+* `reason` becomes the problem's `detail`. Return a bare `False` and the gate's `message` is used.
+* A custom `problem_type` replaces the category slug in `type` (absolute URIs pass through).
+  The `title` is then `Gate '<name>' failed`: stable per gate, never built from the reason.
+  `status` stays that of the category (403 for denials). `category` still says how the gate
+  failed, so `Decision.problem()` urgency ordering is unaffected.
+* `extensions` become top-level members. They cannot override the standard members or the
+  reserved hollow members (`category`, `gate`, `skill`, `stage`, `verdict`, `on_deny`,
+  `approval_id`, `approvers`, `session_id`, `request_id`, `problems`); those are dropped
+  silently. `retryable` is the one hollow member a gate may set.
+* Predicate exceptions, timeouts and bad return values never reach your extensions: the engine
+  produces `gate-error` (503, `retryable: false`, a bug to fix) or `gate-timeout` (504,
+  `retryable: true`) itself.
+* `instance` is `urn:uuid:<uuid4>` per occurrence (gates, HTTP errors alike); 500 responses log
+  it with the traceback. Never put secrets in `detail` or extensions: they reach events, the
+  model and the browser.
+* HTTP: `GET /api/problems/{slug}` (unauthenticated) documents each type, with the registered
+  gates listed under the gate types. Model-facing denial text is the human sentence, then
+  `problem+json: {compact JSON}` (no `instance`; `problems` reduced to type/gate/detail, or a
+  `problems_count` when over 3). Tool/ledger denials use non-gate types `tool-not-permitted`,
+  `skill-not-loaded`, `skill-unavailable`; HTTP errors use `not-found`, `conflict`, `forbidden`,
+  `unauthorized`, `validation-error` (with an `errors` list), `session-busy`
+  (`retryable`, `Retry-After`), `bad-request`, `internal-error`; other statuses use `about:blank`.

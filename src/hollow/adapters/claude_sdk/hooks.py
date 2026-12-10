@@ -19,8 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from hollow.adapters.claude_sdk.session import SessionState
+from hollow.core import problems as P
 from hollow.core.gates import GateEngine
-from hollow.core.runtime import decision_summary
+from hollow.core.runtime import decision_summary, halted_data
 from hollow.core.types import CapabilityLedger, Decision, SkillManifest, Stage, Verdict
 
 SKILL_TOOL = "Skill"
@@ -31,7 +32,11 @@ _NO_BYPASS = (
 )
 
 
-def pre_decision(allow: bool, reason: str | None = None) -> dict[str, Any]:
+def pre_decision(
+    allow: bool, reason: str | None = None, problem: Any | None = None
+) -> dict[str, Any]:
+    if problem is not None and reason:
+        reason = P.with_problem(reason, problem)
     out: dict[str, Any] = {
         "hookEventName": "PreToolUse",
         "permissionDecision": "allow" if allow else "deny",
@@ -71,7 +76,22 @@ class HookLogic:
                 return await self._on_skill(tool_input)
             return self._on_tool(name, tool_input)
         except Exception as e:  # fail closed
-            return pre_decision(False, f"hollow hook error ({type(e).__name__}: {e}); blocked.")
+            return pre_decision(
+                False,
+                f"hollow hook error ({type(e).__name__}: {e}); blocked.",
+                self._tool_problem(P.PROBLEM_INTERNAL, "hook error; blocked (fail closed)"),
+            )
+
+    def _tool_problem(self, slug: str, detail: str, **ext: Any) -> Any:
+        req = self.state.plan.request if self.state.plan else None
+        return P.tool_problem(
+            slug,
+            detail,
+            base_uri=self.engine.base_uri,
+            session_id=req.session_id if req else None,
+            request_id=req.request_id if req else None,
+            **ext,
+        )
 
     async def _on_skill(self, tool_input: Mapping[str, Any]) -> dict[str, Any]:
         st = self.state
@@ -79,7 +99,12 @@ class HookLogic:
         skill_name = str(tool_input.get("skill") or tool_input.get("name") or "")
         skill = st.visible.get(skill_name)
         if skill is None:
-            return pre_decision(False, f"Skill '{skill_name}' is not available in this session.")
+            msg = f"Skill '{skill_name}' is not available in this session."
+            return pre_decision(
+                False,
+                msg,
+                self._tool_problem(P.PROBLEM_SKILL_UNAVAILABLE, msg, skill=skill_name),
+            )
         if skill_name in st.loaded:
             return pre_decision(True)
         decision = await self.engine.evaluate(Stage.LOAD, st.plan.request, skill)
@@ -100,11 +125,13 @@ class HookLogic:
         reasons = "; ".join(r.rstrip(".") for r in decision.reasons) or "a gate denied it"
         if decision.halt:
             st.halt_reasons = decision.reasons or [reasons]
-            st.emit("halted", reasons=list(st.halt_reasons), skill=skill.name)
+            st.emit("halted", **halted_data(st.halt_reasons, [decision], skill=skill.name))
             if st.interrupt is not None:
                 asyncio.create_task(st.interrupt())
             return pre_decision(
-                False, f"Request halted: skill '{skill.name}' failed a required gate: {reasons}."
+                False,
+                f"Request halted: skill '{skill.name}' failed a required gate: {reasons}.",
+                decision.problem(),
             )
         if decision.verdict is Verdict.PENDING:
             for o in decision.outcomes:
@@ -115,6 +142,7 @@ class HookLogic:
                         skill=skill.name,
                         gate=o.gate,
                         reason=o.result.reason,
+                        **({"problem": o.problem.to_dict()} if o.problem else {}),
                     )
             ids = ", ".join(
                 sorted({o.result.approval_id for o in decision.outcomes if o.result.approval_id})
@@ -124,9 +152,12 @@ class HookLogic:
                 f"Skill '{skill.name}' needs approval before it can load ({reasons}). "
                 f"Approval id: {ids}. Tell the user it is waiting for approval and stop; "
                 f"they will tell you when it is granted." + _NO_BYPASS,
+                decision.problem(),
             )
         return pre_decision(
-            False, f"Skill '{skill.name}' was denied by a gate: {reasons}." + _NO_BYPASS
+            False,
+            f"Skill '{skill.name}' was denied by a gate: {reasons}." + _NO_BYPASS,
+            decision.problem(),
         )
 
     def _on_tool(self, name: str, tool_input: Mapping[str, Any]) -> dict[str, Any]:
@@ -138,12 +169,21 @@ class HookLogic:
                 f"Blocked: '{blocked}' is a skill that has not been loaded (or was denied). "
                 f"Skill files are only readable after the skill loads through the Skill tool."
                 + _NO_BYPASS,
+                self._tool_problem(
+                    P.PROBLEM_SKILL_NOT_LOADED,
+                    f"'{blocked}' has not been loaded",
+                    skill=blocked,
+                    tool=name,
+                ),
             )
         if self.confine_files and name in FILE_TOOLS:
             outside = self._outside_root(tool_input)
             if outside:
+                msg = f"Blocked: {outside} is outside this session's workspace."
                 return pre_decision(
-                    False, f"Blocked: {outside} is outside this session's workspace."
+                    False,
+                    msg,
+                    self._tool_problem(P.PROBLEM_TOOL_NOT_PERMITTED, msg, tool=name),
                 )
         if st.ledger.permits(name, self._workspace_relative(name, tool_input)):
             return pre_decision(True)
@@ -163,7 +203,16 @@ class HookLogic:
                 f" Loaded skills permit only these {name} forms (paths relative to the "
                 f"working directory; every piped/chained part must match): {', '.join(allowed)}."
             )
-        return pre_decision(False, f"Tool '{name}' is not permitted for this input.{hint}")
+        return pre_decision(
+            False,
+            f"Tool '{name}' is not permitted for this input.{hint}",
+            self._tool_problem(
+                P.PROBLEM_TOOL_NOT_PERMITTED,
+                f"Tool '{name}' is not permitted for this input.",
+                tool=name,
+                **({"unlocked_by": unlockers} if unlockers else {}),
+            ),
+        )
 
     def _workspace_relative(self, name: str, tool_input: Mapping[str, Any]) -> Mapping[str, Any]:
         """Skill `allowed-tools` patterns are written relative to the session workspace
@@ -253,8 +302,10 @@ class HookLogic:
                 st.emit("gate", **decision_summary(decision))
                 reasons = decision.reasons or ["precondition failed"]
                 st.halt_reasons = reasons
-                st.emit("halted", reasons=reasons)
-                return {"decision": "block", "reason": "; ".join(reasons)}
+                st.emit("halted", **halted_data(reasons, [decision]))
+                prob = decision.problem()
+                text = "; ".join(reasons)
+                return {"decision": "block", "reason": P.with_problem(text, prob) if prob else text}
         notes = st.plan.context_notes
         if notes:
             return {

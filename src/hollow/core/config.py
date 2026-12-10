@@ -44,6 +44,14 @@ class RBACConfig(BaseModel):
         return RoleHierarchy(tuple(self.levels))
 
 
+class ProblemsConfig(BaseModel):
+    """RFC 9457 problem types are `base_uri` + slug. Set to `https://<host>/api/problems/` to
+    make the type URIs dereferenceable (the API serves them)."""
+
+    model_config = ConfigDict(extra="forbid")
+    base_uri: str = "urn:hollow:problem:"
+
+
 class HollowConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -59,6 +67,7 @@ class HollowConfig(BaseModel):
     # Where, relative to the session workspace, the harness discovers skills.
     skills_subdir: str = ".claude/skills"
     rbac: RBACConfig = Field(default_factory=RBACConfig)
+    problems: ProblemsConfig = Field(default_factory=ProblemsConfig)
 
 
 def default_config() -> HollowConfig:

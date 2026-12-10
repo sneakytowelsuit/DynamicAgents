@@ -1,4 +1,4 @@
-import type { HollowEventEnvelope } from '../api/types'
+import { asProblem, type HollowEventEnvelope, type Problem } from '../api/types'
 
 export type ChatItem =
   | { kind: 'user'; id: string; requestId: string; text: string; optimistic?: boolean }
@@ -24,6 +24,7 @@ export type ChatItem =
       skill: string | null
       gate: string | null
       reason: string
+      problem?: Problem
     }
   | {
       kind: 'approval_decided'
@@ -35,7 +36,7 @@ export type ChatItem =
       note: string | null
       skill: string | null
     }
-  | { kind: 'halted'; id: string; requestId: string; reasons: string[] }
+  | { kind: 'halted'; id: string; requestId: string; reasons: string[]; problems: Problem[] }
   | { kind: 'error'; id: string; requestId: string; message: string }
   | { kind: 'done'; id: string; requestId: string; data: DoneData }
   | { kind: 'plan'; id: string; requestId: string; data: Record<string, unknown> }
@@ -46,7 +47,9 @@ export interface GateData {
   verdict: string
   halt: boolean
   reasons: string[]
-  outcomes: { gate: string; verdict: string; reason: string | null; on_deny?: string }[]
+  outcomes: { gate: string; verdict: string; reason: string | null; on_deny?: string; problem?: Problem }[]
+  /** RFC 9457 problem for the decision (absent when allowed or from older servers) */
+  problem?: Problem
 }
 
 export interface DoneData {
@@ -153,6 +156,7 @@ function applyEvent(state: ChatState, ev: HollowEventEnvelope): ChatState {
             halt: d.halt === true,
             reasons: strs(d.reasons),
             outcomes,
+            problem: asProblem(d.problem),
           },
         },
       ]
@@ -171,6 +175,7 @@ function applyEvent(state: ChatState, ev: HollowEventEnvelope): ChatState {
           skill: str(d.skill),
           gate: str(d.gate),
           reason: str(d.reason) ?? '',
+          problem: asProblem(d.problem),
         },
       ]
       break
@@ -191,7 +196,12 @@ function applyEvent(state: ChatState, ev: HollowEventEnvelope): ChatState {
       break
     }
     case 'halted':
-      items = [...items, { kind: 'halted', ...base, reasons: strs(d.reasons) }]
+      items = [...items, {
+          kind: 'halted',
+          ...base,
+          reasons: strs(d.reasons),
+          problems: Array.isArray(d.problems) ? d.problems.map(asProblem).filter((p): p is Problem => !!p) : [],
+        }]
       break
     case 'error':
       items = [...items, { kind: 'error', ...base, message: str(d.message) ?? 'Unknown error' }]

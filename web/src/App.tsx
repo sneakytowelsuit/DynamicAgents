@@ -8,7 +8,7 @@ import { ApprovalsInbox } from './components/ApprovalsInbox'
 import { ChatView } from './components/ChatView'
 import { Header } from './components/Header'
 import { Sidebar, type View } from './components/Sidebar'
-import { ToastProvider, useToast } from './components/Toasts'
+import { ToastProvider, toastError, useToast } from './components/Toasts'
 
 function Shell({ api, onLogout }: { api: Api; onLogout: () => void }) {
   const [me, setMe] = useState<Me | null>(null)
@@ -30,7 +30,7 @@ function Shell({ api, onLogout }: { api: Api; onLogout: () => void }) {
       })
       .catch((e: unknown) => {
         setSessions([])
-        toast(e instanceof Error ? e.message : 'Failed to load sessions', 'error')
+        toastError(toast, e, 'Failed to load sessions')
       })
   }, [api, toast])
 
@@ -57,7 +57,7 @@ function Shell({ api, onLogout }: { api: Api; onLogout: () => void }) {
       setSessions((cur) => [s, ...(cur ?? [])])
       setView({ kind: 'session', id: s.id })
     } catch (e) {
-      toast(e instanceof Error ? e.message : 'Could not create session', 'error')
+      toastError(toast, e, 'Could not create session')
     } finally {
       setCreating(false)
     }
