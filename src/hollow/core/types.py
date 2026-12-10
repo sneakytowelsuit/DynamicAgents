@@ -832,7 +832,7 @@ class AuditRecord:
     approval_ids: tuple[str, ...] = ()  # approvals that enabled the skill this session
     approvers: tuple[str, ...] = ()  # their decided_by subjects
     token_jti: str | None = None
-    outcome: Literal["allowed", "denied", "error"] = "allowed"
+    outcome: Literal["allowed", "denied", "pending", "error"] = "allowed"
     problem: Mapping[str, Any] | None = None  # RFC 9457 dict when denied/error
     args_digest: str | None = None  # sha256 of canonical JSON args
     duration_ms: float | None = None

@@ -391,6 +391,13 @@ async def test_audit_roundtrip_preserves_every_field(stores: Stores) -> None:
     assert (await stores.audit.query(session_id="s1"))[-1] == bare
 
 
+async def test_audit_accepts_every_outcome(stores: Stores) -> None:
+    for i, outcome in enumerate(("allowed", "denied", "pending", "error")):
+        await stores.audit.append(audit_rec(i, outcome=outcome))
+    got = [r.outcome for r in await stores.audit.query()]
+    assert sorted(got) == ["allowed", "denied", "error", "pending"]
+
+
 async def test_audit_filters_order_and_limit(stores: Stores) -> None:
     # appended out of ts order: query still returns ts order
     for i, (sid, who) in [(3, ("s1", "alice")), (1, ("s1", "alice")), (2, ("s2", "bob"))]:

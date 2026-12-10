@@ -513,8 +513,8 @@ class Gateway:
         approvers: tuple[str, ...],
         t0: float,
     ) -> types.CallToolResult:
-        """Event + audit + model text for a denied or pending tool call. Pending is audited as
-        outcome "denied" whose problem is `approval-required` (the audit table has no pending)."""
+        """Event + audit + model text for a denied or pending tool call (audited as "pending"
+        when the call waits on an approval, "denied" otherwise)."""
         text, prob = toolgate.refusal(full, d)
         try:
             handle.emit("gate", **decision_summary(d), server=name, tool=full, kind="tool")
@@ -523,7 +523,8 @@ class Gateway:
                     handle.emit("approval_requested", **data)
         except Exception:
             log.exception("could not emit tool gate events")
-        await self._audit(handle, cap, name, tool, args, "denied", prob, None, ids, approvers, t0)
+        outcome = "pending" if d.verdict is Verdict.PENDING else "denied"
+        await self._audit(handle, cap, name, tool, args, outcome, prob, None, ids, approvers, t0)
         return types.CallToolResult(content=[types.TextContent(text=text)], is_error=True)
 
     # -- helpers -----------------------------------------------------------------------

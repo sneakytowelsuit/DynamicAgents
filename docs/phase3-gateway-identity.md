@@ -89,8 +89,8 @@ harmless tool (`whoami`) and a dangerous one (`close_stale_tickets`).
 * **Problem members** (RFC 9457 extensions on tool-stage gate problems): `tool` (full tool name)
   and, when approval is required, `scope` (`call` | `tool`). `stage` is `"tool"`.
 * **Audit.** Every TOOL-stage outcome writes an `AuditRecord`: allowed (with the consumed grant in
-  `approval_ids`), denied, and pending. The audit table has no `pending` outcome, so a pending call
-  is recorded as `denied` with the `approval-required` problem (`approval_id`, `approvable`).
+  `approval_ids`), `denied`, and `pending` (migration `0007`), which carries the
+  `approval-required` problem (`approval_id`, `approvable`).
 
 ## Identity modes (per server, overridable per tool, operator-controlled)
 

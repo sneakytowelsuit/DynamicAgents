@@ -85,10 +85,10 @@ async def test_ungated_tool_is_free_and_gated_one_is_pending(make_rig):
     assert req["approval_id"] == a.id and req["tool"] == "mcp__fake__echo"
     assert req["scope"] == "call" and req["tool_args"] == {"text": MARKER}
 
-    # audit: pending is recorded (as "denied" + an approval-required problem), digest only
+    # audit: pending is recorded as "pending" with an approval-required problem, digest only
     recs = await rig.audit.query(session_id="s1")
     pend = next(r for r in recs if r.tool == "echo")
-    assert pend.outcome == "denied" and pend.problem["type"].endswith("approval-required")
+    assert pend.outcome == "pending" and pend.problem["type"].endswith("approval-required")
     assert pend.problem["approval_id"] == a.id and MARKER not in json.dumps(pend.problem)
     assert len(pend.args_digest) == 64
 
