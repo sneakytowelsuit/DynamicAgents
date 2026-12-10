@@ -48,6 +48,9 @@ class OutboxRelay:
             try:
                 aid = str(m.payload["approval_id"])
                 a = await self.stores.approvals.get(aid)
+                if a is not None and a.kind != "gate":  # skill_update reviews resume nothing
+                    await self.stores.outbox.complete(m.id)
+                    continue
                 started = await self.starter.start_resume(
                     ResumeInput(
                         session_id=m.key,

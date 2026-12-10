@@ -56,7 +56,7 @@ from hollow.core.types import (
 from hollow.gateway import CapabilityTokens, Gateway, resolve_secret
 from hollow.host.errors import BadRequest, Busy, NotOwner, SessionNotFound
 from hollow.host.stores import Stores
-from hollow.sources import LocalSkillSource
+from hollow.sources.factory import build_sources
 
 log = logging.getLogger(__name__)
 
@@ -105,8 +105,11 @@ class AgentHost:
         self.adapter = adapter
         self.lease_ttl_s = lease_ttl_s
         self.holder = holder or f"host-{uuid.uuid4().hex[:8]}"
-        if sources is None:
-            sources = [LocalSkillSource(s.path) for s in config.skills if s.type == "local"]
+        self.broker: CredentialBroker = broker or UnconfiguredBroker(config.problems.base_uri)
+        if sources is None:  # `type: mcp` sources connect as the agent through the same broker
+            sources = build_sources(
+                config, stores=stores, broker=self.broker, connector=gateway_connector
+            )
         factory = getattr(adapter, "factory", None) or (lambda plan: adapter)
         self.runtime = HollowRuntime(config, sources, engine, router, factory)
         # Operator tool gates (docs/wave4.md section 3) come from the config the host serves.
@@ -118,7 +121,6 @@ class AgentHost:
             bind(stores)
         # -- MCP gateway: capability tokens, broker, the gateway itself --------------------
         self.signer = signer  # hollow.identity.ActorSigner | None (its JWKS is mounted too)
-        self.broker: CredentialBroker = broker or UnconfiguredBroker(config.problems.base_uri)
         self.tokens = CapabilityTokens(resolve_secret(gateway_secret))
         self.gateway_base_url = (
             gateway_base_url

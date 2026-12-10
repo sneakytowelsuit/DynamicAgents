@@ -127,6 +127,13 @@ export interface Approval {
   rerequest?: RerequestInfo | null
   /** set on a decision response that also created a standing approval */
   standing_id?: string
+  /** "skill_update": a review of a held remote skill version; it belongs to a skill source, not a session */
+  kind?: 'gate' | 'skill_update'
+  skill_digest?: string | null
+  /** skill_update: the skill source's name (also in session_id) */
+  source?: string | null
+  /** skill_update, while open: the approved version that keeps serving meanwhile */
+  from_digest?: string | null
 }
 
 export interface DecisionOptions {

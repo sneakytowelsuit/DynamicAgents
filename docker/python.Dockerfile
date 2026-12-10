@@ -43,6 +43,7 @@ WORKDIR /app
 COPY hollow.yaml ./
 COPY skills ./skills
 COPY gates ./gates
+COPY demo ./demo
 COPY docker/entrypoint.sh /usr/local/bin/hollow-entrypoint
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \

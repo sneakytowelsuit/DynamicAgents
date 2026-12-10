@@ -2,6 +2,19 @@
 skills:
   - type: local
     path: skills
+  # Skills delivered over MCP (SEP-2640), docs/mcp-skills.md. The demo server serves
+  # demo/remote-skills; editing a file there publishes a new version.
+  #   trust: guarded      text-only updates apply; scripts/tools/gates changes are held for review
+  #                       while the last approved version keeps serving.
+  #   reviewers:          admin only (the default). To delegate, e.g.:
+  #                         reviewers: { roles: [skill-reviewer], min_level: null }
+  #   allowed_servers:    mcp_servers a remote skill may reference; anything else is dropped.
+  - type: mcp
+    server: skills
+    name: demo-skills
+    trust: guarded
+    refresh_s: 60
+    allowed_servers: [tickets]
 
 gate_modules:
   - gates.example
@@ -79,6 +92,13 @@ mcp_servers:
     tool_gates:
       close_stale_tickets: [bulk_close_approved]
     description: Demo ticket desk
+  # The demo SEP-2640 skills server (src/hollow_demo/skills_server). The skills source above
+  # reads it as the hollow-agent (identity: agent); it exposes no tools to sessions.
+  - name: skills
+    url: http://localhost:8301/mcp
+    audience: skills-mcp
+    identity: agent
+    description: Demo remote skills (SEP-2640)
 
 # Credential broker (hollow.identity). Secrets are env var NAMES; dev defaults apply unless
 # allow_dev_secrets is false. See docs/identity.md. Containers reach Keycloak internally via

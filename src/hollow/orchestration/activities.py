@@ -41,6 +41,9 @@ class HollowActivities:
         Raising (e.g. Busy) makes Temporal retry per the workflow's RetryPolicy."""
         from hollow.server.sessions import OutboxWorker  # for its continuation-prompt wording
 
+        review = await self.stores.approvals.get(inp.approval_id)
+        if review is not None and review.kind != "gate":
+            return "dropped:not-a-session-approval"  # skill_update reviews resume nothing
         rec = await self.stores.sessions.get(inp.session_id)
         if rec is None:
             # Retrying cannot fix an unknown session: end the workflow instead of looping.

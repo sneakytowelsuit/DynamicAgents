@@ -64,6 +64,26 @@ processes:
       period_seconds: 3
     availability: { restart: on_failure, backoff_seconds: 3, max_restarts: 3 }
 
+  skills:
+    # Demo SEP-2640 skills server (src/hollow_demo/skills_server), port 8301. Serves
+    # demo/remote-skills: edit a file there to publish a new skill version (docs/mcp-skills.md).
+    command: hollow-skills
+    log_location: .state/logs/skills.log
+    environment:
+      - "SKILLS_PORT=8301"
+      - "SKILLS_DIR=demo/remote-skills"
+      - "HOLLOW_OIDC_ISSUER=http://localhost:8180/realms/hollow"
+      # The agent's client-credentials token already carries aud=tickets-mcp (realm mapper), so
+      # the demo reuses it instead of adding a realm client.
+      - "SKILLS_AUDIENCE=tickets-mcp"
+    depends_on:
+      keycloak: { condition: process_healthy }
+    readiness_probe:
+      http_get: { host: localhost, port: 8301, path: /healthz }
+      initial_delay_seconds: 2
+      period_seconds: 3
+    availability: { restart: on_failure, backoff_seconds: 3, max_restarts: 3 }
+
   web:
     # Install deps on first run only, then start Vite (port 5173, proxies /api to :8000).
     command: "[ -d web/node_modules ] || pnpm -C web install; exec pnpm -C web dev"

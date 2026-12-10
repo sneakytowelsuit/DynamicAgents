@@ -1,0 +1,11 @@
+{
+  "description": "Count the words, sentences and characters of a text.",
+  "input_schema": {
+    "type": "object",
+    "properties": {"text": {"type": "string", "description": "The text to analyse"}},
+    "required": ["text"],
+    "additionalProperties": false
+  },
+  "stdin": "{text}",
+  "timeout_s": 10
+}

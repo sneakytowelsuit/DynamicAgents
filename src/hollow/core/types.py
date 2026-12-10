@@ -1031,3 +1031,7 @@ class SkillVersionStore(Protocol):
         *,
         decided_by: str | None = None,
     ) -> SkillVersion: ...
+
+    async def list_versions(self, source: str, skill: str | None = None) -> Sequence[SkillVersion]:
+        """Every version recorded for the source (optionally one skill), oldest first."""
+        ...

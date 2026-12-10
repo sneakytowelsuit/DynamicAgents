@@ -16,6 +16,7 @@ from hollow.core.types import (
     Outbox,
     SessionLease,
     SessionStore,
+    SkillVersionStore,
     StandingApprovalStore,
     TranscriptStore,
 )
@@ -34,6 +35,7 @@ class Stores:
     audit: AuditLog
     standing: StandingApprovalStore
     notifications: NotificationStore
+    skill_versions: SkillVersionStore  # remote (SEP-2640) skill versions + review state
     # Backend-specific pieces, filled in by open_stores (not part of the public surface).
     _decide_and_enqueue: Callable[..., Awaitable[Approval]] = field(repr=False, default=None)  # type: ignore[assignment]
     _closer: _Closer | None = field(repr=False, default=None)
@@ -115,6 +117,7 @@ def _open_memory() -> Stores:
         MemoryTranscriptStore,
     )
     from hollow.store.notifications import MemoryNotificationStore
+    from hollow.store.skill_versions import MemorySkillVersionStore
 
     approvals, outbox = MemoryApprovalStore(), MemoryOutbox()
 
@@ -158,5 +161,6 @@ def _open_memory() -> Stores:
         audit=MemoryAuditLog(),
         standing=MemoryStandingApprovalStore(),
         notifications=MemoryNotificationStore(),
+        skill_versions=MemorySkillVersionStore(),
         _decide_and_enqueue=decide_and_enqueue,
     )
