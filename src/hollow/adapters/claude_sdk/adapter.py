@@ -36,6 +36,7 @@ from hollow.adapters.claude_sdk.transcripts import ClaudeTranscriptBridge
 from hollow.core.gates import GateEngine
 from hollow.core.ledger import SessionLedger
 from hollow.core.runtime import halted_data
+from hollow.core.skills import mcp_servers_of
 from hollow.core.types import (
     CapabilityLedger,
     HollowEvent,
@@ -43,6 +44,8 @@ from hollow.core.types import (
     SessionStore,
     TranscriptStore,
 )
+from hollow.gateway import SKILLS as SKILLS_SERVER
+from hollow.gateway import SessionHandle, peek_expiry
 
 log = logging.getLogger(__name__)
 
@@ -58,7 +61,13 @@ def tool_names(patterns: Sequence[str]) -> list[str]:
     out: list[str] = []
     for p in patterns:
         m = _TOOL_NAME.match(p.strip())
-        if m and "*" not in m.group(1) and m.group(1) not in out:
+        # mcp__* are not built-in tools: `--tools` only takes built-ins (the gateway serves MCP)
+        if (
+            m
+            and "*" not in m.group(1)
+            and not m.group(1).startswith("mcp__")
+            and m.group(1) not in out
+        ):
             out.append(m.group(1))
     return out
 
@@ -208,6 +217,49 @@ class ClaudeSDKAdapter:
             self._sessions[sid] = st
         return st
 
+    # -- MCP gateway ----------------------------------------------------------------------
+
+    def gateway_session(self, session_id: str) -> SessionHandle | None:
+        """SessionProvider for the gateway: the live turn of a warm session, else None (cold,
+        or between turns: the harness only calls MCP tools while a turn runs)."""
+        st = self._sessions.get(session_id)
+        if st is None or st.plan is None or not st.lock.locked():
+            return None
+        return SessionHandle(
+            session_id,
+            st.plan.request,
+            st.ledger,
+            st.workspace,
+            st.skills_dir,
+            dict(st.visible),
+            st.emit,
+        )
+
+    @staticmethod
+    def mcp_server_names(plan: Plan) -> list[str]:
+        """Gateway servers to register: those named by VISIBLE skills (`hollow-mcp`) that are
+        configured, plus the built-in `skills` server. Empty without a gateway (no host)."""
+        gw = plan.request.extra.get("gateway")
+        if not gw:
+            return []
+        configured = set(gw.get("servers") or ())
+        names: list[str] = []
+        for m in plan.visible_skills:
+            for n in mcp_servers_of(m):
+                if n in configured and n not in names:
+                    names.append(n)
+        return [*names, SKILLS_SERVER]
+
+    def mcp_config(self, plan: Plan) -> dict[str, Any]:
+        gw = plan.request.extra.get("gateway")
+        if not gw:
+            return {}
+        auth = {"Authorization": f"Bearer {gw['token']}"}
+        return {
+            n: {"type": "http", "url": f"{gw['base_url']}/mcp/{n}", "headers": dict(auth)}
+            for n in self.mcp_server_names(plan)
+        }
+
     # -- options ------------------------------------------------------------------------
 
     def tools_for(self, plan: Plan) -> list[str]:
@@ -233,6 +285,11 @@ class ClaudeSDKAdapter:
             },
             env={"CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK": "1"},
         )
+        mcp = self.mcp_config(plan)
+        if mcp:
+            kw["mcp_servers"] = mcp
+            kw["allowed_tools"] = [f"mcp__{n}" for n in mcp]  # whole-server auto-approve; the
+            # PreToolUse hook, the ledger and the gateway are the enforcement, not the prompt
         if self.transcripts is not None:
             kw["session_store"] = ClaudeTranscriptBridge(self.transcripts, st.session_id)
         if self.model:
@@ -260,15 +317,30 @@ class ClaudeSDKAdapter:
         )
 
     async def _ensure_client(self, st: SessionState, plan: Plan) -> ClaudeSDKClient:
-        signature = (tuple(m.name for m in plan.visible_skills), tuple(self.tools_for(plan)))
-        if st.client is not None and st.signature == signature:
+        signature = (
+            tuple(m.name for m in plan.visible_skills),
+            tuple(self.tools_for(plan)),
+            tuple(self.mcp_server_names(plan)),
+        )
+        if st.client is not None and st.signature == signature and not self._token_stale(st, plan):
             return st.client
         await self._disconnect(st)  # visible set changed: reconnect, keeping the conversation
         client = ClaudeSDKClient(self.build_options(st, plan, self._hooks(st)))
         await client.connect()
         st.client, st.signature = client, signature
+        st.gateway_token = (plan.request.extra.get("gateway") or {}).get("token")
         st.interrupt = client.interrupt
         return client
+
+    @staticmethod
+    def _token_stale(st: SessionState, plan: Plan) -> bool:
+        """The connected client carries the capability token it was started with (MCP headers are
+        fixed at connect). Keep it across turns; reconnect (resume) only when it is about to
+        expire. The gateway accepts any live turn of the token's session."""
+        if st.gateway_token is None:
+            return False
+        exp = peek_expiry(st.gateway_token)
+        return exp is not None and exp - time.time() < 300
 
     # -- run ----------------------------------------------------------------------------
 

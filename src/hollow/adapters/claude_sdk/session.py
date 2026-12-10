@@ -29,6 +29,7 @@ class SessionState:
     client: Any = None
     signature: tuple[Any, ...] | None = None
     sdk_session_id: str | None = None
+    gateway_token: str | None = None  # capability token the connected client carries
     last_used: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # one turn at a time per session
 

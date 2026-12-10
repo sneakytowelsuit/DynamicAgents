@@ -21,6 +21,9 @@ from hollow.core.types import (
     SkillManifest,
 )
 
+#: `metadata: hollow-mcp: "tickets billing"` lists the gateway servers a skill needs (names, space
+#: or comma separated). Read it with `mcp_servers_of`; SkillManifest has no field for it.
+META_MCP = "hollow-mcp"
 SKILL_FILE = "SKILL.md"
 MAX_NAME = 64
 MAX_DESCRIPTION = 1024
@@ -210,3 +213,9 @@ def _metadata(value: Any, problems: list[str]) -> dict[str, str]:
             continue
         out[k] = v
     return out
+
+
+def mcp_servers_of(manifest: SkillManifest) -> tuple[str, ...]:
+    """Names in the skill's `hollow-mcp` metadata (order kept, duplicates dropped)."""
+    raw = manifest.metadata.get(META_MCP, "")
+    return tuple(dict.fromkeys(n for n in re.split(r"[\s,]+", raw) if n))

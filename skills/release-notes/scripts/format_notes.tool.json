@@ -1,0 +1,19 @@
+{
+  "description": "Format a list of changes into grouped markdown release notes for a version.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "version": {"type": "string", "description": "Version label, e.g. 1.2.0"},
+      "changes": {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "One change per item, as 'type: summary' (types: feat, fix, chore, docs)"
+      }
+    },
+    "required": ["version", "changes"],
+    "additionalProperties": false
+  },
+  "argv": ["{version}"],
+  "stdin": "{changes}",
+  "timeout_s": 15
+}

@@ -26,8 +26,8 @@ services:
       TICKETS_AUDIENCE: tickets-mcp
       HOLLOW_OIDC_ISSUER: http://localhost:8180/realms/hollow
       HOLLOW_OIDC_JWKS_URL: http://keycloak:8080/realms/hollow/protocol/openid-connect/certs
-      # Actor attestation (agent_for_user fallback): hollow's JWKS URL, set once G2 serves it.
-      TICKETS_ACTOR_JWKS_URL: ${TICKETS_ACTOR_JWKS_URL:-}
+      # Actor attestation (agent_for_user): the runtime serves hollow's JWKS next to the gateway.
+      TICKETS_ACTOR_JWKS_URL: ${TICKETS_ACTOR_JWKS_URL:-http://runtime:8080/.well-known/hollow-jwks.json}
     volumes:
       - tickets-data:/app/.state/tickets
     depends_on:

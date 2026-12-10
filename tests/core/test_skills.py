@@ -69,3 +69,15 @@ def test_strict_raises_with_problems():
 
 def test_nonstrict_never_raises():
     assert parse_skill_md("garbage").manifest is None
+
+
+def test_mcp_servers_of():
+    from hollow.core.skills import mcp_servers_of
+    from hollow.core.types import SkillManifest
+
+    def m(v):
+        return SkillManifest("a", "d", "t", metadata={} if v is None else {"hollow-mcp": v})
+
+    assert mcp_servers_of(m(None)) == ()
+    assert mcp_servers_of(m("tickets")) == ("tickets",)
+    assert mcp_servers_of(m("tickets, billing tickets")) == ("tickets", "billing")

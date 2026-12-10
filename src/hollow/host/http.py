@@ -99,6 +99,9 @@ def create_runtime_app(host: AgentHost, secret: str | None) -> FastAPI:
         await host.submit(req)
         return {"status": "accepted", "session_id": req.session_id, "request_id": req.request_id}
 
+    from hollow.host.mount import mount_gateway
+
+    mount_gateway(app, host)  # /mcp/<server> (harness -> gateway) and /.well-known/hollow-jwks.json
     return app
 
 

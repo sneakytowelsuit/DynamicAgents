@@ -10,9 +10,15 @@ idempotency, event persistence, and cold rehydration from the stores:
 * model conversation: the adapter resumes the harness transcript from `TranscriptStore` using
   the id in `SessionRecord.harness` (passed in `ctx.extra["harness"]`).
 
-`ctx.extra` keys set by the host: `user_token` (str | None; identity-mode enforcement arrives
-with the MCP gateway), `user_present`, `continuation`, `harness`, `context_notes`,
-`loaded_skills` (cold only).
+`ctx.extra` keys set by the host: `user_token` (str | None; the gateway's credential broker
+uses it for `user` mode), `user_present`, `continuation`, `harness`, `context_notes`,
+`loaded_skills` (cold only), `approval_ids` (granted approvals of the session; the gateway
+narrows it to the skill behind each tool call), `gateway` (`{"base_url", "token", "servers"}`:
+how the harness reaches the MCP gateway this turn; the token is a per-turn capability token).
+
+The MCP gateway (`hollow.gateway`) lives on `host.gateway`: mount it with
+`hollow.host.mount.mount_gateway(app, host)`. It shares this process's warm session state, so it
+only serves calls that arrive during a live turn.
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import time
 import uuid
 from collections.abc import AsyncIterator, Sequence
@@ -32,21 +39,30 @@ from hollow.core.runtime import HollowRuntime
 from hollow.core.types import (
     Approval,
     ApprovalState,
+    CredentialBroker,
+    CredentialUnavailable,
     HarnessAdapter,
     HollowEvent,
     InvokeKind,
     InvokeRequest,
     Policy,
+    Problem,
     RequestContext,
     Router,
     SessionRecord,
     SkillSource,
 )
+from hollow.gateway import CapabilityTokens, Gateway, resolve_secret
 from hollow.host.errors import BadRequest, Busy, NotOwner, SessionNotFound
 from hollow.host.stores import Stores
 from hollow.sources import LocalSkillSource
 
 log = logging.getLogger(__name__)
+
+WAITING_NOTE = (
+    "A tool call earlier in this session ({calls}) could not run because it acts as the user and "
+    "the user was not present. The user is back now: retry it once, then continue."
+)
 
 NOT_PRESENT_NOTE = (
     "The user is not present in this turn: it was started by an approval decision, not by the "
@@ -77,6 +93,11 @@ class AgentHost:
         sources: SkillSource | Sequence[SkillSource] | None = None,
         lease_ttl_s: float = 120.0,
         holder: str | None = None,
+        broker: CredentialBroker | None = None,
+        signer: Any | None = None,
+        gateway_base_url: str | None = None,
+        gateway_secret: str | None = None,
+        gateway_connector: Any | None = None,
     ):
         self.config = config
         self.stores = stores
@@ -92,6 +113,29 @@ class AgentHost:
         bind = getattr(adapter, "bind_stores", None)
         if bind is not None:
             bind(stores)
+        # -- MCP gateway: capability tokens, broker, the gateway itself --------------------
+        self.signer = signer  # hollow.identity.ActorSigner | None (its JWKS is mounted too)
+        self.broker: CredentialBroker = broker or UnconfiguredBroker(config.problems.base_uri)
+        self.tokens = CapabilityTokens(resolve_secret(gateway_secret))
+        self.gateway_base_url = (
+            gateway_base_url
+            or os.environ.get("HOLLOW_RUNTIME_SELF_URL")
+            or f"http://127.0.0.1:{os.environ.get('HOLLOW_RUNTIME_PORT', '8080')}"
+        ).rstrip("/")
+        self._waiting: dict[str, list[str]] = {}  # session -> tool calls that wait for the user
+        gw_kw: dict[str, Any] = {}
+        if gateway_connector is not None:
+            gw_kw["connector"] = gateway_connector
+        self.gateway = Gateway(
+            [m.to_spec() for m in config.mcp_servers],
+            self.broker,
+            _AdapterSessions(adapter),  # the adapter's warm per-session state
+            self.tokens,
+            audit=stores.audit,
+            base_uri=config.problems.base_uri,
+            on_wait_for_user=self._on_wait_for_user,
+            **gw_kw,
+        )
 
     # -- public ------------------------------------------------------------------------
 
@@ -155,10 +199,22 @@ class AgentHost:
             except Exception:
                 log.exception("router start-up checks failed")
 
+    def _on_wait_for_user(self, session_id: str, server: str, tool: str, problem: Problem) -> None:
+        """A gateway call needed the user's own credential and the user was absent: remember it
+        so the user's next message (carrying a fresh user token) tells the model to retry."""
+        calls = self._waiting.setdefault(session_id, [])
+        label = f"mcp__{server}__{tool}"
+        if label not in calls:
+            calls.append(label)
+
     async def aclose(self) -> None:
         for t in list(self._tasks):
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+        await self.gateway.aclose()
+        close_broker = getattr(self.broker, "aclose", None)
+        if close_broker is not None:
+            await close_broker()
         close = getattr(self.adapter, "aclose", None)
         if close is not None:
             await close()
@@ -299,7 +355,19 @@ class AgentHost:
         notes: list[str] = []
         if req.kind is not InvokeKind.MESSAGE and req.user_token is None:
             notes.append(NOT_PRESENT_NOTE)
+        if req.user_token is not None and (calls := self._waiting.pop(record.id, None)):
+            notes.append(WAITING_NOTE.format(calls=", ".join(calls)))
         extra["context_notes"] = notes
+        extra["approval_ids"] = [
+            a.id
+            for a in await self.stores.approvals.list_for_session(record.id)
+            if a.state is ApprovalState.GRANTED
+        ]
+        extra["gateway"] = {
+            "base_url": self.gateway_base_url,
+            "token": self.tokens.issue(record.id, req.request_id),
+            "servers": [m.name for m in self.config.mcp_servers],
+        }
         warm = getattr(self.adapter, "has_session", None)
         if warm is None or not warm(record.id):
             stored = await self.stores.events.since(record.id, 0)
@@ -325,3 +393,33 @@ class AgentHost:
                     log.warning("lost the lease for session %s", sid)
             except Exception:
                 log.exception("lease heartbeat failed")
+
+
+class _AdapterSessions:
+    """SessionProvider over an adapter that may not offer `gateway_session` (then: always cold)."""
+
+    def __init__(self, adapter: Any):
+        self._fn = getattr(adapter, "gateway_session", None)
+
+    def gateway_session(self, session_id: str) -> Any:
+        return self._fn(session_id) if self._fn is not None else None
+
+
+class UnconfiguredBroker:
+    """Used when hollow.yaml has no `identity:` section: every credential request fails with a
+    clear problem instead of sending anything downstream."""
+
+    def __init__(self, base_uri: str):
+        self.base_uri = base_uri
+
+    async def credential_for(self, *, server: Any, tool: str, request: RequestContext) -> Any:
+        from hollow.identity.problems import credential_unavailable
+
+        raise CredentialUnavailable(
+            credential_unavailable(
+                "No identity provider is configured (hollow.yaml `identity:`), so tools on "
+                f"'{server.name}' cannot get a credential.",
+                base_uri=self.base_uri,
+                reason="identity-not-configured",
+            )
+        )

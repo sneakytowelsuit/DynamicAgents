@@ -42,4 +42,16 @@ def build_host(
         overrides["model"] = os.environ["HOLLOW_MODEL"]
     adapter = ClaudeSDKAdapter.from_config(config, engine, **overrides)
     router = build_router(config.router) if with_router else None
-    return AgentHost(config, stores, engine, router, adapter)
+    broker, signer = build_identity(config)
+    return AgentHost(config, stores, engine, router, adapter, broker=broker, signer=signer)
+
+
+def build_identity(config: HollowConfig) -> tuple[Any, Any]:
+    """(KeycloakCredentialBroker, ActorSigner) from `identity:`; (None, None) when absent."""
+    if not config.identity:
+        return None, None
+    from hollow.identity import ActorSigner, KeycloakCredentialBroker, load_identity_config
+
+    icfg = load_identity_config(config.identity)
+    signer = ActorSigner.from_config(icfg.attestation)
+    return KeycloakCredentialBroker(icfg, signer=signer), signer

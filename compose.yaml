@@ -116,6 +116,8 @@ services:
       <<: *agent-env
       HOLLOW_DATABASE_URL: postgresql://hollow:hollow@postgres:5432/hollow
       HOLLOW_RUNTIME_SECRET: ${HOLLOW_RUNTIME_SECRET:-demo-runtime-secret-change-me}
+      # Where the harness (Claude CLI, same container) reaches this runtime's MCP gateway.
+      HOLLOW_RUNTIME_SELF_URL: http://127.0.0.1:8080
     volumes:
       - hollow-state:/app/.state
       - hollow-claude:/data
@@ -138,6 +140,8 @@ services:
       HOLLOW_OIDC_JWKS_URL: http://keycloak:8080/realms/hollow/protocol/openid-connect/certs
       HOLLOW_OIDC_AUDIENCE: hollow-api
       HOLLOW_CORS_ORIGINS: http://localhost:5173
+      # In-process runtime: the harness calls the gateway on this app's own port.
+      HOLLOW_RUNTIME_SELF_URL: http://127.0.0.1:8000
       # Phase 3a wiring (HOLLOW_DATABASE_URL, HOLLOW_RUNTIME_URL, HOLLOW_RUNTIME_SECRET) is added by
       # compose.phase3a.yaml; until then the api keeps its stores and runs the agent in-process.
     volumes:

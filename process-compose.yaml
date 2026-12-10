@@ -35,6 +35,7 @@ processes:
       - "HOLLOW_DATABASE_URL=postgresql://localhost:5433/hollow"
       - "HOLLOW_OIDC_ISSUER=http://localhost:8180/realms/hollow"
       - "HOLLOW_OIDC_AUDIENCE=hollow-api"
+      - "HOLLOW_RUNTIME_SELF_URL=http://127.0.0.1:8000"   # harness -> in-process MCP gateway
     depends_on:
       keycloak: { condition: process_healthy }
       postgres: { condition: process_healthy }
@@ -53,8 +54,8 @@ processes:
       - "TICKETS_DB=.state/tickets.db"
       - "HOLLOW_OIDC_ISSUER=http://localhost:8180/realms/hollow"
       - "TICKETS_AUDIENCE=tickets-mcp"
-      # Optional: hollow's actor-attestation JWKS (agent_for_user fallback), e.g.
-      # - "TICKETS_ACTOR_JWKS_URL=http://localhost:8000/.well-known/hollow-actor-jwks.json"
+      # hollow's actor-attestation JWKS (agent_for_user), served by the api (control plane mounts it)
+      - "TICKETS_ACTOR_JWKS_URL=http://localhost:8000/.well-known/hollow-jwks.json"
     depends_on:
       keycloak: { condition: process_healthy }
     readiness_probe:
