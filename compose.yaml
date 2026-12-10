@@ -118,6 +118,9 @@ services:
       HOLLOW_RUNTIME_SECRET: ${HOLLOW_RUNTIME_SECRET:-demo-runtime-secret-change-me}
       # Where the harness (Claude CLI, same container) reaches this runtime's MCP gateway.
       HOLLOW_RUNTIME_SELF_URL: http://127.0.0.1:8080
+      # Services are reached by name inside the compose network (see core/config.apply_env_overrides).
+      HOLLOW_MCP_TICKETS_URL: http://tickets:8300/mcp
+      HOLLOW_IDENTITY_TOKEN_ENDPOINT: http://keycloak:8080/realms/hollow/protocol/openid-connect/token
     volumes:
       - hollow-state:/app/.state
       - hollow-claude:/data

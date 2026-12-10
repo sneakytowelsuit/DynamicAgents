@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import os
+import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -123,7 +126,42 @@ def load_config(path: str | Path) -> HollowConfig:
     data = yaml.safe_load(p.read_text()) or {}
     if not isinstance(data, dict):
         raise ValueError(f"{p}: top level must be a mapping")
-    return HollowConfig.model_validate(data)
+    return HollowConfig.model_validate(apply_env_overrides(data))
+
+
+def _env_key(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "_", name).upper()
+
+
+def apply_env_overrides(
+    data: dict[str, Any], env: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """Deployment-specific URLs without a second hollow.yaml (e.g. inside containers, where
+    services are reached by name, not localhost):
+
+    * HOLLOW_MCP_<NAME>_URL          -> mcp_servers[name].url   (e.g. HOLLOW_MCP_TICKETS_URL)
+    * HOLLOW_IDENTITY_ISSUER         -> identity.issuer
+    * HOLLOW_IDENTITY_TOKEN_ENDPOINT -> identity.token_endpoint (internal URL; issuer unchanged)
+    """
+    env = os.environ if env is None else env
+    out = dict(data)
+    servers = []
+    for srv in out.get("mcp_servers") or []:
+        srv = dict(srv)
+        url = env.get(f"HOLLOW_MCP_{_env_key(str(srv.get('name', '')))}_URL")
+        if url:
+            srv["url"] = url
+        servers.append(srv)
+    if servers:
+        out["mcp_servers"] = servers
+    ident = dict(out.get("identity") or {})
+    for key, var in (("issuer", "HOLLOW_IDENTITY_ISSUER"),
+                     ("token_endpoint", "HOLLOW_IDENTITY_TOKEN_ENDPOINT")):  # fmt: skip
+        if env.get(var):
+            ident[key] = env[var]
+    if ident:
+        out["identity"] = ident
+    return out
 
 
 def import_gate_modules(config: HollowConfig) -> None:

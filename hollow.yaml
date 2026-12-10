@@ -65,7 +65,7 @@ rbac:
 
 # Phase 3: downstream MCP servers, reached ONLY through hollow's gateway (docs/phase3-gateway-identity.md).
 # Skills reference servers by name (metadata hollow-mcp) and tools as mcp__<server>__<tool>.
-# In containers the tickets URL is http://tickets:8300/mcp (set via HOLLOW_MCP_TICKETS_URL).
+# Override per deployment with HOLLOW_MCP_<NAME>_URL (containers: HOLLOW_MCP_TICKETS_URL=http://tickets:8300/mcp).
 mcp_servers:
   - name: tickets
     url: http://localhost:8300/mcp
@@ -77,7 +77,8 @@ mcp_servers:
     description: Demo ticket desk
 
 # Credential broker (hollow.identity). Secrets are env var NAMES; dev defaults apply unless
-# allow_dev_secrets is false. See docs/identity.md.
+# allow_dev_secrets is false. See docs/identity.md. Containers reach Keycloak internally via
+# HOLLOW_IDENTITY_TOKEN_ENDPOINT (the issuer stays the browser-facing URL).
 identity:
   issuer: http://localhost:8180/realms/hollow
   allow_dev_secrets: true

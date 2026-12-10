@@ -188,3 +188,23 @@ def test_approval_ttl_config():
 
     assert HollowConfig().rbac.approval_ttl_s == 7 * 24 * 3600
     assert HollowConfig.model_validate({"rbac": {"approval_ttl_s": 60}}).rbac.approval_ttl_s == 60
+
+
+def test_env_overrides_for_container_urls():
+    from hollow.core.config import HollowConfig, apply_env_overrides
+
+    data = {
+        "mcp_servers": [{"name": "tickets", "url": "http://localhost:8300/mcp"}],
+        "identity": {"issuer": "http://localhost:8180/realms/hollow"},
+    }
+    env = {
+        "HOLLOW_MCP_TICKETS_URL": "http://tickets:8300/mcp",
+        "HOLLOW_IDENTITY_TOKEN_ENDPOINT": "http://keycloak:8080/t",
+    }
+    cfg = HollowConfig.model_validate(apply_env_overrides(data, env))
+    assert cfg.mcp_servers[0].url == "http://tickets:8300/mcp"
+    assert cfg.identity == {
+        "issuer": "http://localhost:8180/realms/hollow",
+        "token_endpoint": "http://keycloak:8080/t",
+    }
+    assert apply_env_overrides(data, {}) == data
