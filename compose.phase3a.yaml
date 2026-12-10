@@ -1,0 +1,15 @@
+# Phase 3a wiring: api becomes a control plane that calls the runtime over HTTP, with Postgres stores.
+# Use together with the profile that enables the migrate + runtime services:
+#   docker compose -f compose.yaml -f compose.phase3a.yaml --profile phase3a up --build
+# Requires hollow-migrate (src/hollow/store/migrate.py) and hollow.host.http (src/hollow/host/http.py).
+# Once Phase 3a is settled, fold this into compose.yaml and drop the profile.
+services:
+  api:
+    environment:
+      HOLLOW_DATABASE_URL: postgresql://hollow:hollow@postgres:5432/hollow
+      HOLLOW_RUNTIME_URL: http://runtime:8080
+      HOLLOW_RUNTIME_SECRET: ${HOLLOW_RUNTIME_SECRET:-demo-runtime-secret-change-me}
+    depends_on:
+      postgres: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+      runtime: { condition: service_healthy }

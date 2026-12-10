@@ -27,16 +27,26 @@
         # Postgres for the session/event/approval stores; data in .state/postgres (nix/postgres-dev.nix).
         postgres-dev = pkgs.callPackage ./nix/postgres-dev.nix { };
         dev-stack = pkgs.callPackage ./nix/dev-stack.nix { inherit keycloak-dev postgres-dev; };
+        # Rootless Podman + docker-compose, configured per project (no NixOS changes): nix/podman.nix.
+        # `import` (not callPackage) because it returns several things, not one derivation.
+        podman = import ./nix/podman.nix { inherit pkgs; };
       in
       {
         # `packages` are things you BUILD (`nix build .#keycloak-dev`).
-        packages = { inherit keycloak-dev postgres-dev dev-stack; default = dev-stack; };
+        packages = {
+          inherit keycloak-dev postgres-dev dev-stack;
+          hollow-compose = podman.compose;
+          default = dev-stack;
+        };
 
         # `apps` are things you RUN (`nix run .#dev`): each points at an executable.
         apps = {
           dev = { type = "app"; program = pkgs.lib.getExe dev-stack; meta.description = "postgres + keycloak + api + web via process-compose"; };
           postgres = { type = "app"; program = pkgs.lib.getExe postgres-dev; meta.description = "Postgres only (127.0.0.1:5433, state in .state/postgres)"; };
           keycloak = { type = "app"; program = pkgs.lib.getExe keycloak-dev; meta.description = "Keycloak only (dev mode, state in .state/)"; };
+          # The container (docker-compose) version of the stack, on rootless Podman.
+          compose = { type = "app"; program = pkgs.lib.getExe podman.compose; meta.description = "docker-compose against rootless Podman (e.g. `nix run .#compose -- up --build`)"; };
+          podman-service = { type = "app"; program = pkgs.lib.getExe podman.service; meta.description = "Podman's Docker-compatible API socket in the foreground"; };
         };
 
         devShells.default = pkgs.mkShell {
@@ -62,7 +72,7 @@
             # databases that tests/store spins up; postgres-dev is our .state/-backed wrapper.
             pkgs.postgresql_17
             postgres-dev
-          ];
+          ] ++ podman.packages; # podman, docker-compose, hollow-compose, hollow-podman-service
 
           env = {
             # uv: use the Nix interpreter, never download a foreign (non-NixOS) Python.
@@ -78,6 +88,7 @@
               echo "hollow: creating .venv with uv sync"
               uv sync --quiet
             fi
+            ${podman.shellHook}
             export VIRTUAL_ENV="$PWD/.venv"
             export PATH="$PWD/.venv/bin:$PATH"
           '';

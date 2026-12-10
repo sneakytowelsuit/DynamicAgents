@@ -1,0 +1,22 @@
+# One context (repo root) serves docker/python.Dockerfile and docker/web.Dockerfile.
+.git
+.direnv
+.venv
+.state
+.env
+.env.*
+result
+result-*
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.ruff_cache
+node_modules
+**/node_modules
+web/dist
+web/*.tsbuildinfo
+tests
+nix
+flake.nix
+flake.lock
+process-compose.yaml

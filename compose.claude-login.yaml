@@ -1,0 +1,14 @@
+# Personal use: reuse your host `claude` subscription login instead of ANTHROPIC_API_KEY.
+#   docker compose -f compose.yaml -f compose.claude-login.yaml up --build
+# (add -f compose.phase3a.yaml --profile phase3a for the runtime too)
+# The file is mounted read-only to a staging path; the entrypoint copies it into the container's own
+# Claude config volume (so token refresh works without writing to your host file).
+# Linux/Windows hosts: ~/.claude/.credentials.json. macOS keeps the login in the Keychain, so use
+# ANTHROPIC_API_KEY there. Override the location with CLAUDE_CREDENTIALS_FILE.
+services:
+  api:
+    volumes:
+      - ${CLAUDE_CREDENTIALS_FILE:-~/.claude/.credentials.json}:/run/hollow/claude-credentials.json:ro
+  runtime:
+    volumes:
+      - ${CLAUDE_CREDENTIALS_FILE:-~/.claude/.credentials.json}:/run/hollow/claude-credentials.json:ro

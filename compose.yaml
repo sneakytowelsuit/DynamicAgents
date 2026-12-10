@@ -1,0 +1,175 @@
+# hollow demo stack for machines without Nix. Walkthrough: docs/docker.md
+#
+#   docker compose up --build                                  # keycloak + postgres + api + web (in-memory stores)
+#   docker compose -f compose.yaml -f compose.phase3a.yaml --profile phase3a up --build   # + migrate + runtime (Phase 3a)
+#
+# DEMO ONLY: admin/admin, hollow/hollow and a fixed runtime secret. Do not expose these ports.
+#
+# ── Forwarding credentials from your machine into the stack ──────────────────────────────────
+# The agent (api / runtime containers) needs Claude credentials. Pick ONE option. All three
+# reach the containers via the `x-agent-env` passthrough below or an override file. Put
+# variables in a `.env` file next to this compose.yaml (gitignored). Compose reads it
+# automatically. Variables set in your shell also work and win over `.env`.
+#
+#   1. API key (any OS, best for demos on someone else's machine):
+#        echo 'ANTHROPIC_API_KEY=sk-ant-...' >> .env
+#
+#   2. Your Claude subscription, as a long-lived token (any OS, including macOS):
+#        claude setup-token                      # run on your machine; prints a token
+#        echo 'CLAUDE_CODE_OAUTH_TOKEN=...' >> .env
+#      Personal use only: a subscription login must not be shared with other people.
+#
+#   3. Your Claude subscription, by mounting the login file (Linux/WSL hosts only; macOS
+#      keeps the login in the Keychain, so use option 2 there):
+#        docker compose -f compose.yaml -f compose.claude-login.yaml up --build
+#      This mounts ~/.claude/.credentials.json read-only (override the path with
+#      CLAUDE_CREDENTIALS_FILE=...). The container copies it into its own volume, so token
+#      refreshes never write to your host file.
+#
+#   Optional: TYPESAFE_API_KEY=... enables the Jev router, and HOLLOW_MODEL=claude-haiku-5-5
+#   makes demos cheaper.
+#   Check what the containers will receive (secrets are printed, so don't share the output):
+#        docker compose config | grep -E 'ANTHROPIC|CLAUDE_CODE|TYPESAFE'
+# ──────────────────────────────────────────────────────────────────────────────────────────
+
+name: hollow
+
+x-python: &python
+  image: hollow-python:dev
+  build:
+    context: .
+    dockerfile: docker/python.Dockerfile
+    args:
+      # optional-dependency groups from pyproject.toml
+      EXTRAS: "claude server jev anthropic postgres"
+
+x-agent-env: &agent-env
+  # Credentials/knobs passed through from your shell or .env (unset => not set in the container).
+  ANTHROPIC_API_KEY:
+  CLAUDE_CODE_OAUTH_TOKEN:   # from `claude setup-token` (see header, option 2)
+  TYPESAFE_API_KEY:
+  HOLLOW_MODEL:
+
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2
+    command: ["start-dev", "--import-realm", "--http-port", "8080"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      # Fixed public URL => the token `iss` is identical for the browser (localhost:8180) and the api
+      # container (which reaches Keycloak as keycloak:8080 for the JWKS only).
+      KC_HOSTNAME: http://localhost:8180
+      KC_HOSTNAME_STRICT: "false"
+      KC_HEALTH_ENABLED: "true"   # health endpoints live on the management port 9000
+    volumes:
+      - ./keycloak/realm-hollow.json:/opt/keycloak/data/import/realm-hollow.json:ro
+      - keycloak-data:/opt/keycloak/data/h2
+    ports:
+      - "8180:8080"
+    healthcheck:
+      # The image has no curl; speak HTTP over bash's /dev/tcp.
+      test:
+        - CMD-SHELL
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 &&
+          grep -q '"UP"' <&3
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 30s
+
+  postgres:
+    image: postgres:17.12
+    environment:
+      POSTGRES_DB: hollow
+      POSTGRES_USER: hollow
+      POSTGRES_PASSWORD: hollow
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"   # same host port as the Nix dev stack
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hollow -d hollow"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Phase 3a (needs hollow-migrate): applies migrations/*.sql, then exits.
+  migrate:
+    <<: *python
+    profiles: [phase3a]
+    command: ["hollow-migrate"]
+    environment:
+      HOLLOW_DATABASE_URL: postgresql://hollow:hollow@postgres:5432/hollow
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  # Phase 3a (needs hollow.host.http): the resumable agent runtime behind POST /invocations.
+  runtime:
+    <<: *python
+    profiles: [phase3a]
+    command: ["python", "-m", "hollow.host.http"]
+    environment:
+      <<: *agent-env
+      HOLLOW_DATABASE_URL: postgresql://hollow:hollow@postgres:5432/hollow
+      HOLLOW_RUNTIME_SECRET: ${HOLLOW_RUNTIME_SECRET:-demo-runtime-secret-change-me}
+    volumes:
+      - hollow-state:/app/.state
+      - hollow-claude:/data
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/ping', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  api:
+    <<: *python
+    command: ["hollow-server"]
+    environment:
+      <<: *agent-env
+      HOLLOW_HOST: 0.0.0.0
+      HOLLOW_OIDC_ISSUER: http://localhost:8180/realms/hollow
+      HOLLOW_OIDC_JWKS_URL: http://keycloak:8080/realms/hollow/protocol/openid-connect/certs
+      HOLLOW_OIDC_AUDIENCE: hollow-api
+      HOLLOW_CORS_ORIGINS: http://localhost:5173
+      # Phase 3a wiring (HOLLOW_DATABASE_URL, HOLLOW_RUNTIME_URL, HOLLOW_RUNTIME_SECRET) is added by
+      # compose.phase3a.yaml; until then the api keeps its stores and runs the agent in-process.
+    volumes:
+      - hollow-state:/app/.state
+      - hollow-claude:/data
+    depends_on:
+      keycloak: { condition: service_healthy }
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  web:
+    image: hollow-web:dev
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+      args:
+        # What the BROWSER uses: must be host-reachable and match Keycloak's KC_HOSTNAME.
+        VITE_OIDC_AUTHORITY: http://localhost:8180/realms/hollow
+        VITE_OIDC_CLIENT_ID: hollow-web
+    depends_on:
+      api: { condition: service_healthy }
+    ports:
+      - "5173:5173"   # Keycloak's redirect URI is http://localhost:5173/*
+
+volumes:
+  keycloak-data:
+  postgres-data:
+  hollow-state:
+  hollow-claude:
