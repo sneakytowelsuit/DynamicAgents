@@ -1,0 +1,205 @@
+"""Gate registry and engine.
+
+A gate is a named predicate. Skills reference gates by name (`hollow-requires`); the engine
+evaluates them concurrently, fails closed on any error, and aggregates per `Decision`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+from collections.abc import Callable, Sequence
+from fnmatch import fnmatchcase
+
+from hollow.core.types import (
+    Approval,
+    ApprovalState,
+    ApprovalStore,
+    Decision,
+    GateContext,
+    GateOutcome,
+    GatePredicate,
+    GateResult,
+    GateSpec,
+    OnDeny,
+    Policy,
+    RequestContext,
+    SkillManifest,
+    Stage,
+    Verdict,
+)
+
+log = logging.getLogger(__name__)
+POLICY_GATE = "policy"
+
+
+class GateRegistry:
+    """Named gate predicates. Use the module-level `default_registry` / `gate`, or make an
+    isolated one per test or session."""
+
+    def __init__(self) -> None:
+        self._gates: dict[str, GateSpec] = {}
+
+    def register(self, spec: GateSpec) -> GateSpec:
+        if spec.name in self._gates:
+            raise ValueError(f"gate {spec.name!r} is already registered")
+        self._gates[spec.name] = spec
+        return spec
+
+    def get(self, name: str) -> GateSpec | None:
+        return self._gates.get(name)
+
+    def names(self) -> list[str]:
+        return sorted(self._gates)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._gates
+
+    def gate(
+        self,
+        name: str | None = None,
+        *,
+        on_deny: OnDeny | str = OnDeny.DENY,
+        message: str | None = None,
+        description: str | None = None,
+    ) -> Callable[[GatePredicate], GatePredicate]:
+        """Decorator: `@registry.gate("business_hours", on_deny="ask", message="Closed")`."""
+
+        def decorate(fn: GatePredicate) -> GatePredicate:
+            self.register(
+                GateSpec(
+                    name=name or fn.__name__,
+                    predicate=fn,
+                    on_deny=OnDeny(on_deny),
+                    message=message,
+                    description=description or inspect.getdoc(fn),
+                )
+            )
+            return fn
+
+        return decorate
+
+
+default_registry = GateRegistry()
+gate = default_registry.gate
+
+
+def check_policy(policy: Policy, skill_name: str) -> GateResult:
+    """Allow/deny globs; deny wins."""
+    if any(fnmatchcase(skill_name, g) for g in policy.deny_skills):
+        return GateResult.deny(f"skill '{skill_name}' is denied by policy")
+    if not any(fnmatchcase(skill_name, g) for g in policy.allow_skills):
+        return GateResult.deny(f"skill '{skill_name}' is not allowed by policy")
+    return GateResult.allow()
+
+
+class GateEngine:
+    """Evaluates gates. Stateless per call, so it is safe to share across sessions."""
+
+    def __init__(
+        self,
+        registry: GateRegistry | None = None,
+        approvals: ApprovalStore | None = None,
+        *,
+        timeout_s: float = 10.0,
+    ):
+        self.registry = registry or default_registry
+        self.approvals = approvals
+        self.timeout_s = timeout_s
+
+    async def preconditions(self, ctx: RequestContext, names: Sequence[str]) -> Decision:
+        return await self._decide(Stage.PRECONDITION, ctx, None, names, override=None)
+
+    async def evaluate(
+        self, stage: Stage, ctx: RequestContext, skill: SkillManifest
+    ) -> Decision:
+        policy = check_policy(ctx.policy, skill.name)
+        if policy.verdict is not Verdict.ALLOW:
+            outcome = GateOutcome(POLICY_GATE, policy, OnDeny.DENY)
+            return _aggregate(stage, skill.name, [outcome])
+        return await self._decide(stage, ctx, skill, skill.requires, override=skill.on_deny)
+
+    async def _decide(
+        self,
+        stage: Stage,
+        ctx: RequestContext,
+        skill: SkillManifest | None,
+        names: Sequence[str],
+        override: OnDeny | None,
+    ) -> Decision:
+        gctx = GateContext(stage=stage, request=ctx, skill=skill)
+        outcomes = await asyncio.gather(*(self._run(n, gctx, override) for n in names))
+        return _aggregate(stage, skill.name if skill else None, list(outcomes))
+
+    async def _run(self, name: str, gctx: GateContext, override: OnDeny | None) -> GateOutcome:
+        spec = self.registry.get(name)
+        if spec is None:
+            reason = f"gate '{name}' is not registered (failing closed)"
+            return GateOutcome(name, GateResult.deny(reason), _no_ask(override))
+        mode = override or spec.on_deny
+        result, errored = await self._call(spec, gctx)
+        if errored:
+            mode = _no_ask(mode)  # a broken gate must not be bypassable by approval
+        elif result.verdict is Verdict.DENY and mode is OnDeny.ASK:
+            result = await self._ask(spec, gctx, result)
+        return GateOutcome(name, result, mode)
+
+    async def _call(self, spec: GateSpec, gctx: GateContext) -> tuple[GateResult, bool]:
+        """Run the predicate. Returns (result, errored). Never raises."""
+        try:
+            async with asyncio.timeout(self.timeout_s):
+                raw = spec.predicate(gctx)
+                if inspect.isawaitable(raw):
+                    raw = await raw
+        except TimeoutError:
+            return GateResult.deny(f"gate '{spec.name}' timed out after {self.timeout_s}s"), True
+        except Exception as e:
+            log.exception("gate %s raised", spec.name)
+            return GateResult.deny(f"gate '{spec.name}' errored: {type(e).__name__}: {e}"), True
+        if isinstance(raw, GateResult):
+            if raw.verdict is Verdict.DENY and not raw.reason:
+                return GateResult.deny(spec.message or f"gate '{spec.name}' denied"), False
+            return raw, False
+        if isinstance(raw, bool):
+            if raw:
+                return GateResult.allow(), False
+            return GateResult.deny(spec.message or f"gate '{spec.name}' denied"), False
+        bad = f"gate '{spec.name}' returned {type(raw).__name__}, expected bool or GateResult"
+        return GateResult.deny(bad), True
+
+    async def _ask(self, spec: GateSpec, gctx: GateContext, failed: GateResult) -> GateResult:
+        store = self.approvals or gctx.request.approvals
+        reason = failed.reason or f"gate '{spec.name}' denied"
+        if store is None:
+            return GateResult.deny(f"{reason} (approval required but no approval store configured)")
+        req = gctx.request
+        skill = gctx.skill.name if gctx.skill else None
+        key = {"session_id": req.session_id, "skill": skill, "gate": spec.name}
+        found: Approval | None = await store.find(**key)
+        if found is not None:
+            if found.state is ApprovalState.GRANTED:
+                return GateResult.allow()
+            if found.state is ApprovalState.REJECTED:
+                note = f": {found.note}" if found.note else ""
+                return GateResult.deny(f"approval rejected by {found.decided_by}{note}")
+            if found.state is ApprovalState.REQUESTED:
+                return GateResult.pending(f"awaiting approval: {reason}", found.id)
+        created = await store.request(**key, reason=reason, requested_by=req.principal.subject)
+        return GateResult.pending(f"awaiting approval: {reason}", created.id)
+
+
+def _no_ask(mode: OnDeny | None) -> OnDeny:
+    return OnDeny.DENY if mode in (None, OnDeny.ASK) else mode
+
+
+def _aggregate(stage: Stage, skill: str | None, outcomes: list[GateOutcome]) -> Decision:
+    halt = any(o.result.verdict is Verdict.DENY and o.on_deny is OnDeny.HALT for o in outcomes)
+    verdicts = {o.result.verdict for o in outcomes}
+    if halt or Verdict.DENY in verdicts:
+        verdict = Verdict.DENY
+    elif Verdict.PENDING in verdicts:
+        verdict = Verdict.PENDING
+    else:
+        verdict = Verdict.ALLOW
+    return Decision(stage, skill, verdict, halt, tuple(outcomes))

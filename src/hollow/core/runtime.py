@@ -1,0 +1,211 @@
+"""HollowRuntime: preflight (lifecycle steps 1-3) and run (4-5) for one request.
+
+Holds no per-request mutable state, so one instance serves N concurrent sessions.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from collections.abc import AsyncIterator, Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+from hollow.core.config import HollowConfig
+from hollow.core.gates import GateEngine, check_policy
+from hollow.core.types import (
+    Decision,
+    GateOutcome,
+    HarnessAdapter,
+    HollowEvent,
+    Plan,
+    RequestContext,
+    Router,
+    RouteResult,
+    SkillBundle,
+    SkillManifest,
+    SkillSource,
+    Stage,
+    Verdict,
+)
+from hollow.sources.base import materialize
+from hollow.sources.composite import CompositeSkillSource
+
+log = logging.getLogger(__name__)
+_SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+#: Builds the harness adapter for one request. It receives the Plan (plan.request has the
+#: session); the factory closes over the GateEngine / per-session ledger store it needs.
+AdapterFactory = Callable[[Plan], HarnessAdapter]
+
+
+class HollowRuntime:
+    def __init__(
+        self,
+        config: HollowConfig,
+        sources: SkillSource | Sequence[SkillSource],
+        engine: GateEngine,
+        router: Router | None,
+        adapter_factory: AdapterFactory,
+    ):
+        self.config = config
+        if isinstance(sources, Sequence):
+            sources = CompositeSkillSource(list(sources), on_conflict=config.on_conflict)
+        self.sources: SkillSource = sources
+        self.engine = engine
+        self.router = router
+        self.adapter_factory = adapter_factory
+
+    # -- steps 1-3 ---------------------------------------------------------------------
+
+    async def preflight(self, ctx: RequestContext) -> Plan:
+        all_skills = list(await self.sources.list_skills())
+        hidden: dict[str, str] = {}
+        notes: list[str] = []
+        decisions: list[Decision] = []
+
+        # Policy-denied skills are hidden silently (no note: don't advertise them).
+        candidates: list[SkillManifest] = []
+        for m in all_skills:
+            res = check_policy(ctx.policy, m.name)
+            if res.verdict is Verdict.ALLOW:
+                candidates.append(m)
+            else:
+                hidden[m.name] = res.reason or "denied by policy"
+
+        # 1. preconditions: any failure (or pending approval) ends the request.
+        if self.config.preconditions:
+            pre = await self.engine.preconditions(ctx, self.config.preconditions)
+            decisions.append(pre)
+            if not pre.allowed:
+                reasons = tuple(pre.reasons) or ("precondition failed",)
+                return Plan(ctx, True, reasons, (), hidden, None, tuple(decisions))
+
+        # 2. route (a router failure must not break the request: gates still run at LOAD)
+        route: RouteResult | None = None
+        if self.router is not None:
+            try:
+                route = await self.router.route(ctx.prompt, candidates, ctx)
+            except Exception:
+                log.exception("router %s failed; continuing without routing", self.router.name)
+
+        # 3. ROUTE-stage gates for predicted skills
+        by_name = {m.name: m for m in candidates}
+        predicted = [
+            by_name[p.skill] for p in (route.predictions if route else ()) if p.skill in by_name
+        ]
+        route_decisions = await asyncio.gather(
+            *(self.engine.evaluate(Stage.ROUTE, ctx, m) for m in predicted)
+        )
+        halt_reasons: list[str] = []
+        for m, d in zip(predicted, route_decisions, strict=True):
+            decisions.append(d)
+            if d.halt:
+                halt_reasons.extend(d.reasons)
+            elif not d.allowed:
+                hidden[m.name] = "; ".join(d.reasons) or "gate denied"
+                notes.append(_hidden_note(m.name, d))
+        if halt_reasons:
+            return Plan(ctx, True, tuple(halt_reasons), (), hidden, route, tuple(decisions))
+
+        visible = tuple(m for m in candidates if m.name not in hidden)
+        return Plan(ctx, False, (), visible, hidden, route, tuple(decisions), tuple(notes))
+
+    # -- steps 4-5 ---------------------------------------------------------------------
+
+    async def run(self, ctx: RequestContext) -> AsyncIterator[HollowEvent]:
+        def ev(type_: Any, **data: Any) -> HollowEvent:
+            return HollowEvent(type_, ctx.session_id, ctx.request_id, data)
+
+        try:
+            plan = await self.preflight(ctx)
+        except Exception as e:
+            log.exception("preflight failed")
+            yield ev("error", message=f"preflight failed: {type(e).__name__}: {e}")
+            return
+
+        yield ev("plan", **plan_summary(plan))
+        for d in plan.decisions:
+            yield ev("gate", **decision_summary(d))
+            for o in d.outcomes:
+                if o.result.verdict is Verdict.PENDING:
+                    yield _approval_event(ev, d, o)
+        if plan.halted:
+            yield ev("halted", reasons=list(plan.halt_reasons))
+            yield ev("done", halted=True)
+            return
+
+        try:
+            workspace = self.workspace_for(ctx.session_id)
+            bundles = await self._fetch(plan.visible_skills)
+            materialize(bundles, self.skills_dir(workspace), prune=True)
+            adapter = self.adapter_factory(plan)
+            async for event in adapter.run(plan, workspace):
+                yield event
+        except Exception as e:
+            log.exception("run failed")
+            yield ev("error", message=f"{type(e).__name__}: {e}")
+
+    def workspace_for(self, session_id: str) -> Path:
+        if not _SAFE_ID.fullmatch(session_id) or ".." in session_id:
+            raise ValueError(f"unsafe session id {session_id!r}")
+        return self.config.workspace_root / session_id
+
+    def skills_dir(self, workspace: Path) -> Path:
+        """Where visible skills are materialized for a workspace (config.skills_subdir)."""
+        return workspace / self.config.skills_subdir
+
+    async def _fetch(self, skills: Sequence[SkillManifest]) -> list[SkillBundle]:
+        return list(await asyncio.gather(*(self.sources.fetch(m.name) for m in skills)))
+
+
+def _hidden_note(name: str, d: Decision) -> str:
+    reasons = "; ".join(d.reasons) or "a gate failed"
+    if d.verdict is Verdict.PENDING:
+        return f"Skill '{name}' is unavailable until approved: {reasons}"
+    return f"Skill '{name}' is unavailable: {reasons}"
+
+
+def decision_summary(d: Decision) -> dict[str, Any]:
+    return {
+        "stage": d.stage.value,
+        "skill": d.skill,
+        "verdict": d.verdict.value,
+        "halt": d.halt,
+        "reasons": d.reasons,
+        "outcomes": [
+            {
+                "gate": o.gate,
+                "verdict": o.result.verdict.value,
+                "reason": o.result.reason,
+                "on_deny": o.on_deny.value,
+                "approval_id": o.result.approval_id,
+            }
+            for o in d.outcomes
+        ],
+    }
+
+
+def plan_summary(plan: Plan) -> dict[str, Any]:
+    return {
+        "halted": plan.halted,
+        "halt_reasons": list(plan.halt_reasons),
+        "visible": [m.name for m in plan.visible_skills],
+        "hidden": dict(plan.hidden_skills),
+        "predictions": [
+            {"skill": p.skill, "probability": p.probability, "backend": p.backend}
+            for p in (plan.route.predictions if plan.route else ())
+        ],
+        "notes": list(plan.context_notes),
+    }
+
+
+def _approval_event(ev: Callable[..., HollowEvent], d: Decision, o: GateOutcome) -> HollowEvent:
+    return ev(
+        "approval_requested",
+        approval_id=o.result.approval_id,
+        skill=d.skill,
+        gate=o.gate,
+        reason=o.result.reason,
+    )
