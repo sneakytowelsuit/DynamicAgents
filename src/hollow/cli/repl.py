@@ -178,7 +178,7 @@ async def offer_approvals(st: ReplState) -> None:
     for a in pending:
         ans = await asyncio.to_thread(
             input,
-            f"[{st.principal.subject}] Approve '{a.gate}' for skill '{a.skill}' ({a.reason})? "
+            f"[{_who(st.principal)}] Approve '{a.gate}' for skill '{a.skill}' ({a.reason})? "
             "[y/N] ",
         )
         want = ans.strip().lower() in ("y", "yes")
@@ -284,7 +284,7 @@ async def handle_command(st: ReplState, line: str) -> bool:
     elif cmd == "/whoami":
         p = st.principal
         held = sorted(st.config.rbac.hierarchy().expand(p.roles))
-        c.print(f"user={p.subject} roles={held} session={st.session_id}")
+        c.print(f"user={p.name or p.subject} roles={held} session={st.session_id}")
         c.print(f"policy allow={st.allow} deny={st.deny}")
     elif cmd == "/su":
         if not args:
@@ -317,7 +317,7 @@ async def repl(st: ReplState) -> None:
 
     session: PromptSession[str] = PromptSession(history=InMemoryHistory())
     st.console.print(
-        f"[bold]hollow[/bold] session {st.session_id} as {st.principal.subject}. /help"
+        f"[bold]hollow[/bold] session {st.session_id} as {_who(st.principal)}. /help"
     )
     try:
         while True:
@@ -334,6 +334,10 @@ async def repl(st: ReplState) -> None:
                 await run_turn(st, line)
     finally:
         await st.adapter.aclose()
+
+
+def _who(p) -> str:
+    return p.name or p.subject
 
 
 def main(argv: Sequence[str] | None = None) -> None:

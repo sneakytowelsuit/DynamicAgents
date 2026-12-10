@@ -30,12 +30,13 @@ def require_role(*roles: str, message: str | None = None) -> GatePredicate:
 
     def predicate(ctx: GateContext) -> GateResult:
         p = ctx.request.principal
+        who = p.name or p.subject
         held = ctx.request.rbac.expand(p.roles)
         if held & wanted:
             return GateResult.allow()
         has = sorted(held) or "none"
         return GateResult.deny(
-            message or f"'{p.subject}' needs one of the roles {sorted(wanted)} (has {has})."
+            message or f"'{who}' needs one of the roles {sorted(wanted)} (has {has})."
         )
 
     return predicate
@@ -46,11 +47,12 @@ def require_level(level: str, message: str | None = None) -> GatePredicate:
 
     def predicate(ctx: GateContext) -> GateResult:
         p, h = ctx.request.principal, ctx.request.rbac
+        who = p.name or p.subject
         if h.meets(p.roles, level):
             return GateResult.allow()
         return GateResult.deny(
             message
-            or f"'{p.subject}' must be at least '{level}' (is '{h.level_of(p.roles) or 'none'}')."
+            or f"'{who}' must be at least '{level}' (is '{h.level_of(p.roles) or 'none'}')."
         )
 
     return predicate

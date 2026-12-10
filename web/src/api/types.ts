@@ -71,9 +71,11 @@ export interface Approval {
   gate: string
   reason: string
   requested_by: string
+  requested_by_name?: string | null
   approvers?: ApproverPolicy
   state: ApprovalState
   decided_by?: string | null
+  decided_by_name?: string | null
   note?: string | null
   // enrichment on GET /api/approvals
   session_title?: string

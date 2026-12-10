@@ -65,7 +65,13 @@ function Gate({ children }: { children: ReactNode }) {
         }
       },
       logout: () => {
-        void removeUser().then(() => signoutRedirect())
+        // signoutRedirect reads the stored id_token (sent as id_token_hint, which Keycloak
+        // requires) and removes the user itself. Removing the user first loses the hint and
+        // Keycloak answers 400 "Missing parameters: id_token_hint".
+        signoutRedirect().catch(async () => {
+          await removeUser() // IdP unreachable: at least end the local session
+          window.location.assign('/')
+        })
       },
     }),
     [signinSilent, removeUser, signoutRedirect],

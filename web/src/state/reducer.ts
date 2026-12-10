@@ -183,7 +183,7 @@ function applyEvent(state: ChatState, ev: HollowEventEnvelope): ChatState {
           ...base,
           approvalId: str(d.approval_id) ?? str(d.id),
           granted: typeof d.granted === 'boolean' ? d.granted : state2 ? state2 === 'granted' : null,
-          decidedBy: str(d.decided_by),
+          decidedBy: str(d.decided_by_name ?? d.decided_by),
           note: str(d.note),
           skill: str(d.skill),
         },

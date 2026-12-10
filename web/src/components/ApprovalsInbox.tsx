@@ -32,7 +32,7 @@ function Row({ a, api, onDone }: { a: Approval; api: Api; onDone: () => void }) 
       </div>
       <p>{a.reason}</p>
       <dl className="meta">
-        <dt>Requester</dt><dd>{a.requested_by}</dd>
+        <dt>Requester</dt><dd>{a.requested_by_name ?? a.requested_by}</dd>
         {a.session_title && <><dt>Session</dt><dd>{a.session_title}</dd></>}
         {a.prompt_excerpt && <><dt>Prompt</dt><dd className="excerpt">{a.prompt_excerpt}</dd></>}
         <dt>ID</dt><dd><code>{a.id}</code></dd>
