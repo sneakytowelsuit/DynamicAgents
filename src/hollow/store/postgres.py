@@ -1,0 +1,459 @@
+"""asyncpg implementations of the durable-state interfaces in hollow.core.types.
+
+One `asyncpg.Pool` is shared by all stores. jsonb columns are (de)serialised transparently by a
+codec installed on every pooled connection (see `create_pool`), so SQL takes/returns Python
+objects. Time columns that the core types expose as epoch floats are `double precision`; the
+lease/outbox timing uses the DATABASE clock (`now()`) so processes with skewed clocks agree.
+
+Why a lease ROW and not pg advisory locks: a session advisory lock is bound to one connection,
+so holding it would pin a pooled connection for the whole turn, and it only frees when that
+connection dies. A row with `expires_at` works through any connection, survives pool recycling,
+can be renewed (same holder re-acquires), and a crashed holder simply stops renewing, so the
+lease lapses after its TTL on its own.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import time
+import uuid
+from collections.abc import AsyncIterator, Mapping, Sequence
+from typing import Any
+
+import asyncpg
+
+from hollow.core.types import (
+    Approval,
+    ApprovalState,
+    ApproverPolicy,
+    HollowEvent,
+    OutboxMessage,
+    SessionRecord,
+    StoredEvent,
+)
+from hollow.store._codec import (
+    approvers_from_json,
+    approvers_to_json,
+    dumps,
+    policy_from_json,
+    policy_to_json,
+    principal_from_json,
+    principal_to_json,
+)
+
+EVENT_CHANNEL = "hollow_events"  # NOTIFY payload = session id (a wake-up hint, not the data)
+
+
+async def _init_conn(conn: asyncpg.Connection) -> None:
+    for typ in ("jsonb", "json"):
+        await conn.set_type_codec(
+            typ, encoder=dumps, decoder=json.loads, schema="pg_catalog", format="text"
+        )
+
+
+async def create_pool(dsn: str, **kwargs: Any) -> asyncpg.Pool:
+    kwargs.setdefault("min_size", 1)
+    kwargs.setdefault("max_size", 10)
+    return await asyncpg.create_pool(dsn, init=_init_conn, **kwargs)
+
+
+# --------------------------------------------------------------------------- sessions
+
+
+class PostgresSessionStore:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+
+    @staticmethod
+    def _record(r: asyncpg.Record) -> SessionRecord:
+        return SessionRecord(
+            id=r["id"],
+            owner=principal_from_json(r["owner"]),
+            title=r["title"],
+            created_at=r["created_at"],
+            policy=policy_from_json(r["policy"]),
+            harness=r["harness"],
+        )
+
+    async def create(self, record: SessionRecord) -> SessionRecord:
+        await self._pool.execute(
+            "INSERT INTO sessions (id, owner, owner_subject, title, created_at, policy, harness)"
+            " VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING",
+            record.id, principal_to_json(record.owner), record.owner.subject, record.title,
+            record.created_at, policy_to_json(record.policy), dict(record.harness),
+        )  # fmt: skip
+        stored = await self.get(record.id)
+        assert stored is not None
+        return stored  # idempotent: the first writer's row wins
+
+    async def get(self, session_id: str) -> SessionRecord | None:
+        r = await self._pool.fetchrow("SELECT * FROM sessions WHERE id = $1", session_id)
+        return self._record(r) if r else None
+
+    async def list_for_owner(self, subject: str) -> Sequence[SessionRecord]:
+        rows = await self._pool.fetch(
+            "SELECT * FROM sessions WHERE owner_subject = $1 ORDER BY created_at, id", subject
+        )
+        return [self._record(r) for r in rows]
+
+    async def set_harness(self, session_id: str, key: str, value: Any) -> None:
+        # jsonb_set needs a jsonb value; the codec encodes the Python value for us.
+        tag = await self._pool.execute(
+            "UPDATE sessions SET harness = jsonb_set(harness, ARRAY[$2::text], $3::jsonb)"
+            " WHERE id = $1", session_id, key, value,
+        )  # fmt: skip
+        if tag == "UPDATE 0":
+            raise KeyError(f"unknown session {session_id!r}")
+
+    async def claim_request(self, session_id: str, request_id: str) -> bool:
+        tag = await self._pool.execute(
+            "INSERT INTO session_requests (session_id, request_id) VALUES ($1,$2)"
+            " ON CONFLICT DO NOTHING", session_id, request_id,
+        )  # fmt: skip
+        return tag == "INSERT 0 1"
+
+
+# --------------------------------------------------------------------------- events
+
+
+class PostgresEventLog:
+    """Per-session seq comes from a counter row (see migrations/0001_init.sql); each append also
+    `pg_notify`s in the SAME transaction, so listeners are woken exactly when rows commit.
+
+    tail() = LISTEN (registered BEFORE the first query) + re-query from a cursor. A notification
+    is only a hint; the data always comes from `since(cursor)`, so an event committed between
+    the replay query and the wait is picked up (the hint arrived and set our flag). A slow poll
+    (`poll_s`) backs this up if the listener connection ever drops a notification."""
+
+    def __init__(self, pool: asyncpg.Pool, dsn: str, poll_s: float = 2.0) -> None:
+        self._pool = pool
+        self._dsn = dsn
+        self._poll_s = poll_s
+        self._waiters: dict[str, set[asyncio.Event]] = {}
+        self._listener: asyncpg.Connection | None = None
+        self._listener_lock = asyncio.Lock()
+
+    async def append(self, event: HollowEvent) -> StoredEvent:
+        ts = time.time()
+        async with self._pool.acquire() as conn, conn.transaction():
+            seq = await conn.fetchval(
+                "INSERT INTO event_counters (session_id, last_seq) VALUES ($1, 1)"
+                " ON CONFLICT (session_id) DO UPDATE SET last_seq = event_counters.last_seq + 1"
+                " RETURNING last_seq", event.session_id,
+            )  # fmt: skip
+            await conn.execute(
+                "INSERT INTO events (session_id, seq, ts, type, request_id, data)"
+                " VALUES ($1,$2,$3,$4,$5,$6)",
+                event.session_id, seq, ts, event.type, event.request_id, dict(event.data),
+            )  # fmt: skip
+            await conn.execute("SELECT pg_notify($1, $2)", EVENT_CHANNEL, event.session_id)
+        return StoredEvent(seq=seq, ts=ts, event=event)
+
+    async def since(
+        self, session_id: str, after_seq: int = 0, limit: int | None = None
+    ) -> Sequence[StoredEvent]:
+        rows = await self._pool.fetch(
+            "SELECT * FROM events WHERE session_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
+            session_id, after_seq, limit,
+        )  # fmt: skip
+        return [
+            StoredEvent(
+                seq=r["seq"],
+                ts=r["ts"],
+                event=HollowEvent(
+                    type=r["type"], session_id=r["session_id"],
+                    request_id=r["request_id"], data=r["data"],
+                ),
+            )
+            for r in rows
+        ]  # fmt: skip
+
+    def _on_notify(self, _conn: Any, _pid: int, _channel: str, payload: str) -> None:
+        for ev in self._waiters.get(payload, ()):
+            ev.set()
+
+    async def _ensure_listener(self) -> None:
+        async with self._listener_lock:
+            if self._listener is None:
+                conn = await asyncpg.connect(self._dsn)  # dedicated: LISTEN needs a stable conn
+                await conn.add_listener(EVENT_CHANNEL, self._on_notify)
+                self._listener = conn
+
+    async def tail(self, session_id: str, after_seq: int = 0) -> AsyncIterator[StoredEvent]:
+        await self._ensure_listener()
+        wake = asyncio.Event()
+        self._waiters.setdefault(session_id, set()).add(wake)
+        try:
+            cursor = after_seq
+            while True:
+                wake.clear()  # clear BEFORE querying: a notify during the query re-sets it
+                batch = await self.since(session_id, cursor, limit=500)
+                for stored in batch:
+                    yield stored
+                    cursor = stored.seq
+                if len(batch) == 500:
+                    continue  # more backlog, no need to wait
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(wake.wait(), self._poll_s)
+        finally:
+            waiters = self._waiters.get(session_id)
+            if waiters is not None:
+                waiters.discard(wake)
+                if not waiters:
+                    del self._waiters[session_id]
+
+    async def aclose(self) -> None:
+        if self._listener is not None:
+            await self._listener.close()
+            self._listener = None
+
+
+# --------------------------------------------------------------------------- approvals
+
+
+def _approval(r: asyncpg.Record) -> Approval:
+    return Approval(
+        id=r["id"],
+        session_id=r["session_id"],
+        skill=r["skill"],
+        gate=r["gate"],
+        reason=r["reason"],
+        requested_by=r["requested_by"],
+        approvers=approvers_from_json(r["approvers"]),
+        state=ApprovalState(r["state"]),
+        decided_by=r["decided_by"],
+        note=r["note"],
+        skill_digest=r["skill_digest"],
+        created_at=r["created_at"],
+        expires_at=r["expires_at"],
+    )
+
+
+async def decide_in(
+    conn: asyncpg.Connection,
+    approval_id: str,
+    *,
+    granted: bool,
+    decided_by: str,
+    note: str | None,
+) -> Approval:
+    """The decide statement on a caller-supplied connection, so it can share a transaction
+    with an outbox insert (see PostgresStores.decide_and_enqueue)."""
+    row = await conn.fetchrow(
+        "UPDATE approvals SET state = $2, decided_by = $3, note = $4, decided_at = $5"
+        " WHERE id = $1 AND state = 'requested' RETURNING *",
+        approval_id, "granted" if granted else "rejected", decided_by, note, time.time(),
+    )  # fmt: skip
+    if row is not None:
+        return _approval(row)
+    current = await conn.fetchval("SELECT state FROM approvals WHERE id = $1", approval_id)
+    if current is None:
+        raise KeyError(f"unknown approval {approval_id!r}")
+    raise ValueError(f"approval {approval_id} already {current}")
+
+
+class PostgresApprovalStore:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+
+    async def request(
+        self,
+        *,
+        session_id: str,
+        skill: str | None,
+        gate: str,
+        reason: str,
+        requested_by: str,
+        approvers: ApproverPolicy | None = None,
+        skill_digest: str | None = None,
+        expires_at: float | None = None,
+    ) -> Approval:
+        # The partial unique index approvals_one_open_idx enforces "one open request per
+        # (session, skill, gate)"; ON CONFLICT DO NOTHING + re-select makes this idempotent.
+        for _ in range(5):
+            await self._pool.execute(
+                "INSERT INTO approvals (id, session_id, skill, gate, reason, requested_by,"
+                " approvers, skill_digest, created_at, expires_at)"
+                " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING",
+                uuid.uuid4().hex, session_id, skill, gate, reason, requested_by,
+                approvers_to_json(approvers or ApproverPolicy()), skill_digest, time.time(),
+                expires_at,
+            )  # fmt: skip
+            row = await self._pool.fetchrow(
+                "SELECT * FROM approvals WHERE session_id = $1 AND skill IS NOT DISTINCT FROM $2"
+                " AND gate = $3 AND state = 'requested'", session_id, skill, gate,
+            )  # fmt: skip
+            if row is not None:
+                return _approval(row)
+            # Someone decided it between our insert and select: loop and open a fresh one.
+        raise RuntimeError("could not open an approval (contention)")
+
+    async def get(self, approval_id: str) -> Approval | None:
+        r = await self._pool.fetchrow("SELECT * FROM approvals WHERE id = $1", approval_id)
+        return _approval(r) if r else None
+
+    async def find(self, *, session_id: str, skill: str | None, gate: str) -> Approval | None:
+        r = await self._pool.fetchrow(
+            "SELECT * FROM approvals WHERE session_id = $1 AND skill IS NOT DISTINCT FROM $2"
+            " AND gate = $3 ORDER BY ord DESC LIMIT 1", session_id, skill, gate,
+        )  # fmt: skip
+        return _approval(r) if r else None
+
+    async def decide(
+        self, approval_id: str, *, granted: bool, decided_by: str, note: str | None = None
+    ) -> Approval:
+        async with self._pool.acquire() as conn:
+            return await decide_in(
+                conn, approval_id, granted=granted, decided_by=decided_by, note=note
+            )
+
+    async def list_for_session(self, session_id: str) -> Sequence[Approval]:
+        rows = await self._pool.fetch(
+            "SELECT * FROM approvals WHERE session_id = $1 ORDER BY ord", session_id
+        )
+        return [_approval(r) for r in rows]
+
+    async def list_pending(self) -> Sequence[Approval]:
+        rows = await self._pool.fetch(
+            "SELECT * FROM approvals WHERE state = 'requested' ORDER BY ord"
+        )
+        return [_approval(r) for r in rows]
+
+    async def expire_due(self, now: float) -> Sequence[Approval]:
+        rows = await self._pool.fetch(
+            "UPDATE approvals SET state = 'expired', decided_at = $1"
+            " WHERE state = 'requested' AND expires_at IS NOT NULL AND expires_at <= $1"
+            " RETURNING *", now,
+        )  # fmt: skip
+        return sorted((_approval(r) for r in rows), key=lambda a: a.created_at or 0.0)
+
+    async def wait(
+        self,
+        approval_id: str,
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> Approval:
+        """Poll until decided/expired or `timeout`; returns the current state either way."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            a = await self.get(approval_id)
+            if a is None:
+                raise KeyError(f"unknown approval {approval_id!r}")
+            if a.state is not ApprovalState.REQUESTED:
+                return a
+            if deadline is not None and time.monotonic() >= deadline:
+                return a
+            await asyncio.sleep(0.1)
+
+
+# --------------------------------------------------------------------------- transcripts
+
+
+class PostgresTranscriptStore:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+
+    async def append(self, session_id: str, key: str, entries: Sequence[Mapping[str, Any]]) -> None:
+        if not entries:
+            return
+        async with self._pool.acquire() as conn, conn.transaction():
+            # Serialise appenders per (session, key) so row ids follow call order.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"{session_id}|{key}"
+            )
+            for e in entries:
+                u = e.get("uuid")
+                await conn.execute(
+                    "INSERT INTO transcript_entries (session_id, key, uuid, entry)"
+                    " VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+                    session_id, key, str(u) if u is not None else None, dict(e),
+                )  # fmt: skip
+
+    async def load(self, session_id: str, key: str) -> Sequence[Mapping[str, Any]] | None:
+        rows = await self._pool.fetch(
+            "SELECT entry FROM transcript_entries WHERE session_id = $1 AND key = $2 ORDER BY id",
+            session_id, key,
+        )  # fmt: skip
+        return [r["entry"] for r in rows] or None
+
+
+# --------------------------------------------------------------------------- lease
+
+
+class PostgresSessionLease:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+
+    async def acquire(self, session_id: str, holder: str, ttl_s: float) -> bool:
+        # Insert, or take over if expired / already ours (renewal). The WHERE on the DO UPDATE
+        # makes the whole thing one atomic statement: RETURNING yields a row only if we won.
+        won = await self._pool.fetchval(
+            "INSERT INTO session_leases AS l (session_id, holder, expires_at)"
+            " VALUES ($1, $2, now() + make_interval(secs => $3))"
+            " ON CONFLICT (session_id) DO UPDATE"
+            "   SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at"
+            "   WHERE l.expires_at <= now() OR l.holder = EXCLUDED.holder"
+            " RETURNING 1", session_id, holder, float(ttl_s),
+        )  # fmt: skip
+        return won is not None
+
+    async def release(self, session_id: str, holder: str) -> None:
+        await self._pool.execute(
+            "DELETE FROM session_leases WHERE session_id = $1 AND holder = $2", session_id, holder
+        )
+
+
+# --------------------------------------------------------------------------- outbox
+
+
+async def enqueue_in(
+    conn: asyncpg.Connection, topic: str, key: str, payload: Mapping[str, Any], dedupe_key: str
+) -> None:
+    dumps(payload)  # fail with a plain TypeError (like the memory outbox), not asyncpg's DataError
+    await conn.execute(
+        "INSERT INTO outbox (id, topic, key, payload, dedupe_key) VALUES ($1,$2,$3,$4,$5)"
+        " ON CONFLICT (dedupe_key) DO NOTHING",
+        uuid.uuid4().hex, topic, key, dict(payload), dedupe_key,
+    )  # fmt: skip
+
+
+class PostgresOutbox:
+    """`attempts` on a claimed message counts deliveries including this one (1 on the first)."""
+
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+
+    async def enqueue(
+        self, topic: str, key: str, payload: Mapping[str, Any], *, dedupe_key: str
+    ) -> None:
+        async with self._pool.acquire() as conn:
+            await enqueue_in(conn, topic, key, payload, dedupe_key)
+
+    async def claim(self, topic: str, limit: int, lease_s: float) -> Sequence[OutboxMessage]:
+        # FOR UPDATE SKIP LOCKED: concurrent claimers skip rows another claimer has locked
+        # instead of blocking on them, so two workers never get the same message. The UPDATE in
+        # the same statement then pushes visible_at out by `lease_s` (visibility timeout): once
+        # the lock is released at commit the row is still hidden until the lease lapses, and a
+        # worker that crashes before complete() simply lets it reappear.
+        rows = await self._pool.fetch(
+            "WITH c AS (SELECT id FROM outbox WHERE topic = $1 AND done_at IS NULL"
+            "           AND visible_at <= now() ORDER BY created_at, id"
+            "           LIMIT $2 FOR UPDATE SKIP LOCKED)"
+            " UPDATE outbox o SET attempts = o.attempts + 1,"
+            "   visible_at = now() + make_interval(secs => $3)"
+            " FROM c WHERE o.id = c.id RETURNING o.*", topic, limit, float(lease_s),
+        )  # fmt: skip
+        rows = sorted(rows, key=lambda r: (r["created_at"], r["id"]))
+        return [
+            OutboxMessage(r["id"], r["topic"], r["key"], r["payload"], r["attempts"]) for r in rows
+        ]
+
+    async def complete(self, message_id: str) -> None:
+        await self._pool.execute("UPDATE outbox SET done_at = now() WHERE id = $1", message_id)
+
+    async def retry_later(self, message_id: str, error: str, delay_s: float) -> None:
+        await self._pool.execute(
+            "UPDATE outbox SET visible_at = now() + make_interval(secs => $2), last_error = $3"
+            " WHERE id = $1", message_id, float(delay_s), error,
+        )  # fmt: skip

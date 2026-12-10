@@ -8,6 +8,8 @@
 {
   writeShellApplication,
   process-compose,
+  postgres-dev, # likewise: our Postgres wrapper (nix/postgres-dev.nix)
+  postgresql_17, # pg_isready/psql for the process-compose probe
   keycloak-dev, # passed explicitly from flake.nix (`inherit keycloak-dev;`), not from pkgs
   nodejs_22,
   pnpm,
@@ -15,7 +17,7 @@
 }:
 writeShellApplication {
   name = "hollow-dev";
-  runtimeInputs = [ process-compose keycloak-dev nodejs_22 pnpm curl ];
+  runtimeInputs = [ process-compose postgres-dev postgresql_17 keycloak-dev nodejs_22 pnpm curl ];
   text = ''
     mkdir -p .state/logs
     # hollow-server lives in the uv-managed venv; the devShell puts it on PATH, but

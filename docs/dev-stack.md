@@ -90,3 +90,21 @@ Password grant is disabled on `hollow-web` (HTTP 400).
   (`nix run .#x`, an executable path), devShells are environments (`nix develop` / direnv).
 * **Flakes see only git-tracked files.** New files need `git add` (even `git add -N`) before Nix can see them.
 * **`getExe`**: `lib.getExe pkg` finds the main executable (`meta.mainProgram`).
+
+## Postgres (session / event / approval stores)
+
+Postgres comes from nixpkgs (`postgresql_17`), no containers. `nix run .#postgres` runs it alone;
+`nix run .#dev` starts it first (process `postgres`, health-checked) and the `api` waits for it.
+
+* Data: `.state/postgres` (created by `initdb` on first run, trust auth, local only). Delete the
+  directory to start fresh.
+* Listens on `127.0.0.1:5433` (not 5432, so it never clashes with a system Postgres) and on a
+  unix socket in `.state/postgres-sock`. Database `hollow` is created if missing.
+* The api gets `HOLLOW_DATABASE_URL=postgresql://localhost:5433/hollow`. Unset it and the
+  in-memory stores are used.
+* Schema: plain SQL in `migrations/NNNN_name.sql`, applied by `hollow-migrate` (also run
+  automatically by `open_stores(dsn)`); applied versions live in the `schema_migrations` table.
+* Nix notes: `nix/postgres-dev.nix` is a `writeShellApplication` (the Nix-built shell script
+  puts the Postgres binaries on its PATH); the devShell also has `initdb`/`pg_ctl`, which
+  `tests/store` uses to start a throwaway server on a random port.
+* Quick look: `psql -h 127.0.0.1 -p 5433 hollow`.

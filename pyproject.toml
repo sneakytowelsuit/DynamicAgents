@@ -21,16 +21,20 @@ server = [
     "pyjwt[crypto]>=2.15.1",
     "uvicorn[standard]>=0.56.0",
 ]
+postgres = [
+    "asyncpg>=0.32.0",
+]
 
 [project.scripts]
 hollow = "hollow.cli.repl:main"
 hollow-server = "hollow.server.app:main"
+hollow-migrate = "hollow.store.migrate:main"
 
 [dependency-groups]
 # The dev group pulls in every extra so a plain `uv sync` / `uv add` never strips them from .venv
 # (uv syncs default groups, but not extras, unless told to).
 dev = [
-  "hollow[claude,jev,anthropic,repl,server]",
+  "hollow[claude,jev,anthropic,repl,server,postgres]",
   "httpx>=0.29.0",
   "pytest>=8",
   "pytest-asyncio>=0.24",
@@ -42,6 +46,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/hollow"]
+# SQL migrations ship inside the wheel (hollow.store.migrate looks here first).
+[tool.hatch.build.targets.wheel.force-include]
+"migrations" = "hollow/store/migrations"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -17,14 +17,27 @@ processes:
       failure_threshold: 60      # first boot copies + augments Keycloak: allow ~3 min
     availability: { restart: on_failure, backoff_seconds: 5, max_restarts: 3 }
 
+  postgres:
+    command: postgres-dev        # nix/postgres-dev.nix; data in .state/postgres, port 5433
+    log_location: .state/logs/postgres.log
+    readiness_probe:
+      # pg_isready AND the hollow database exists (it is created just after the server comes up)
+      exec: { command: "pg_isready -q -h 127.0.0.1 -p 5433 && psql -h 127.0.0.1 -p 5433 -d hollow -Atqc 'select 1'" }
+      initial_delay_seconds: 2
+      period_seconds: 2
+      failure_threshold: 30
+    availability: { restart: on_failure, backoff_seconds: 3, max_restarts: 3 }
+
   api:
     command: hollow-server       # src/hollow/server, port 8000
     log_location: .state/logs/api.log
     environment:
+      - "HOLLOW_DATABASE_URL=postgresql://localhost:5433/hollow"
       - "HOLLOW_OIDC_ISSUER=http://localhost:8180/realms/hollow"
       - "HOLLOW_OIDC_AUDIENCE=hollow-api"
     depends_on:
       keycloak: { condition: process_healthy }
+      postgres: { condition: process_healthy }
     readiness_probe:
       http_get: { host: localhost, port: 8000, path: /healthz }
       initial_delay_seconds: 2
