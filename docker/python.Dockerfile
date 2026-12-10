@@ -15,7 +15,7 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_PYTHON_DOWNLOADS=never
 WORKDIR /build
 # Space-separated optional-dependency groups from pyproject.toml.
-ARG EXTRAS="claude server jev anthropic postgres"
+ARG EXTRAS="claude server jev anthropic postgres demo"
 COPY pyproject.toml uv.lock ./
 # Dependencies first (cached until the lockfile changes). No dev group: pytest etc. stay out.
 # hadolint ignore=SC2046
@@ -36,7 +36,7 @@ FROM ${PYTHON_IMAGE}
 # volume ownership; the app itself never runs as root.
 RUN groupadd --system --gid 10001 hollow \
  && useradd --system --uid 10001 --gid hollow --home-dir /data --shell /usr/sbin/nologin hollow \
- && mkdir -p /data/claude /app/.state/sessions \
+ && mkdir -p /data/claude /app/.state/sessions /app/.state/tickets \
  && chown -R hollow:hollow /data /app
 COPY --from=builder /opt/venv /opt/venv
 WORKDIR /app

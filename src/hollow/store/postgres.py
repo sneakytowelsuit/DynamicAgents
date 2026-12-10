@@ -28,7 +28,9 @@ from hollow.core.types import (
     Approval,
     ApprovalState,
     ApproverPolicy,
+    AuditRecord,
     HollowEvent,
+    IdentityMode,
     OutboxMessage,
     SessionRecord,
     StoredEvent,
@@ -457,3 +459,72 @@ class PostgresOutbox:
             "UPDATE outbox SET visible_at = now() + make_interval(secs => $2), last_error = $3"
             " WHERE id = $1", message_id, float(delay_s), error,
         )  # fmt: skip
+
+
+# --------------------------------------------------------------------------- audit
+
+_AUDIT_COLS = (
+    "id, ts, session_id, request_id, server, tool, skill, requester, acting_as, actor,"
+    " identity_mode, approval_ids, approvers, token_jti, outcome, problem, args_digest,"
+    " duration_ms"
+)
+
+
+class PostgresAuditLog:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+
+    @staticmethod
+    def _record(r: asyncpg.Record) -> AuditRecord:
+        return AuditRecord(
+            id=r["id"],
+            ts=r["ts"],
+            session_id=r["session_id"],
+            request_id=r["request_id"],
+            server=r["server"],
+            tool=r["tool"],
+            skill=r["skill"],
+            requester=r["requester"],
+            acting_as=r["acting_as"],
+            actor=r["actor"],
+            identity_mode=IdentityMode(r["identity_mode"]) if r["identity_mode"] else None,
+            approval_ids=tuple(r["approval_ids"]),
+            approvers=tuple(r["approvers"]),
+            token_jti=r["token_jti"],
+            outcome=r["outcome"],
+            problem=r["problem"],
+            args_digest=r["args_digest"],
+            duration_ms=r["duration_ms"],
+        )
+
+    async def append(self, record: AuditRecord) -> None:
+        await self._pool.execute(
+            f"INSERT INTO audit ({_AUDIT_COLS}) VALUES"  # noqa: S608 (constant column list)
+            " ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
+            record.id, record.ts, record.session_id, record.request_id, record.server,
+            record.tool, record.skill, record.requester, record.acting_as, record.actor,
+            record.identity_mode.value if record.identity_mode else None,
+            list(record.approval_ids), list(record.approvers), record.token_jti,
+            record.outcome, record.problem, record.args_digest, record.duration_ms,
+        )  # fmt: skip
+
+    async def query(
+        self,
+        *,
+        session_id: str | None = None,
+        requester: str | None = None,
+        since: float | None = None,
+        limit: int = 100,
+    ) -> Sequence[AuditRecord]:
+        if limit <= 0:
+            return []
+        # NEWEST `limit` matches, returned oldest-first (matches MemoryAuditLog).
+        rows = await self._pool.fetch(
+            f"SELECT {_AUDIT_COLS}, ord FROM audit"  # noqa: S608 (constant column list)
+            " WHERE ($1::text IS NULL OR session_id = $1)"
+            "   AND ($2::text IS NULL OR requester = $2)"
+            "   AND ($3::double precision IS NULL OR ts >= $3)"
+            " ORDER BY ts DESC, ord DESC LIMIT $4",
+            session_id, requester, since, limit,
+        )  # fmt: skip
+        return [self._record(r) for r in reversed(rows)]

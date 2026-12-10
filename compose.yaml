@@ -41,7 +41,7 @@ x-python: &python
     dockerfile: docker/python.Dockerfile
     args:
       # optional-dependency groups from pyproject.toml
-      EXTRAS: "claude server jev anthropic postgres"
+      EXTRAS: "claude server jev anthropic postgres demo"
 
 x-agent-env: &agent-env
   # Credentials/knobs passed through from your shell or .env (unset => not set in the container).

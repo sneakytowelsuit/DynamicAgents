@@ -11,6 +11,7 @@ from hollow.core.types import Approval
 from hollow.store.migrate import migrate
 from hollow.store.postgres import (
     PostgresApprovalStore,
+    PostgresAuditLog,
     PostgresEventLog,
     PostgresOutbox,
     PostgresSessionLease,
@@ -60,6 +61,7 @@ async def open_postgres(dsn: str, *, run_migrations: bool = True) -> Stores:
         transcripts=PostgresTranscriptStore(pool),
         leases=PostgresSessionLease(pool),
         outbox=PostgresOutbox(pool),
+        audit=PostgresAuditLog(pool),
         _decide_and_enqueue=decide_and_enqueue,
         _closer=close,
     )

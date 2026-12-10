@@ -13,3 +13,33 @@ services:
       postgres: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
       runtime: { condition: service_healthy }
+
+  # Demo MCP server the gateway forwards to (validates Keycloak JWTs, aud=tickets-mcp).
+  tickets:
+    image: hollow-python:dev   # built by the x-python anchor in compose.yaml (extras include demo)
+    profiles: [phase3a]
+    command: ["hollow-tickets"]
+    environment:
+      TICKETS_HOST: 0.0.0.0
+      TICKETS_PORT: "8300"
+      TICKETS_DB: /app/.state/tickets/tickets.db
+      TICKETS_AUDIENCE: tickets-mcp
+      HOLLOW_OIDC_ISSUER: http://localhost:8180/realms/hollow
+      HOLLOW_OIDC_JWKS_URL: http://keycloak:8080/realms/hollow/protocol/openid-connect/certs
+      # Actor attestation (agent_for_user fallback): hollow's JWKS URL, set once G2 serves it.
+      TICKETS_ACTOR_JWKS_URL: ${TICKETS_ACTOR_JWKS_URL:-}
+    volumes:
+      - tickets-data:/app/.state/tickets
+    depends_on:
+      keycloak: { condition: service_healthy }
+    ports:
+      - "8300:8300"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8300/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+volumes:
+  tickets-data:

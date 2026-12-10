@@ -358,3 +358,56 @@ async def test_open_stores_await_style() -> None:
     await s.sessions.claim_request("s", "r")
     await s.aclose()
     await s.aclose()  # idempotent
+
+
+# ------------------------------------------------------------------ audit
+
+
+def audit_rec(i: int, **kw):
+    from hollow.core.types import AuditRecord
+
+    base = dict(
+        id=f"a{i}", ts=100.0 + i, session_id="s1", request_id=f"r{i}", server="tickets",
+        tool="create_ticket", skill="ticket-desk", requester="alice", acting_as="alice",
+        actor="hollow-agent", identity_mode=None,
+    )  # fmt: skip
+    return AuditRecord(**{**base, **kw})  # type: ignore[arg-type]
+
+
+async def test_audit_roundtrip_preserves_every_field(stores: Stores) -> None:
+    from hollow.core.types import IdentityMode
+
+    rec = audit_rec(
+        1, identity_mode=IdentityMode.AGENT_FOR_USER, approval_ids=("ap1", "ap2"),
+        approvers=("bob",), token_jti="jti-1", outcome="denied",
+        problem={"type": "x", "status": 403, "extra": {"n": [1, 2]}},
+        args_digest="sha256:abc", duration_ms=12.5,
+    )  # fmt: skip
+    await stores.audit.append(rec)
+    [got] = await stores.audit.query()
+    assert got == rec
+    bare = audit_rec(2, skill=None, acting_as=None, actor=None)
+    await stores.audit.append(bare)
+    assert (await stores.audit.query(session_id="s1"))[-1] == bare
+
+
+async def test_audit_filters_order_and_limit(stores: Stores) -> None:
+    # appended out of ts order: query still returns ts order
+    for i, (sid, who) in [(3, ("s1", "alice")), (1, ("s1", "alice")), (2, ("s2", "bob"))]:
+        await stores.audit.append(audit_rec(i, session_id=sid, requester=who))
+    assert [r.id for r in await stores.audit.query()] == ["a1", "a2", "a3"]
+    assert [r.id for r in await stores.audit.query(session_id="s1")] == ["a1", "a3"]
+    assert [r.id for r in await stores.audit.query(requester="bob")] == ["a2"]
+    assert [r.id for r in await stores.audit.query(since=102.0)] == ["a2", "a3"]
+    assert [r.id for r in await stores.audit.query(session_id="s1", since=103.0)] == ["a3"]
+    # limit keeps the newest N, still oldest-first
+    assert [r.id for r in await stores.audit.query(limit=2)] == ["a2", "a3"]
+    assert await stores.audit.query(session_id="nope") == []
+
+
+async def test_audit_ties_keep_insertion_order_and_duplicate_id_rejected(stores: Stores) -> None:
+    for i in range(3):
+        await stores.audit.append(audit_rec(i, id=f"t{i}", ts=500.0))
+    assert [r.id for r in await stores.audit.query()] == ["t0", "t1", "t2"]
+    with pytest.raises(Exception):  # noqa: B017 (ValueError in memory, UniqueViolation in pg)
+        await stores.audit.append(audit_rec(9, id="t0"))

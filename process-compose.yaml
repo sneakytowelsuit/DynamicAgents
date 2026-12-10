@@ -44,6 +44,25 @@ processes:
       period_seconds: 3
     availability: { restart: on_failure, backoff_seconds: 3, max_restarts: 3 }
 
+  tickets:
+    # Demo MCP server (src/hollow_demo/tickets): validates Keycloak JWTs, aud=tickets-mcp. Port 8300.
+    command: hollow-tickets
+    log_location: .state/logs/tickets.log
+    environment:
+      - "TICKETS_PORT=8300"
+      - "TICKETS_DB=.state/tickets.db"
+      - "HOLLOW_OIDC_ISSUER=http://localhost:8180/realms/hollow"
+      - "TICKETS_AUDIENCE=tickets-mcp"
+      # Optional: hollow's actor-attestation JWKS (agent_for_user fallback), e.g.
+      # - "TICKETS_ACTOR_JWKS_URL=http://localhost:8000/.well-known/hollow-actor-jwks.json"
+    depends_on:
+      keycloak: { condition: process_healthy }
+    readiness_probe:
+      http_get: { host: localhost, port: 8300, path: /healthz }
+      initial_delay_seconds: 2
+      period_seconds: 3
+    availability: { restart: on_failure, backoff_seconds: 3, max_restarts: 3 }
+
   web:
     # Install deps on first run only, then start Vite (port 5173, proxies /api to :8000).
     command: "[ -d web/node_modules ] || pnpm -C web install; exec pnpm -C web dev"

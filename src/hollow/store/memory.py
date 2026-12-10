@@ -17,6 +17,7 @@ from typing import Any
 
 from hollow.core.approvals import InMemoryApprovalStore
 from hollow.core.types import (
+    AuditRecord,
     HollowEvent,
     OutboxMessage,
     SessionRecord,
@@ -24,6 +25,7 @@ from hollow.core.types import (
 )
 
 __all__ = [
+    "MemoryAuditLog",
     "InMemoryApprovalStore",
     "MemoryApprovalStore",
     "MemoryEventLog",
@@ -190,3 +192,34 @@ class MemoryOutbox:
         if r is not None:
             r["visible_at"] = time.monotonic() + delay_s
             r["last_error"] = error
+
+
+class MemoryAuditLog:
+    """Append-only; `query` returns oldest-first by ts (insertion order breaks ties). `limit`
+    keeps the NEWEST `limit` matches (still returned oldest-first), same as Postgres."""
+
+    def __init__(self) -> None:
+        self._rows: list[AuditRecord] = []
+
+    async def append(self, record: AuditRecord) -> None:
+        if any(r.id == record.id for r in self._rows):
+            raise ValueError(f"duplicate audit id {record.id!r}")
+        self._rows.append(record)
+
+    async def query(
+        self,
+        *,
+        session_id: str | None = None,
+        requester: str | None = None,
+        since: float | None = None,
+        limit: int = 100,
+    ) -> Sequence[AuditRecord]:
+        found = [
+            r
+            for r in self._rows
+            if (session_id is None or r.session_id == session_id)
+            and (requester is None or r.requester == requester)
+            and (since is None or r.ts >= since)
+        ]
+        found = sorted(found, key=lambda r: r.ts)  # stable: insertion order breaks ties
+        return found[-limit:] if limit > 0 else []
