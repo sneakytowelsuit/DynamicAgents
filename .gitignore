@@ -10,3 +10,4 @@ result-*
 node_modules/
 dist/
 .state/
+.claude/worktrees/
