@@ -9,6 +9,7 @@ import asyncpg
 
 from hollow.core.types import Approval
 from hollow.store.migrate import migrate
+from hollow.store.notifications import PostgresNotificationStore
 from hollow.store.postgres import (
     PostgresApprovalStore,
     PostgresAuditLog,
@@ -30,6 +31,7 @@ async def open_postgres(dsn: str, *, run_migrations: bool = True) -> Stores:
         await migrate(dsn)
     pool: asyncpg.Pool = await create_pool(dsn)
     events = PostgresEventLog(pool, dsn)
+    notifications = PostgresNotificationStore(pool, dsn)
 
     async def decide_and_enqueue(
         approval_id: str,
@@ -57,6 +59,7 @@ async def open_postgres(dsn: str, *, run_migrations: bool = True) -> Stores:
 
     async def close() -> None:
         await events.aclose()
+        await notifications.aclose()
         await pool.close()
 
     return Stores(
@@ -68,6 +71,7 @@ async def open_postgres(dsn: str, *, run_migrations: bool = True) -> Stores:
         outbox=PostgresOutbox(pool),
         audit=PostgresAuditLog(pool),
         standing=PostgresStandingApprovalStore(pool),
+        notifications=notifications,
         _decide_and_enqueue=decide_and_enqueue,
         _closer=close,
     )
