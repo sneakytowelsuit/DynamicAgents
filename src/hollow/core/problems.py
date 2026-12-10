@@ -52,9 +52,35 @@ PROBLEM_VALIDATION = "validation-error"
 PROBLEM_BUSY = "session-busy"
 PROBLEM_INTERNAL = "internal-error"
 PROBLEM_BAD_REQUEST = "bad-request"
+# identity (promoted from hollow.identity.problems)
+PROBLEM_CREDENTIAL_UNAVAILABLE = "credential-unavailable"
+PROBLEM_WAITING_FOR_USER = "waiting-for-user"
+# approvals v2
+PROBLEM_APPROVAL_SCHEDULED = "approval-scheduled"  # granted, effective later
+PROBLEM_REREQUEST_LIMITED = "rerequest-limited"  # cooldown / cap reached
 
 #: slug -> (stable title, default status, documentation)
 CATALOG: dict[str, tuple[str, int, str]] = {
+    PROBLEM_CREDENTIAL_UNAVAILABLE: (
+        "Credential unavailable",
+        502,
+        "No credential could be obtained for the downstream server.",
+    ),
+    PROBLEM_WAITING_FOR_USER: (
+        "Waiting for the user to return",
+        401,
+        "This action runs as the user and needs a fresh login; the session holds until then.",
+    ),
+    PROBLEM_APPROVAL_SCHEDULED: (
+        "Approval scheduled",
+        403,
+        "Approved, but the grant takes effect later; the session resumes automatically then.",
+    ),
+    PROBLEM_REREQUEST_LIMITED: (
+        "Re-request not allowed yet",
+        409,
+        "The re-request cooldown or per-session cap for this approval has been reached.",
+    ),
     PROBLEM_GATE_HALTED: (
         "Request halted by a gate",
         403,

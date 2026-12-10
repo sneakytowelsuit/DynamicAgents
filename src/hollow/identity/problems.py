@@ -9,11 +9,13 @@ per type; only `detail` varies).
 
 from __future__ import annotations
 
-from hollow.core.problems import DEFAULT_BASE_URI, make
+from hollow.core.problems import (  # noqa: E402  (promoted to core; re-exported here)
+    DEFAULT_BASE_URI,
+    PROBLEM_CREDENTIAL_UNAVAILABLE,
+    PROBLEM_WAITING_FOR_USER,
+    make,
+)
 from hollow.core.types import Problem
-
-PROBLEM_CREDENTIAL_UNAVAILABLE = "credential-unavailable"
-PROBLEM_WAITING_FOR_USER = "waiting-for-user"
 
 _TITLES = {
     PROBLEM_CREDENTIAL_UNAVAILABLE: ("Credential unavailable", 502),

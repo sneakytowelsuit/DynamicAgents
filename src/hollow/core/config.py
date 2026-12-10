@@ -9,7 +9,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-from hollow.core.types import ApproverPolicy, RoleHierarchy
+from hollow.core.types import ApproverPolicy, IdentityMode, McpServerSpec, RoleHierarchy
 
 
 class SourceConfig(BaseModel):
@@ -52,6 +52,42 @@ class ProblemsConfig(BaseModel):
     base_uri: str = "urn:hollow:problem:"
 
 
+class McpServerConfig(BaseModel):
+    """One downstream MCP server exposed through the hollow gateway (docs/phase3-*.md)."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    url: str
+    identity: IdentityMode = IdentityMode.AGENT
+    audience: str | None = None
+    scopes: list[str] = Field(default_factory=list)
+    tool_identity: dict[str, IdentityMode] = Field(default_factory=dict)
+    description: str = ""
+
+    def to_spec(self) -> McpServerSpec:
+        return McpServerSpec(
+            self.name,
+            self.url,
+            self.identity,
+            self.audience,
+            tuple(self.scopes),
+            dict(self.tool_identity),
+            self.description,
+        )
+
+
+class ApprovalsConfig(BaseModel):
+    """Approvals v2 knobs (docs/approvals-v2.md)."""
+
+    model_config = ConfigDict(extra="forbid")
+    decision_deadline_s: float = Field(default=7 * 24 * 3600.0, gt=0)  # REQUESTED -> EXPIRED
+    rerequest_cooldown_s: float = Field(default=300.0, ge=0)
+    max_rerequests: int = Field(default=3, ge=0)
+    summary_review: Literal["required", "optional"] = "required"
+    summarizer: dict[str, Any] = Field(default_factory=dict)  # opaque; summarizer factory
+    standing_max_duration_s: float = Field(default=30 * 24 * 3600.0, gt=0)
+
+
 class HollowConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -68,6 +104,10 @@ class HollowConfig(BaseModel):
     skills_subdir: str = ".claude/skills"
     rbac: RBACConfig = Field(default_factory=RBACConfig)
     problems: ProblemsConfig = Field(default_factory=ProblemsConfig)
+    approvals: ApprovalsConfig = Field(default_factory=ApprovalsConfig)
+    mcp_servers: list[McpServerConfig] = Field(default_factory=list)
+    # Parsed by hollow.identity.load_identity_config (secrets are env var NAMES, not values).
+    identity: dict[str, Any] | None = None
 
 
 def default_config() -> HollowConfig:

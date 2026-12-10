@@ -349,6 +349,15 @@ class Approval:
     skill_digest: str | None = None  # SkillManifest.digest at request time
     created_at: float | None = None  # epoch seconds
     expires_at: float | None = None  # a GRANTED approval past this is treated as absent
+    # --- approvals v2 (docs/approvals-v2.md) ---
+    decision_deadline: float | None = None  # REQUESTED past this -> EXPIRED (sweeper)
+    effective_at: float | None = None  # GRANTED but not active before this (scheduled grant)
+    supersedes: str | None = None  # re-request chain: the rejected/expired approval it follows
+    justification: str | None = None  # requester's note on a re-request (approvers see it)
+    via_standing: str | None = None  # auto-granted by this StandingApproval id
+    summary: str | None = None  # what approvers see INSTEAD of the prompt
+    summary_source: Literal["model", "requester", "template"] | None = None
+    shared: bool = True  # False: requester hasn't released it to approvers yet
 
 
 @runtime_checkable
@@ -366,14 +375,30 @@ class ApprovalStore(Protocol):
         approvers: ApproverPolicy,
         skill_digest: str | None = None,
         expires_at: float | None = None,
-    ) -> Approval: ...
+        decision_deadline: float | None = None,
+        supersedes: str | None = None,
+        justification: str | None = None,
+        summary: str | None = None,
+        summary_source: Literal["model", "requester", "template"] | None = None,
+        shared: bool = True,
+    ) -> Approval:
+        """Idempotent while a REQUESTED approval exists for (session, skill, gate)."""
+        ...
 
     async def get(self, approval_id: str) -> Approval | None: ...
 
     async def find(self, *, session_id: str, skill: str | None, gate: str) -> Approval | None: ...
 
     async def decide(
-        self, approval_id: str, *, granted: bool, decided_by: str, note: str | None = None
+        self,
+        approval_id: str,
+        *,
+        granted: bool,
+        decided_by: str,
+        note: str | None = None,
+        effective_at: float | None = None,
+        expires_at: float | None = None,
+        via_standing: str | None = None,
     ) -> Approval:
         """Raw state change, no authorization. Callers go through hollow.core.rbac.decide()."""
         ...
@@ -383,7 +408,31 @@ class ApprovalStore(Protocol):
         ...
 
     async def expire_due(self, now: float) -> Sequence[Approval]:
-        """Sweeper: mark REQUESTED approvals with expires_at <= now as EXPIRED; return them."""
+        """Sweeper: mark REQUESTED approvals whose decision_deadline <= now as EXPIRED (falling
+        back to expires_at for approvals created before v2); return them."""
+        ...
+
+    async def update_summary(
+        self,
+        approval_id: str,
+        *,
+        summary: str,
+        source: Literal["model", "requester", "template"],
+        shared: bool,
+    ) -> Approval:
+        """Only while REQUESTED. Raises ValueError otherwise."""
+        ...
+
+    async def extend_deadline(self, approval_id: str, *, deadline: float, by: str) -> Approval:
+        """Only while REQUESTED; deadline must move later. Recorded via note/audit by caller."""
+        ...
+
+    async def set_reminder(self, approval_id: str, *, approver: str, remind_at: float) -> None:
+        """Per-approver snooze ("decide later"). Replaces that approver's previous reminder."""
+        ...
+
+    async def due_reminders(self, now: float) -> Sequence[tuple[str, str, float]]:
+        """(approval_id, approver, remind_at) that are due; each returned once (then cleared)."""
         ...
 
     async def list_for_session(self, session_id: str) -> Sequence[Approval]: ...
@@ -585,7 +634,13 @@ class Outbox(Protocol):
     """Reliable at-least-once delivery (e.g. "tell the platform to resume session X")."""
 
     async def enqueue(
-        self, topic: str, key: str, payload: Mapping[str, Any], *, dedupe_key: str
+        self,
+        topic: str,
+        key: str,
+        payload: Mapping[str, Any],
+        *,
+        dedupe_key: str,
+        not_before: float | None = None,  # epoch seconds; not claimable before this
     ) -> None: ...
 
     async def claim(self, topic: str, limit: int, lease_s: float) -> Sequence[OutboxMessage]: ...
@@ -729,3 +784,56 @@ class AuditLog(Protocol):
         since: float | None = None,
         limit: int = 100,
     ) -> Sequence[AuditRecord]: ...
+
+
+# ---------------------------------------------------------------------------
+# Approvals v2: standing approvals + summarizer (docs/approvals-v2.md)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StandingApproval:
+    """'Approve all requests from <requester> for <gate> [and <skill>] between starts/ends.'
+    Created by someone who satisfies the gate's ApproverPolicy. Matching ASK requests are
+    created already GRANTED with via_standing=<id> (still real Approval rows for audit)."""
+
+    id: str
+    requester: str  # Principal.subject the standing approval covers
+    gate: str
+    skill: str | None  # None = any skill requiring this gate
+    created_by: str
+    starts_at: float
+    ends_at: float
+    note: str | None = None
+    revoked_at: float | None = None
+    revoked_by: str | None = None
+
+    def active(self, now: float) -> bool:
+        return self.revoked_at is None and self.starts_at <= now < self.ends_at
+
+
+@runtime_checkable
+class StandingApprovalStore(Protocol):
+    async def create(self, standing: StandingApproval) -> StandingApproval: ...
+
+    async def get(self, standing_id: str) -> StandingApproval | None: ...
+
+    async def find_active(
+        self, *, requester: str, gate: str, skill: str | None, now: float
+    ) -> StandingApproval | None:
+        """Most specific match first (skill-scoped before gate-wide)."""
+        ...
+
+    async def list(
+        self, *, created_by: str | None = None, active_at: float | None = None
+    ) -> Sequence[StandingApproval]: ...
+
+    async def revoke(self, standing_id: str, *, by: str, at: float) -> StandingApproval: ...
+
+
+@runtime_checkable
+class Summarizer(Protocol):
+    """Writes the 1-2 sentence description approvers see INSTEAD of the raw prompt. Must not
+    quote the prompt or include personal data, credentials or content details."""
+
+    async def summarize(self, *, prompt: str, skill: str | None, gate: str, reason: str) -> str: ...
