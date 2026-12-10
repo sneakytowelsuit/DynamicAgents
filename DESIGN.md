@@ -82,3 +82,18 @@ hollow.yaml   runtime config
 * `LD_LIBRARY_PATH` exposes libstdc++/zlib/openssl to manylinux wheels, in the dev shell only.
 * uv is pinned to the Nix interpreter (`UV_PYTHON`, `UV_PYTHON_DOWNLOADS=never`), and the
   venv lives at `./.venv` so VS Code picks it up.
+
+## Claude Agent SDK: verified behaviour (SDK 0.2.190, CLI 2.1.336, `scripts/probe_skill_tool.py`)
+
+* The skill tool is named `Skill`, with input `{"skill": "<name>", "args"?: "<str>"}`.
+* Skills are discovered only at `<cwd or add_dir>/.claude/skills/<name>/SKILL.md`.
+* Isolation needs all of these settings together: `setting_sources=["project"]` (keeps out `~/.claude`),
+  `skills=[visible names]` (keeps out the skills bundled with the CLI), `strict_mcp_config=True` (keeps out the claude.ai
+  connectors), and `tools=[...]` including `"Skill"`.
+* In the default permission mode, a Skill call is **denied unless a hook explicitly allows it**.
+  When a hook denies it, the body never loads, and the model sees `PreToolUse:Skill hook error: <reason>`.
+* Without the Skill tool, the model `Read`s `SKILL.md` directly. The bypass protection is required.
+* UserPromptSubmit `{"decision":"block","reason":...}` stops the turn with no model call and $0 cost.
+  `additionalContext` reaches the model.
+* A custom string `system_prompt` still receives the skill listing, because it is sent as a context attachment.
+* `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK=1` and `cli_path=$HOLLOW_CLAUDE_CLI` are needed on NixOS.

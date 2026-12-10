@@ -66,3 +66,18 @@ def test_pluggable_extractor():
     assert led.permits("run_shell", {"cmd": "git x"})
     assert not led.permits("run_shell", {"cmd": "rm x"})
     assert not led.permits("unknown_tool", {"cmd": "git x"})
+
+
+def test_prefix_dir_pattern_rejects_parent_traversal():
+    from hollow.core.ledger import SessionLedger
+    from hollow.core.types import SkillManifest
+
+    led = SessionLedger(["Skill"])
+    led.unlock(SkillManifest(name="s", description="d", source="t",
+                             allowed_tools=("Bash(python3 .claude/skills/s/scripts/:*)",)))
+    ok = "python3 .claude/skills/s/scripts/run.py 1.0"
+    assert led.permits("Bash", {"command": ok})
+    assert led.permits("Bash", {"command": ok + " 2>&1"})
+    assert not led.permits("Bash", {"command": "python3 .claude/skills/s/scripts/../../../x.py"})
+    assert not led.permits("Bash", {"command": ok + " > /tmp/out"})
+    assert not led.permits("Bash", {"command": ok + " < /etc/passwd"})

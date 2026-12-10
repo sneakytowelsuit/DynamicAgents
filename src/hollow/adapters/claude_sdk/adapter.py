@@ -1,0 +1,341 @@
+"""ClaudeSDKAdapter: runs hollow requests on the Claude Agent SDK.
+
+One long-lived adapter object serves N concurrent sessions (state is keyed by session id; no
+module globals). Each session keeps a ClaudeSDKClient alive across turns, so the model keeps
+context; the client is rebuilt (with `resume`) only if the visible skill set changes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import re
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ClaudeSDKClient,
+    HookMatcher,
+    ResultMessage,
+    SystemMessage,
+    TextBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
+
+from hollow.adapters.claude_sdk.hooks import HookLogic
+from hollow.adapters.claude_sdk.session import SessionState
+from hollow.core.gates import GateEngine
+from hollow.core.ledger import SessionLedger
+from hollow.core.types import CapabilityLedger, HollowEvent, Plan
+
+log = logging.getLogger(__name__)
+
+DEFAULT_BASE_PROMPT = Path(__file__).resolve().parent.parent / "prompts" / "base.md"
+DEFAULT_BASE_TOOLS = ("Skill", "Read", "Glob", "Grep")
+_TOOL_NAME = re.compile(r"^([A-Za-z0-9_*.\-]+)")
+_END = object()
+
+
+def tool_names(patterns: Sequence[str]) -> list[str]:
+    """`Bash(git:*)` -> `Bash`. Wildcard tool names (mcp__x__*) cannot be listed, so skipped."""
+    out: list[str] = []
+    for p in patterns:
+        m = _TOOL_NAME.match(p.strip())
+        if m and "*" not in m.group(1) and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+class ClaudeSDKAdapter:
+    name = "claude_sdk"
+
+    def __init__(
+        self,
+        engine: GateEngine,
+        *,
+        base_tools: Sequence[str] = DEFAULT_BASE_TOOLS,
+        base_prompt: str | Path | None = None,
+        model: str | None = None,
+        cli_path: str | Path | None = None,
+        precondition_gates: Sequence[str] = (),
+        skills_subdir: str = ".claude/skills",
+        ledger_factory: Callable[[Sequence[str]], CapabilityLedger] = SessionLedger,
+        confine_files: bool = True,
+        extra_read_roots: Sequence[Path] = (),
+        permission_mode: str = "default",
+        max_turns: int | None = None,
+        sdk_options: Mapping[str, Any] | None = None,
+        resume_ids: Mapping[str, str] | None = None,
+    ):
+        self.engine = engine
+        self.base_tools = tuple(dict.fromkeys(("Skill", *base_tools)))
+        if base_prompt is None:
+            base_prompt = DEFAULT_BASE_PROMPT
+        self.base_prompt = (
+            base_prompt
+            if isinstance(base_prompt, str) and "\n" in base_prompt
+            else Path(base_prompt).read_text()
+        )
+        self.model = model
+        self.cli_path = cli_path or os.environ.get("HOLLOW_CLAUDE_CLI")
+        self.precondition_gates = tuple(precondition_gates)
+        self.skills_subdir = skills_subdir
+        self.ledger_factory = ledger_factory
+        self.confine_files = confine_files
+        self.extra_read_roots = tuple(extra_read_roots)
+        self.permission_mode = permission_mode
+        self.max_turns = max_turns
+        self.sdk_options = dict(sdk_options or {})
+        self._sessions: dict[str, SessionState] = {}
+        self._resume: dict[str, str] = dict(resume_ids or {})
+
+    @classmethod
+    def from_config(cls, config: Any, engine: GateEngine, **overrides: Any) -> ClaudeSDKAdapter:
+        """Build from HollowConfig; `config.harness` keys: model, base_prompt, cli_path,
+        confine_files, extra_read_roots, permission_mode, max_turns, sdk_options."""
+        h = dict(config.harness)
+        kw: dict[str, Any] = dict(
+            base_tools=config.base_tools,
+            precondition_gates=config.preconditions,
+            skills_subdir=config.skills_subdir,
+            model=h.get("model"),
+            base_prompt=h.get("base_prompt"),
+            cli_path=h.get("cli_path"),
+            confine_files=h.get("confine_files", True),
+            extra_read_roots=[Path(p) for p in h.get("extra_read_roots", [])],
+            permission_mode=h.get("permission_mode", "default"),
+            max_turns=h.get("max_turns"),
+            sdk_options=h.get("sdk_options"),
+        )
+        kw.update(overrides)
+        return cls(engine, **kw)
+
+    def factory(self, plan: Plan) -> ClaudeSDKAdapter:
+        """AdapterFactory for HollowRuntime: one shared adapter serves every session."""
+        return self
+
+    # -- session registry ---------------------------------------------------------------
+
+    def sdk_session_id(self, session_id: str) -> str | None:
+        st = self._sessions.get(session_id)
+        return (st.sdk_session_id if st else None) or self._resume.get(session_id)
+
+    def set_resume(self, session_id: str, sdk_session_id: str) -> None:
+        """Resume a stored SDK conversation the next time this session connects."""
+        self._resume[session_id] = sdk_session_id
+
+    def loaded_skills(self, session_id: str) -> set[str]:
+        st = self._sessions.get(session_id)
+        return set(st.loaded) if st else set()
+
+    async def close_session(self, session_id: str) -> None:
+        st = self._sessions.pop(session_id, None)
+        if st is not None:
+            await self._disconnect(st)
+
+    async def aclose(self) -> None:
+        for sid in list(self._sessions):
+            await self.close_session(sid)
+
+    @staticmethod
+    async def _disconnect(st: SessionState) -> None:
+        client, st.client, st.signature = st.client, None, None
+        if client is not None:
+            with contextlib.suppress(Exception):
+                await client.disconnect()
+
+    def _state(self, plan: Plan, workspace: Path) -> SessionState:
+        sid = plan.request.session_id
+        st = self._sessions.get(sid)
+        if st is None:
+            st = SessionState(
+                session_id=sid,
+                workspace=workspace,
+                skills_dir=workspace / self.skills_subdir,
+                ledger=self.ledger_factory(self.base_tools),
+                sdk_session_id=self._resume.get(sid),
+            )
+            self._sessions[sid] = st
+        return st
+
+    # -- options ------------------------------------------------------------------------
+
+    def tools_for(self, plan: Plan) -> list[str]:
+        """base tools plus every tool any visible skill could unlock (the hooks gate use)."""
+        names = list(self.base_tools)
+        for m in plan.visible_skills:
+            names += [t for t in tool_names(m.allowed_tools) if t not in names]
+        return names
+
+    def build_options(self, st: SessionState, plan: Plan, hooks: HookLogic) -> ClaudeAgentOptions:
+        st.workspace.mkdir(parents=True, exist_ok=True)
+        kw: dict[str, Any] = dict(
+            cwd=st.workspace,
+            tools=self.tools_for(plan),  # must include "Skill" or the tool is absent
+            skills=[m.name for m in plan.visible_skills],  # hides the CLI's bundled skills
+            setting_sources=["project"],  # never ~/.claude; project = the session workspace
+            strict_mcp_config=True,  # no claude.ai connectors / user MCP servers
+            system_prompt=self.base_prompt,
+            permission_mode=self.permission_mode,
+            hooks={
+                "PreToolUse": [HookMatcher(matcher=None, hooks=[hooks.pre_tool_use])],
+                "UserPromptSubmit": [HookMatcher(matcher=None, hooks=[hooks.user_prompt_submit])],
+            },
+            env={"CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK": "1"},
+        )
+        if self.model:
+            kw["model"] = self.model
+        if self.cli_path:
+            kw["cli_path"] = self.cli_path
+        if self.max_turns:
+            kw["max_turns"] = self.max_turns
+        if st.sdk_session_id:
+            kw["resume"] = st.sdk_session_id
+        kw.update(self.sdk_options)
+        return ClaudeAgentOptions(**kw)
+
+    def _hooks(self, st: SessionState) -> HookLogic:
+        return HookLogic(
+            st,
+            self.engine,
+            precondition_gates=self.precondition_gates,
+            ledger_factory=self.ledger_factory,
+            confine_files=self.confine_files,
+            extra_roots=self.extra_read_roots,
+            skills_subdir=self.skills_subdir,
+        )
+
+    async def _ensure_client(self, st: SessionState, plan: Plan) -> ClaudeSDKClient:
+        signature = (tuple(m.name for m in plan.visible_skills), tuple(self.tools_for(plan)))
+        if st.client is not None and st.signature == signature:
+            return st.client
+        await self._disconnect(st)  # visible set changed: reconnect, keeping the conversation
+        client = ClaudeSDKClient(self.build_options(st, plan, self._hooks(st)))
+        await client.connect()
+        st.client, st.signature = client, signature
+        st.interrupt = client.interrupt
+        return client
+
+    # -- run ----------------------------------------------------------------------------
+
+    async def run(self, plan: Plan, workspace: Path) -> AsyncIterator[HollowEvent]:
+        req = plan.request
+
+        def ev(type_: Any, **data: Any) -> HollowEvent:
+            return HollowEvent(type_, req.session_id, req.request_id, data)
+
+        if plan.halted:
+            yield ev("halted", reasons=list(plan.halt_reasons))
+            yield ev("done", halted=True)
+            return
+
+        st = self._state(plan, workspace)
+        async with st.lock:
+            st.update_plan(plan)
+            while not st.queue.empty():  # stale events from a cancelled turn
+                st.queue.get_nowait()
+            reader: asyncio.Task[None] | None = None
+            try:
+                client = await self._ensure_client(st, plan)
+                await client.query(req.prompt)
+                reader = asyncio.create_task(self._pump(client, st))
+                async for event in self._drain(st, ev):
+                    yield event
+                if st.halt_reasons is not None:
+                    await self._disconnect(st)  # interrupted client: reconnect (resume) next turn
+            except Exception as e:
+                log.exception("claude_sdk run failed")
+                yield ev("error", message=f"{type(e).__name__}: {e}")
+                await self._disconnect(st)
+            finally:
+                if reader is not None and not reader.done():
+                    reader.cancel()
+                    await self._disconnect(st)  # abandoned mid-turn: drop the client
+
+    @staticmethod
+    async def _pump(client: ClaudeSDKClient, st: SessionState) -> None:
+        try:
+            async for msg in client.receive_response():
+                st.queue.put_nowait(("msg", msg))
+        except Exception as e:
+            st.queue.put_nowait(("exc", e))
+        finally:
+            st.queue.put_nowait(("end", _END))
+
+    async def _drain(self, st: SessionState, ev: Callable[..., HollowEvent]):
+        saw_result = False
+        while True:
+            kind, item = await st.queue.get()
+            if kind == "event":
+                yield item
+            elif kind == "msg":
+                for e in self.map_message(item, st, ev):
+                    saw_result = saw_result or e.type == "done"
+                    yield e
+            elif kind == "exc":
+                yield ev("error", message=f"{type(item).__name__}: {item}")
+            else:
+                break
+        if st.halt_reasons is not None and not saw_result:
+            yield ev("done", halted=True)
+        elif not saw_result:
+            yield ev("done", interrupted=True)
+
+    def map_message(
+        self, msg: Any, st: SessionState, ev: Callable[..., HollowEvent]
+    ) -> list[HollowEvent]:
+        out: list[HollowEvent] = []
+        if isinstance(msg, AssistantMessage):
+            if msg.parent_tool_use_id is None:
+                for b in msg.content:
+                    if isinstance(b, TextBlock) and b.text:
+                        out.append(ev("text", text=b.text))
+                    elif isinstance(b, ToolUseBlock):
+                        out.append(ev("tool_use", id=b.id, name=b.name, input=dict(b.input)))
+        elif isinstance(msg, UserMessage) and isinstance(msg.content, list):
+            for b in msg.content:
+                if isinstance(b, ToolResultBlock):
+                    out.append(
+                        ev(
+                            "tool_result",
+                            tool_use_id=b.tool_use_id,
+                            content=_flatten(b.content),
+                            is_error=bool(b.is_error),
+                        )
+                    )
+        elif isinstance(msg, ResultMessage):
+            st.sdk_session_id = msg.session_id or st.sdk_session_id
+            halted = st.halt_reasons is not None
+            if msg.is_error and not halted and msg.subtype != "error_max_turns":
+                out.append(ev("error", message=f"{msg.subtype}: {msg.result or ''}".strip()))
+            out.append(
+                ev(
+                    "done",
+                    halted=halted,
+                    subtype=msg.subtype,
+                    is_error=msg.is_error,
+                    cost_usd=msg.total_cost_usd,
+                    usage=msg.usage,
+                    num_turns=msg.num_turns,
+                    duration_ms=msg.duration_ms,
+                    sdk_session_id=msg.session_id,
+                )
+            )
+        elif isinstance(msg, SystemMessage):
+            pass
+        return out
+
+
+def _flatten(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(c.get("text", "") if isinstance(c, dict) else str(c) for c in content)
+    return "" if content is None else str(content)

@@ -1,0 +1,314 @@
+"""`hollow` REPL: a multi-turn session over HollowRuntime + the Claude SDK adapter."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import sys
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from rich.console import Console
+from rich.markup import escape
+from rich.panel import Panel
+
+from hollow.adapters.claude_sdk import ClaudeSDKAdapter
+from hollow.core.approvals import InMemoryApprovalStore
+from hollow.core.config import HollowConfig, import_gate_modules, load_config
+from hollow.core.gates import GateEngine, default_registry
+from hollow.core.runtime import HollowRuntime
+from hollow.core.types import (
+    ApprovalState,
+    HollowEvent,
+    Policy,
+    Principal,
+    RequestContext,
+)
+from hollow.router import build_router
+from hollow.sources import LocalSkillSource
+
+HELP = """[bold]Commands[/bold]
+  /skills                 visible and hidden skills (and why)
+  /approvals              approvals in this session
+  /approve <id> [note]    grant an approval
+  /reject <id> [note]     reject an approval
+  /whoami                 principal and policy
+  /policy allow|deny <glob>   adjust skill policy for this session
+  /new                    start a new session
+  /quit                   exit"""
+
+
+@dataclass
+class ReplState:
+    config: HollowConfig
+    runtime: HollowRuntime
+    adapter: ClaudeSDKAdapter
+    approvals: InMemoryApprovalStore
+    principal: Principal
+    console: Console
+    session_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    allow: list[str] = field(default_factory=lambda: ["*"])
+    deny: list[str] = field(default_factory=list)
+    last_plan: dict[str, Any] | None = None
+    pending_retry: list[str] = field(default_factory=list)
+
+    def policy(self) -> Policy:
+        return Policy(allow_skills=tuple(self.allow), deny_skills=tuple(self.deny))
+
+    def context(self, prompt: str) -> RequestContext:
+        return RequestContext(
+            self.session_id,
+            uuid.uuid4().hex[:8],
+            self.principal,
+            prompt,
+            self.policy(),
+            approvals=self.approvals,
+        )
+
+
+def build_state(
+    config_path: str,
+    *,
+    user: str,
+    roles: Sequence[str],
+    model: str | None,
+    no_router: bool,
+    console: Console,
+) -> ReplState:
+    config = load_config(config_path)
+    # gate_modules (e.g. `gates.example`) resolve relative to the config file's directory
+    cfg_dir = str(Path(config_path).resolve().parent)
+    if cfg_dir not in sys.path:
+        sys.path.insert(0, cfg_dir)
+    import_gate_modules(config)
+    approvals = InMemoryApprovalStore()
+    engine = GateEngine(default_registry, approvals, timeout_s=config.gate_timeout_s)
+    overrides: dict[str, Any] = {"model": model} if model else {}
+    adapter = ClaudeSDKAdapter.from_config(config, engine, **overrides)
+    sources = [LocalSkillSource(s.path) for s in config.skills if s.type == "local"]
+    router = None if no_router else build_router(config.router)
+    runtime = HollowRuntime(config, sources, engine, router, adapter.factory)
+    return ReplState(
+        config,
+        runtime,
+        adapter,
+        approvals,
+        Principal(user, name=user, roles=frozenset(roles)),
+        console,
+    )
+
+
+# -- rendering ---------------------------------------------------------------------------
+
+
+def render_event(st: ReplState, e: HollowEvent) -> None:
+    c, d = st.console, e.data
+    if e.type == "text":
+        c.print(escape(d["text"]))
+    elif e.type == "tool_use":
+        c.print(f"[dim]tool {d['name']}: {escape(str(d['input'])[:160])}[/dim]")
+    elif e.type == "tool_result":
+        style = "red" if d.get("is_error") else "dim"
+        c.print(f"[{style}]  -> {escape(str(d['content'])[:160])}[/{style}]")
+    elif e.type == "plan":
+        st.last_plan = dict(d)
+        if d.get("hidden") or d.get("notes"):
+            hidden = ", ".join(f"{k}" for k in d["hidden"])
+            c.print(f"[dim]plan: visible={d['visible']} hidden=[{escape(hidden)}][/dim]")
+    elif e.type == "gate":
+        verdict = d["verdict"]
+        color = {"allow": "green", "deny": "red", "pending": "yellow"}[verdict]
+        who = d["skill"] or "(preconditions)"
+        line = f"[bold {color}]gate {d['stage']} {who}: {verdict}{' HALT' if d['halt'] else ''}[/]"
+        for r in d["reasons"]:
+            line += f"\n  [{color}]- {escape(r)}[/{color}]"
+        c.print(Panel(line, border_style=color, padding=(0, 1)))
+    elif e.type == "skill_loaded":
+        c.print(
+            f"[green]skill loaded: {d['skill']}[/green] unlocks={d.get('unlocked_tools') or '-'}"
+        )
+    elif e.type == "approval_requested":
+        st.pending_retry.append(d["skill"] or "")
+        c.print(
+            f"[yellow]approval requested {d['approval_id']} ({d['skill']}): "
+            f"{escape(str(d['reason']))}[/yellow]"
+        )
+    elif e.type == "halted":
+        c.print(f"[bold red]HALTED: {escape('; '.join(d['reasons']))}[/bold red]")
+    elif e.type == "error":
+        c.print(f"[bold red]error: {escape(str(d['message']))}[/bold red]")
+    elif e.type == "done":
+        if d.get("cost_usd") is not None:
+            c.print(f"[dim]done: ${d['cost_usd']:.4f}, {d.get('num_turns')} turns[/dim]")
+
+
+async def run_turn(st: ReplState, prompt: str) -> None:
+    st.pending_retry = []
+    async for e in st.runtime.run(st.context(prompt)):
+        render_event(st, e)
+    await offer_approvals(st)
+
+
+async def offer_approvals(st: ReplState) -> None:
+    """ASK-mode gates: let the user approve inline, then have the agent retry."""
+    pending = [
+        a
+        for a in await st.approvals.list_for_session(st.session_id)
+        if a.state is ApprovalState.REQUESTED
+    ]
+    granted: list[str] = []
+    for a in pending:
+        ans = await asyncio.to_thread(
+            input, f"Approve '{a.gate}' for skill '{a.skill}' ({a.reason})? [y/N] "
+        )
+        if ans.strip().lower() in ("y", "yes"):
+            await st.approvals.decide(a.id, granted=True, decided_by=st.principal.subject)
+            granted.append(a.skill or "")
+            st.console.print(f"[green]approved {a.id}[/green]")
+        else:
+            await st.approvals.decide(a.id, granted=False, decided_by=st.principal.subject)
+            st.console.print(f"[red]rejected {a.id}[/red]")
+    if granted:
+        names = ", ".join(sorted(set(granted)))
+        await run_turn(
+            st, f"Approval was granted for: {names}. Please retry the request I made before."
+        )
+
+
+# -- commands ----------------------------------------------------------------------------
+
+
+async def cmd_skills(st: ReplState) -> None:
+    c = st.console
+    all_skills = await st.runtime.sources.list_skills()
+    plan = await st.runtime.preflight(st.context(""))
+    hidden = dict(plan.hidden_skills)
+    loaded = st.adapter.loaded_skills(st.session_id)
+    for m in all_skills:
+        reqs = f" requires={list(m.requires)}" if m.requires else ""
+        if m.name in hidden:
+            c.print(f"[red]hidden[/red]  {m.name}{reqs}  [dim]{escape(hidden[m.name])}[/dim]")
+        else:
+            mark = "[green]loaded[/green]" if m.name in loaded else "visible"
+            c.print(f"{mark}  {m.name}{reqs}  [dim]{escape(m.description[:70])}[/dim]")
+    if plan.halted:
+        c.print(f"[red]preconditions halt: {escape('; '.join(plan.halt_reasons))}[/red]")
+
+
+async def cmd_approvals(st: ReplState) -> None:
+    items = await st.approvals.list_for_session(st.session_id)
+    if not items:
+        st.console.print("[dim]no approvals[/dim]")
+    for a in items:
+        note = f" note={a.note}" if a.note else ""
+        st.console.print(f"{a.id}  {a.state.value}  skill={a.skill} gate={a.gate}{note}")
+
+
+async def cmd_decide(st: ReplState, args: list[str], granted: bool) -> None:
+    if not args:
+        st.console.print("usage: /approve|/reject <id> [note]")
+        return
+    try:
+        a = await st.approvals.decide(
+            args[0],
+            granted=granted,
+            decided_by=st.principal.subject,
+            note=" ".join(args[1:]) or None,
+        )
+    except (KeyError, ValueError) as e:
+        st.console.print(f"[red]{escape(str(e))}[/red]")
+        return
+    st.console.print(f"{a.id} -> {a.state.value}")
+    if granted:
+        await run_turn(
+            st, f"Approval was granted for: {a.skill}. Please retry what I asked before."
+        )
+
+
+async def handle_command(st: ReplState, line: str) -> bool:
+    """Returns False to quit."""
+    cmd, *args = line.split()
+    c = st.console
+    if cmd in ("/quit", "/exit", "/q"):
+        return False
+    if cmd == "/help":
+        c.print(HELP)
+    elif cmd == "/skills":
+        await cmd_skills(st)
+    elif cmd == "/approvals":
+        await cmd_approvals(st)
+    elif cmd in ("/approve", "/reject"):
+        await cmd_decide(st, args, cmd == "/approve")
+    elif cmd == "/whoami":
+        p = st.principal
+        c.print(f"user={p.subject} roles={sorted(p.roles)} session={st.session_id}")
+        c.print(f"policy allow={st.allow} deny={st.deny}")
+    elif cmd == "/policy" and len(args) == 2 and args[0] in ("allow", "deny"):
+        target = st.allow if args[0] == "allow" else st.deny
+        if args[0] == "allow" and target == ["*"]:
+            target.clear()
+        target.append(args[1])
+        c.print(f"policy allow={st.allow} deny={st.deny}")
+    elif cmd == "/policy":
+        c.print("usage: /policy allow|deny <glob>")
+    elif cmd == "/new":
+        await st.adapter.close_session(st.session_id)
+        st.session_id = uuid.uuid4().hex[:12]
+        c.print(f"[dim]new session {st.session_id}[/dim]")
+    else:
+        c.print(f"unknown command {escape(cmd)}; try /help")
+    return True
+
+
+async def repl(st: ReplState) -> None:
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.history import InMemoryHistory
+
+    session: PromptSession[str] = PromptSession(history=InMemoryHistory())
+    st.console.print(
+        f"[bold]hollow[/bold] session {st.session_id} as {st.principal.subject}. /help"
+    )
+    try:
+        while True:
+            try:
+                line = (await session.prompt_async("hollow> ")).strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if not line:
+                continue
+            if line.startswith("/"):
+                if not await handle_command(st, line):
+                    break
+            else:
+                await run_turn(st, line)
+    finally:
+        await st.adapter.aclose()
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(prog="hollow", description="hollow agent REPL")
+    ap.add_argument("--config", default="hollow.yaml")
+    ap.add_argument("--user", default=getpass.getuser())
+    ap.add_argument("--roles", default="", help="comma-separated roles, e.g. oncall,dev")
+    ap.add_argument("--model", default=None)
+    ap.add_argument("--no-router", action="store_true")
+    ns = ap.parse_args(argv)
+    if not Path(ns.config).exists():
+        print(f"note: {ns.config} not found, using defaults", file=sys.stderr)
+    st = build_state(
+        ns.config,
+        user=ns.user,
+        roles=[r for r in ns.roles.split(",") if r],
+        model=ns.model,
+        no_router=ns.no_router,
+        console=Console(),
+    )
+    asyncio.run(repl(st))
+
+
+if __name__ == "__main__":
+    main()

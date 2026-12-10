@@ -1,0 +1,244 @@
+"""Hook logic: gate enforcement for the Claude SDK. Pure async functions over SessionState, so
+they are unit-testable without the SDK or the network.
+
+Hook outputs follow the shapes verified against the CLI (see scripts/probe_skill_tool.py):
+  PreToolUse allow/deny -> {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                            "permissionDecision": "allow"|"deny", "permissionDecisionReason": ...}}
+  UserPromptSubmit block -> {"decision": "block", "reason": ...}
+  UserPromptSubmit context -> {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                            "additionalContext": ...}}
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from hollow.adapters.claude_sdk.session import SessionState
+from hollow.core.gates import GateEngine
+from hollow.core.runtime import decision_summary
+from hollow.core.types import CapabilityLedger, Decision, SkillManifest, Stage, Verdict
+
+SKILL_TOOL = "Skill"
+FILE_TOOLS = frozenset({"Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS"})
+_PATH_KEYS = ("file_path", "path", "notebook_path")
+_NO_BYPASS = (
+    " Do not try to read the skill's files or work around this; tell the user what was blocked."
+)
+
+
+def pre_decision(allow: bool, reason: str | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "allow" if allow else "deny",
+    }
+    if reason:
+        out["permissionDecisionReason"] = reason
+    return {"hookSpecificOutput": out}
+
+
+class HookLogic:
+    def __init__(
+        self,
+        state: SessionState,
+        engine: GateEngine,
+        *,
+        precondition_gates: Sequence[str] = (),
+        ledger_factory: Callable[[Sequence[str]], CapabilityLedger] | None = None,
+        confine_files: bool = True,
+        extra_roots: Sequence[Path] = (),
+        skills_subdir: str = ".claude/skills",
+    ):
+        self.state = state
+        self.engine = engine
+        self.precondition_gates = tuple(precondition_gates)
+        self.ledger_factory = ledger_factory
+        self.confine_files = confine_files
+        self.extra_roots = tuple(extra_roots)
+        self.skills_subdir = skills_subdir.strip("/")
+
+    # -- PreToolUse ------------------------------------------------------------------
+
+    async def pre_tool_use(self, input_data: Mapping[str, Any], *_: Any) -> dict[str, Any]:
+        name = input_data.get("tool_name", "")
+        tool_input = input_data.get("tool_input") or {}
+        try:
+            if name == SKILL_TOOL:
+                return await self._on_skill(tool_input)
+            return self._on_tool(name, tool_input)
+        except Exception as e:  # fail closed
+            return pre_decision(False, f"hollow hook error ({type(e).__name__}: {e}); blocked.")
+
+    async def _on_skill(self, tool_input: Mapping[str, Any]) -> dict[str, Any]:
+        st = self.state
+        assert st.plan is not None
+        skill_name = str(tool_input.get("skill") or tool_input.get("name") or "")
+        skill = st.visible.get(skill_name)
+        if skill is None:
+            return pre_decision(False, f"Skill '{skill_name}' is not available in this session.")
+        if skill_name in st.loaded:
+            return pre_decision(True)
+        decision = await self.engine.evaluate(Stage.LOAD, st.plan.request, skill)
+        st.emit("gate", **decision_summary(decision))
+        if decision.allowed:
+            st.ledger.unlock(skill)
+            st.loaded.add(skill_name)
+            st.emit(
+                "skill_loaded",
+                skill=skill_name,
+                unlocked_tools=list(skill.allowed_tools),
+            )
+            return pre_decision(True)
+        return await self._refuse_skill(skill, decision)
+
+    async def _refuse_skill(self, skill: SkillManifest, decision: Decision) -> dict[str, Any]:
+        st = self.state
+        reasons = "; ".join(r.rstrip(".") for r in decision.reasons) or "a gate denied it"
+        if decision.halt:
+            st.halt_reasons = decision.reasons or [reasons]
+            st.emit("halted", reasons=list(st.halt_reasons), skill=skill.name)
+            if st.interrupt is not None:
+                asyncio.create_task(st.interrupt())
+            return pre_decision(
+                False, f"Request halted: skill '{skill.name}' failed a required gate: {reasons}."
+            )
+        if decision.verdict is Verdict.PENDING:
+            for o in decision.outcomes:
+                if o.result.verdict is Verdict.PENDING:
+                    st.emit(
+                        "approval_requested",
+                        approval_id=o.result.approval_id,
+                        skill=skill.name,
+                        gate=o.gate,
+                        reason=o.result.reason,
+                    )
+            ids = ", ".join(
+                sorted({o.result.approval_id for o in decision.outcomes if o.result.approval_id})
+            )
+            return pre_decision(
+                False,
+                f"Skill '{skill.name}' needs approval before it can load ({reasons}). "
+                f"Approval id: {ids}. Tell the user it is waiting for approval and stop; "
+                f"they will tell you when it is granted." + _NO_BYPASS,
+            )
+        return pre_decision(
+            False, f"Skill '{skill.name}' was denied by a gate: {reasons}." + _NO_BYPASS
+        )
+
+    def _on_tool(self, name: str, tool_input: Mapping[str, Any]) -> dict[str, Any]:
+        st = self.state
+        blocked = self._skill_dir_violation(name, tool_input)
+        if blocked:
+            return pre_decision(
+                False,
+                f"Blocked: '{blocked}' is a skill that has not been loaded (or was denied). "
+                f"Skill files are only readable after the skill loads through the Skill tool."
+                + _NO_BYPASS,
+            )
+        if self.confine_files and name in FILE_TOOLS:
+            outside = self._outside_root(tool_input)
+            if outside:
+                return pre_decision(
+                    False, f"Blocked: {outside} is outside this session's workspace."
+                )
+        if st.ledger.permits(name, tool_input):
+            return pre_decision(True)
+        unlockers = self._unlockers(name, tool_input)
+        if unlockers:
+            hint = (
+                f" It would be unlocked by loading skill {', '.join(repr(u) for u in unlockers)}."
+            )
+        else:
+            hint = " No available skill unlocks it."
+        return pre_decision(False, f"Tool '{name}' is not permitted for this input.{hint}")
+
+    # -- bypass protection --------------------------------------------------------------
+
+    def _real(self, p: str) -> str:
+        base = self.state.workspace
+        return os.path.realpath(p if os.path.isabs(p) else base / p)
+
+    def _skill_dir_violation(self, tool: str, tool_input: Mapping[str, Any]) -> str | None:
+        """Name of the not-yet-loaded skill the call touches (or '<skills dir>')."""
+        st = self.state
+        root_raw = os.path.normpath(st.skills_dir)
+        root_real = os.path.realpath(st.skills_dir)
+        if tool == "Bash":
+            return self._bash_violation(str(tool_input.get("command", "")))
+        for p in self._paths(tool_input):
+            for root in {root_raw, root_real}:
+                joined = p if os.path.isabs(p) else st.workspace / p
+                cand = {os.path.normpath(joined), self._real(p)}
+                for c in cand:
+                    if c == root or c.startswith(root + os.sep):
+                        seg = c[len(root) :].lstrip(os.sep).split(os.sep)[0]
+                        if seg and seg in st.loaded:
+                            continue
+                        return seg or "<skills directory>"
+        return None
+
+    def _bash_violation(self, command: str) -> str | None:
+        st = self.state
+        roots = {self.skills_subdir, str(st.skills_dir), os.path.realpath(st.skills_dir)}
+        for r in roots:
+            for m in re.finditer(re.escape(r) + r"/?([^/\s'\"]*)", command):
+                if m.group(1) not in st.loaded:
+                    return m.group(1) or "<skills directory>"
+        return None
+
+    @staticmethod
+    def _paths(tool_input: Mapping[str, Any]) -> list[str]:
+        out = [tool_input[k] for k in _PATH_KEYS if isinstance(tool_input.get(k), str)]
+        pat = tool_input.get("pattern")
+        if isinstance(pat, str) and os.path.isabs(pat):
+            out.append(pat.split("*")[0] or "/")
+        return out
+
+    def _outside_root(self, tool_input: Mapping[str, Any]) -> str | None:
+        roots = [os.path.realpath(self.state.workspace), *map(os.path.realpath, self.extra_roots)]
+        for p in self._paths(tool_input):
+            rp = self._real(p)
+            if not any(rp == r or rp.startswith(r + os.sep) for r in roots):
+                return p
+        return None
+
+    def _unlockers(self, tool: str, tool_input: Mapping[str, Any]) -> list[str]:
+        st = self.state
+        if self.ledger_factory is None:
+            return []
+        out = []
+        for name, skill in st.visible.items():
+            if name in st.loaded or not skill.allowed_tools:
+                continue
+            probe = self.ledger_factory(())
+            probe.unlock(skill)
+            if probe.permits(tool, tool_input):
+                out.append(name)
+        return out
+
+    # -- UserPromptSubmit ------------------------------------------------------------
+
+    async def user_prompt_submit(self, input_data: Mapping[str, Any], *_: Any) -> dict[str, Any]:
+        st = self.state
+        assert st.plan is not None
+        if self.precondition_gates:
+            decision = await self.engine.preconditions(st.plan.request, self.precondition_gates)
+            if not decision.allowed:
+                st.emit("gate", **decision_summary(decision))
+                reasons = decision.reasons or ["precondition failed"]
+                st.halt_reasons = reasons
+                st.emit("halted", reasons=reasons)
+                return {"decision": "block", "reason": "; ".join(reasons)}
+        notes = st.plan.context_notes
+        if notes:
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit",
+                    "additionalContext": "\n".join(notes),
+                }
+            }
+        return {}

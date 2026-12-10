@@ -53,6 +53,17 @@ _SEPARATORS = re.compile(r"&&|\|\||(?<![>&])&(?![>&])|[;|\n`()]")
 _SHELL_TOOLS = frozenset({"bash", "shell", "run_command"})
 
 
+_PARENT_SEGMENT = re.compile(r"(^|/|\s)\.\.(/|\s|$)")
+# File redirections can write/read anywhere regardless of the command prefix; only allow
+# pure fd duplication like `2>&1` / `>&2`.
+_FD_DUP = re.compile(r"\d?>&\d")
+_REDIRECT = re.compile(r"[<>]")
+
+
+def has_file_redirection(segment: str) -> bool:
+    return bool(_REDIRECT.search(_FD_DUP.sub("", segment)))
+
+
 def split_shell_segments(command: str) -> list[str]:
     return [s.strip() for s in _SEPARATORS.split(command) if s.strip()]
 
@@ -71,6 +82,8 @@ def _arg_matches(arg_pattern: str, arg: str) -> bool:
         if not arg.startswith(prefix):
             return False
         rest = arg[len(prefix) :]
+        if _PARENT_SEGMENT.search(rest):
+            return False  # `scripts/:*` must not reach `scripts/../../elsewhere`
         return rest == "" or rest[0].isspace() or rest[0] == "/" or prefix.endswith("/")
     return fnmatchcase(arg, arg_pattern)
 
@@ -116,7 +129,8 @@ class SessionLedger:
         if tool_name.lower() in _SHELL_TOOLS:
             segments = split_shell_segments(arg)
             return bool(segments) and all(
-                any(_arg_matches(a, seg) for a in arg_patterns) for seg in segments
+                not has_file_redirection(seg) and any(_arg_matches(a, seg) for a in arg_patterns)
+                for seg in segments
             )
         return any(_arg_matches(a, arg) for a in arg_patterns)
 

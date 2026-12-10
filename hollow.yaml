@@ -1,0 +1,27 @@
+# hollow runtime configuration (schema: src/hollow/core/config.py; strict, unknown keys fail)
+skills:
+  - type: local
+    path: skills
+
+gate_modules:
+  - gates.example
+
+# Global gates evaluated before anything else, every turn. A failure halts the request.
+preconditions: []
+
+# Tools every session may use; skills unlock more via `allowed-tools` when they load.
+base_tools: [Skill, Read, Glob, Grep]
+
+# Router schema is defined in src/hollow/router/factory.py. Placeholder: triggers only.
+router:
+  kind: triggers
+
+# Claude SDK adapter settings (see ClaudeSDKAdapter.from_config).
+harness:
+  model: claude-opus-5-5
+  confine_files: true
+  permission_mode: default
+
+workspace_root: .state/sessions
+gate_timeout_s: 10.0
+skills_subdir: .claude/skills
