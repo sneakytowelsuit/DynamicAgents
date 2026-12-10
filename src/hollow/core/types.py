@@ -39,6 +39,9 @@ class SkillManifest:
     requires: tuple[str, ...] = ()
     on_deny: OnDeny | None = None
     triggers: str | None = None
+    # sha256 over the bundle's files (path-sorted). Approvals pin it: a skill edited while an
+    # approval waits must not inherit that approval.
+    digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -265,6 +268,9 @@ class Approval:
     state: ApprovalState = ApprovalState.REQUESTED
     decided_by: str | None = None
     note: str | None = None
+    skill_digest: str | None = None  # SkillManifest.digest at request time
+    created_at: float | None = None  # epoch seconds
+    expires_at: float | None = None  # a GRANTED approval past this is treated as absent
 
 
 @runtime_checkable
@@ -280,6 +286,8 @@ class ApprovalStore(Protocol):
         reason: str,
         requested_by: str,
         approvers: ApproverPolicy,
+        skill_digest: str | None = None,
+        expires_at: float | None = None,
     ) -> Approval: ...
 
     async def get(self, approval_id: str) -> Approval | None: ...
@@ -400,3 +408,135 @@ class HarnessAdapter(Protocol):
     name: str
 
     def run(self, plan: Plan, workspace: Path) -> AsyncIterator[HollowEvent]: ...
+
+
+# ---------------------------------------------------------------------------
+# Durable session state + resumable invocation (phase 3a)
+#
+# Hosting model: a platform (AgentCore, Lyzr, ...) runs the agent runtime and resumes a
+# session when a REST request arrives carrying the same session id, within some window. The
+# runtime must therefore work warm (in-memory state intact) AND cold (fresh process): all
+# state below lives behind these interfaces (memory impls for tests/REPL, Postgres for real).
+# The session id is the PLATFORM's id and is canonical everywhere.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SessionRecord:
+    id: str  # platform-supplied, canonical
+    owner: Principal
+    title: str
+    created_at: float
+    policy: Policy = field(default_factory=Policy)
+    harness: Mapping[str, Any] = field(default_factory=dict)  # e.g. {"claude_sdk_session": "..."}
+
+
+@dataclass(frozen=True)
+class StoredEvent:
+    """A HollowEvent once persisted: per-session monotonically increasing `seq`."""
+
+    seq: int
+    ts: float
+    event: HollowEvent
+
+
+@runtime_checkable
+class SessionStore(Protocol):
+    async def create(self, record: SessionRecord) -> SessionRecord: ...  # idempotent on id
+
+    async def get(self, session_id: str) -> SessionRecord | None: ...
+
+    async def list_for_owner(self, subject: str) -> Sequence[SessionRecord]: ...
+
+    async def set_harness(self, session_id: str, key: str, value: Any) -> None: ...
+
+    async def claim_request(self, session_id: str, request_id: str) -> bool:
+        """Idempotency: True the first time a request id is seen for the session."""
+        ...
+
+
+@runtime_checkable
+class EventLog(Protocol):
+    async def append(self, event: HollowEvent) -> StoredEvent: ...
+
+    async def since(
+        self, session_id: str, after_seq: int = 0, limit: int | None = None
+    ) -> Sequence[StoredEvent]: ...
+
+    def tail(self, session_id: str, after_seq: int = 0) -> AsyncIterator[StoredEvent]:
+        """Replay after `after_seq`, then follow live appends (from any process)."""
+        ...
+
+
+@runtime_checkable
+class TranscriptStore(Protocol):
+    """Opaque, harness-owned conversation transcripts (e.g. Claude SDK JSONL entries), so a
+    cold runtime can resume the model conversation. `key` is harness-defined."""
+
+    async def append(self, session_id: str, key: str, entries: Sequence[Mapping[str, Any]]) -> None:
+        ...
+
+    async def load(self, session_id: str, key: str) -> Sequence[Mapping[str, Any]] | None: ...
+
+
+@runtime_checkable
+class SessionLease(Protocol):
+    """At most one running turn per session across all processes."""
+
+    async def acquire(self, session_id: str, holder: str, ttl_s: float) -> bool: ...
+
+    async def release(self, session_id: str, holder: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class OutboxMessage:
+    id: str
+    topic: str  # e.g. "resume"
+    key: str  # e.g. session id
+    payload: Mapping[str, Any]
+    attempts: int = 0
+
+
+@runtime_checkable
+class Outbox(Protocol):
+    """Reliable at-least-once delivery (e.g. "tell the platform to resume session X")."""
+
+    async def enqueue(
+        self, topic: str, key: str, payload: Mapping[str, Any], *, dedupe_key: str
+    ) -> None: ...
+
+    async def claim(self, topic: str, limit: int, lease_s: float) -> Sequence[OutboxMessage]: ...
+
+    async def complete(self, message_id: str) -> None: ...
+
+    async def retry_later(self, message_id: str, error: str, delay_s: float) -> None: ...
+
+
+class InvokeKind(StrEnum):
+    MESSAGE = "message"  # a user prompt
+    APPROVAL_DECIDED = "approval_decided"  # control plane: an approval for this session changed
+    RESUME = "resume"  # continue whatever is pending (e.g. requester came back)
+
+
+@dataclass(frozen=True)
+class InvokeRequest:
+    """The one entry into an agent runtime. Same shape in-process and over REST."""
+
+    kind: InvokeKind
+    session_id: str
+    request_id: str  # idempotency key; platforms retry
+    principal: Principal  # who this turn acts as (always the session owner for continuations)
+    prompt: str | None = None
+    policy: Policy | None = None
+    approval_id: str | None = None
+    # Fresh user access token if the user is present; None when resumed by an approver's
+    # action. Tools in `user` identity mode must wait when this is None.
+    user_token: str | None = None
+
+
+@runtime_checkable
+class RuntimeClient(Protocol):
+    """How the control plane reaches a runtime: in-process (dev) or the platform's REST API.
+    Returns once accepted; events flow through the shared EventLog."""
+
+    async def invoke(self, request: InvokeRequest) -> None: ...

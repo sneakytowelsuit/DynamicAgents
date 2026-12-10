@@ -172,3 +172,38 @@ Event `data` payloads come from the runtime and the adapter. Each turn starts wi
 * **Attribution.** Hollow's append-only audit log, plus the `act` claim in tokens. The log
   chain runs: tool call → session → request → requester → approvals and approvers → identity
   mode → token jti.
+
+## Phase 3a: resumable sessions (agreed 2026-12-09, before the gateway and identity work)
+
+**Hosting assumption.** A platform such as AgentCore or Lyzr hosts the agent runtime. When a REST
+request arrives carrying a session ID, the platform resumes that session, within some window.
+The **platform's session ID is canonical**, and approvals always return to that same session.
+
+```
+ control plane (always on)                         agent runtime (platform-hosted, warm or cold)
+ ─ OIDC auth, session registry, approvals,         ─ POST /invocations {InvokeRequest}
+   inbox, SSE (tails EventLog)                     ─ warm: in-memory state; cold: rebuilds from stores
+ ─ approval decided ─▶ Outbox ─▶ RuntimeClient ──▶ ─ SessionLease (one turn per session), idempotent request_id
+                           (retries)                ─ writes events ─▶ EventLog ◀─ control-plane SSE tail
+                  └────────────── Postgres (SessionStore, EventLog, ApprovalStore, TranscriptStore, Outbox, Lease)
+```
+
+* **What is stored, behind the interfaces in `core/types.py`:** session records, the event log,
+  approvals, harness transcripts, the outbox and the lease. There are in-memory implementations
+  for tests and the REPL, and Postgres for real deployments, running from nixpkgs under
+  process-compose. The Postgres schema is versioned SQL migrations.
+* **Cold resume** rebuilds the session from stored data:
+  * The ledger is rebuilt from the stored `skill_loaded` events.
+  * Skills are materialized again. Each approval is pinned to `skill_digest`, so a skill changed
+    since the approval needs a new one.
+  * Every gate is re-evaluated, because conditions can change over weeks. Approvals are honoured
+    until `expires_at`.
+  * The Claude transcript comes back through the SDK's `session_store` option, backed by
+    `TranscriptStore`, with `resume=<sdk session id>`.
+* **Approval to resume:** the control plane records the decision and puts a `resume` message in
+  the outbox in the same transaction. A worker then delivers
+  `InvokeRequest(kind=approval_decided, principal=owner, user_token=None)`, retrying with backoff.
+* **Identity on resume:** with `user_token=None` (resumed by an approver's action), tools that run
+  as the user wait for the requester to return. That is the per-gate default for late resume.
+* **Temporal:** not adopted for now. The outbox sits behind an interface, so Temporal can replace
+  it later as a contained change.
