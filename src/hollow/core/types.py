@@ -623,3 +623,109 @@ class RuntimeClient(Protocol):
     Returns once accepted; events flow through the shared EventLog."""
 
     async def invoke(self, request: InvokeRequest) -> None: ...
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: MCP gateway, identity modes, audit (see docs/phase3-gateway-identity.md)
+#
+# Harnesses never talk to real MCP servers. Each downstream server declared in hollow.yaml is
+# exposed to the harness THROUGH hollow's gateway (same server name, so tool names stay
+# `mcp__<server>__<tool>` and skills reference them in `allowed-tools`). Per call the gateway
+# re-checks the session's ledger, obtains a credential for the server's identity mode from a
+# CredentialBroker, forwards the call, and writes an AuditRecord.
+# ---------------------------------------------------------------------------
+
+
+class IdentityMode(StrEnum):
+    USER = "user"  # OBO token exchange (RFC 8693): downstream sees the USER
+    AGENT_FOR_USER = "agent_for_user"  # delegation: sub=user, act=agent (or signed attestation)
+    AGENT = "agent"  # client credentials: downstream sees the AGENT; who-for lives in audit
+    USER_CONNECTED = "user_connected"  # third-party account linked via PKCE (deferred)
+
+
+@dataclass(frozen=True)
+class McpServerSpec:
+    """Operator-controlled (hollow.yaml `mcp_servers`). Skills only reference `name`."""
+
+    name: str  # harness-visible server name; tools appear as mcp__<name>__<tool>
+    url: str  # downstream streamable-HTTP MCP endpoint
+    identity: IdentityMode = IdentityMode.AGENT
+    audience: str | None = None  # token-exchange audience / resource for this server
+    scopes: tuple[str, ...] = ()
+    tool_identity: Mapping[str, IdentityMode] = field(default_factory=dict)  # per-tool override
+    description: str = ""
+
+    def identity_for(self, tool: str) -> IdentityMode:
+        return self.tool_identity.get(tool, self.identity)
+
+
+@dataclass(frozen=True)
+class Credential:
+    """What the gateway presents downstream. Never logged; only `jti` reaches the audit log."""
+
+    token: str
+    mode: IdentityMode
+    subject: str  # who the downstream will see as `sub`
+    actor: str | None = None  # the agent identity when acting for someone (act.sub)
+    audience: str | None = None
+    expires_at: float | None = None
+    jti: str | None = None
+    headers: Mapping[str, str] = field(default_factory=dict)  # e.g. an actor attestation
+
+
+class CredentialUnavailable(Exception):
+    """The broker can't produce a credential right now. `problem` explains why (RFC 9457);
+    `wait_for_user` means a fresh user login will fix it (e.g. resumed by an approver with
+    user_token=None in USER mode) and the session should hold rather than fail."""
+
+    def __init__(self, problem: Problem, *, wait_for_user: bool = False):
+        super().__init__(problem.detail or problem.title or "credential unavailable")
+        self.problem = problem
+        self.wait_for_user = wait_for_user
+
+
+@runtime_checkable
+class CredentialBroker(Protocol):
+    async def credential_for(
+        self, *, server: McpServerSpec, tool: str, request: RequestContext
+    ) -> Credential:
+        """Raise CredentialUnavailable when no credential can be issued."""
+        ...
+
+
+@dataclass(frozen=True)
+class AuditRecord:
+    """One gateway tool call. Arguments are NOT stored (PII); only a digest."""
+
+    id: str
+    ts: float
+    session_id: str
+    request_id: str
+    server: str
+    tool: str
+    skill: str | None  # skill that unlocked the tool (from the ledger)
+    requester: str  # Principal.subject of the session owner / turn principal
+    acting_as: str | None  # subject the downstream saw (Credential.subject)
+    actor: str | None  # agent identity when delegated / agent mode
+    identity_mode: IdentityMode | None
+    approval_ids: tuple[str, ...] = ()  # approvals that enabled the skill this session
+    approvers: tuple[str, ...] = ()  # their decided_by subjects
+    token_jti: str | None = None
+    outcome: Literal["allowed", "denied", "error"] = "allowed"
+    problem: Mapping[str, Any] | None = None  # RFC 9457 dict when denied/error
+    args_digest: str | None = None  # sha256 of canonical JSON args
+    duration_ms: float | None = None
+
+
+@runtime_checkable
+class AuditLog(Protocol):
+    async def append(self, record: AuditRecord) -> None: ...
+
+    async def query(
+        self,
+        *,
+        session_id: str | None = None,
+        requester: str | None = None,
+        since: float | None = None,
+        limit: int = 100,
+    ) -> Sequence[AuditRecord]: ...
