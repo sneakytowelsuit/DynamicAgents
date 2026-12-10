@@ -301,6 +301,9 @@ class Decision:
     verdict: Verdict
     halt: bool
     outcomes: tuple[GateOutcome, ...]
+    # TOOL stage, ALLOW: ids of `call`-scope grants this decision relies on. The enforcement
+    # point consumes them right before acting (GateEngine.consume); see docs/wave4.md section 3.
+    consume: tuple[str, ...] = ()
 
     @property
     def allowed(self) -> bool:
@@ -944,8 +947,12 @@ class NotificationStore(Protocol):
         ...
 
     async def resolve(
-        self, *, approval_id: str | None = None, session_id: str | None = None,
-        type: NotificationType | None = None, at: float,
+        self,
+        *,
+        approval_id: str | None = None,
+        session_id: str | None = None,
+        type: NotificationType | None = None,
+        at: float,
     ) -> int: ...
 
     def subscribe(self, recipient: str) -> AsyncIterator[Notification]:
@@ -1004,6 +1011,11 @@ class SkillVersionStore(Protocol):
     async def current_approved(self, source: str, skill: str) -> SkillVersion | None: ...
 
     async def set_state(
-        self, source: str, skill: str, digest: str, state: Literal["approved", "held", "rejected"],
-        *, decided_by: str | None = None,
+        self,
+        source: str,
+        skill: str,
+        digest: str,
+        state: Literal["approved", "held", "rejected"],
+        *,
+        decided_by: str | None = None,
     ) -> SkillVersion: ...

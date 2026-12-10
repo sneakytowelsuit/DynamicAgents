@@ -16,6 +16,7 @@ import yaml
 from hollow.core.types import (
     META_ON_DENY,
     META_REQUIRES,
+    META_TOOL_REQUIRES,
     META_TRIGGERS,
     OnDeny,
     SkillManifest,
@@ -165,6 +166,8 @@ def _parse(text: str, dir_name: str | None, source: str) -> ParsedSkill:
         except re.error as e:
             out.problems.append(f"metadata.{META_TRIGGERS} is not a valid regex: {e}")
 
+    tool_requires = parse_tool_requires(metadata.get(META_TOOL_REQUIRES, ""), out.problems)
+
     if name is not None and description is not None:
         out.manifest = SkillManifest(
             name=name,
@@ -177,8 +180,28 @@ def _parse(text: str, dir_name: str | None, source: str) -> ParsedSkill:
             requires=requires,
             on_deny=on_deny,
             triggers=triggers,
+            tool_requires=tool_requires,
         )
     return out
+
+
+def parse_tool_requires(raw: str, problems: list[str]) -> dict[str, tuple[str, ...]]:
+    """`"<tool>=<gate>[,<gate>] ..."` -> {tool: (gate, ...)}. A tool named twice merges (union).
+    Malformed entries are reported and skipped; the tool then simply has no skill-added gates
+    (the operator's still apply). Unknown gate NAMES are not checked here: the engine fails
+    closed on them when the tool is called."""
+    out: dict[str, list[str]] = {}
+    for token in raw.split():
+        tool, sep, gates = token.partition("=")
+        names = [g for g in gates.split(",") if g]
+        if not sep or not tool or not names:
+            problems.append(
+                f"metadata.{META_TOOL_REQUIRES}: {token!r} must look like <tool>=<gate>[,<gate>]"
+            )
+            continue
+        merged = out.setdefault(tool, [])
+        merged.extend(g for g in names if g not in merged)
+    return {t: tuple(g) for t, g in out.items()}
 
 
 def _req_str(data: Mapping[str, Any], key: str, problems: list[str]) -> str | None:
