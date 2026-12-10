@@ -10,7 +10,8 @@ import os
 import socket
 
 from hollow.core.gates import gate
-from hollow.core.types import GateContext, GateResult
+from hollow.core.rbac import require_level, require_role
+from hollow.core.types import ApproverPolicy, GateContext, GateResult
 
 
 @gate("network_available", message="No network connectivity.")
@@ -25,18 +26,17 @@ def network_available(ctx: GateContext) -> GateResult:
     return GateResult.allow()
 
 
-@gate("on_call_role", on_deny="halt")
-def on_call_role(ctx: GateContext) -> GateResult:
-    """Principal must hold the `oncall` role."""
-    roles = ctx.request.principal.roles
-    if "oncall" in roles:
-        return GateResult.allow()
-    who = ctx.request.principal.subject
-    has = sorted(roles) or "none"
-    return GateResult.deny(f"User '{who}' lacks the 'oncall' role (has: {has}).")
+# RBAC gates: roles/levels are requirements of a *gate*, not global standing.
+gate("on_call_role", on_deny="halt")(require_role("oncall"))
+gate("manager_or_above", message="Needs a manager or above.")(require_level("manager"))
 
 
-@gate("release_approved", on_deny="ask")
+@gate(
+    "release_approved",
+    on_deny="ask",
+    # Who may approve THIS gate: a release-manager, or anyone director+. Not the requester.
+    approvers=ApproverPolicy(roles=frozenset({"release-manager"}), min_level="director"),
+)
 def release_approved(ctx: GateContext) -> GateResult:
     """Release work needs a human sign-off unless the caller pre-approved it by attribute/env."""
     if ctx.request.policy.attributes.get("release_approved") or os.environ.get("HOLLOW_RELEASE_OK"):

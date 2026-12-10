@@ -1,0 +1,96 @@
+"""RBAC helpers: gate predicates over roles/levels, and authorized approval decisions.
+
+Roles are about *gates*, not global standing: a gate may require a role or a job level to
+pass (`require_role`, `require_level`), and an ASK gate declares who may approve it
+(`ApproverPolicy`). Anyone can be a requester; whether they can also approve their own request
+is the gate's `allow_self`.
+"""
+
+from __future__ import annotations
+
+from hollow.core.types import (
+    Approval,
+    ApprovalStore,
+    ApproverPolicy,
+    GateContext,
+    GatePredicate,
+    GateResult,
+    Principal,
+    RoleHierarchy,
+)
+
+
+class ApprovalForbidden(PermissionError):
+    """The principal may not decide this approval. `str(e)` is a user-presentable reason."""
+
+
+def require_role(*roles: str, message: str | None = None) -> GatePredicate:
+    """Pass if the requester holds ANY of `roles` (after level expansion)."""
+    wanted = frozenset(roles)
+
+    def predicate(ctx: GateContext) -> GateResult:
+        p = ctx.request.principal
+        held = ctx.request.rbac.expand(p.roles)
+        if held & wanted:
+            return GateResult.allow()
+        has = sorted(held) or "none"
+        return GateResult.deny(
+            message or f"'{p.subject}' needs one of the roles {sorted(wanted)} (has {has})."
+        )
+
+    return predicate
+
+
+def require_level(level: str, message: str | None = None) -> GatePredicate:
+    """Pass if the requester's job level is at least `level`."""
+
+    def predicate(ctx: GateContext) -> GateResult:
+        p, h = ctx.request.principal, ctx.request.rbac
+        if h.meets(p.roles, level):
+            return GateResult.allow()
+        return GateResult.deny(
+            message
+            or f"'{p.subject}' must be at least '{level}' (is '{h.level_of(p.roles) or 'none'}')."
+        )
+
+    return predicate
+
+
+def can_approve(
+    principal: Principal, approval: Approval, hierarchy: RoleHierarchy
+) -> tuple[bool, str]:
+    """(allowed, reason). Pure; no I/O. The reason explains a refusal to the would-be approver."""
+    pol: ApproverPolicy = approval.approvers
+    if principal.subject == approval.requested_by and not pol.allow_self:
+        return False, "you requested this approval and this gate does not allow self-approval"
+    held = hierarchy.expand(principal.roles)
+    if pol.roles and held & pol.roles:
+        return True, "role"
+    if pol.min_level and hierarchy.meets(held, pol.min_level):
+        return True, "level"
+    need = []
+    if pol.roles:
+        need.append(f"one of the roles {sorted(pol.roles)}")
+    if pol.min_level:
+        need.append(f"level '{pol.min_level}' or above")
+    return False, "approving this needs " + (" or ".join(need) or "an approver policy (none set)")
+
+
+async def decide(
+    store: ApprovalStore,
+    approval_id: str,
+    principal: Principal,
+    *,
+    granted: bool,
+    hierarchy: RoleHierarchy,
+    note: str | None = None,
+) -> Approval:
+    """Authorized decision. Raises KeyError (unknown id), ApprovalForbidden, or ValueError
+    (already decided)."""
+    approval = await store.get(approval_id)
+    if approval is None:
+        raise KeyError(f"unknown approval {approval_id!r}")
+    ok, why = can_approve(principal, approval, hierarchy)
+    if not ok:
+        raise ApprovalForbidden(why)
+    return await store.decide(approval_id, granted=granted, decided_by=principal.subject, note=note)

@@ -77,6 +77,48 @@ class Principal:
 
 
 @dataclass(frozen=True)
+class RoleHierarchy:
+    """Ordered job levels, lowest first (e.g. user < senior < manager < director < admin).
+
+    Holding a level implies every level below it. Functional roles (`oncall`, `dba`, ...) are
+    plain roles outside the hierarchy. IdP-agnostic: the IdP may also model this with composite
+    roles, and expanding twice is harmless."""
+
+    levels: tuple[str, ...] = ("user", "senior", "manager", "director", "admin")
+
+    def rank(self, level: str) -> int:
+        try:
+            return self.levels.index(level)
+        except ValueError as e:
+            raise ValueError(f"unknown level {level!r}; known: {', '.join(self.levels)}") from e
+
+    def level_of(self, roles: frozenset[str] | set[str]) -> str | None:
+        held = [lvl for lvl in self.levels if lvl in roles]
+        return held[-1] if held else None
+
+    def meets(self, roles: frozenset[str] | set[str], level: str) -> bool:
+        mine = self.level_of(roles)
+        return mine is not None and self.rank(mine) >= self.rank(level)
+
+    def expand(self, roles: frozenset[str] | set[str]) -> frozenset[str]:
+        mine = self.level_of(roles)
+        if mine is None:
+            return frozenset(roles)
+        return frozenset(roles) | frozenset(self.levels[: self.rank(mine) + 1])
+
+
+@dataclass(frozen=True)
+class ApproverPolicy:
+    """Who may decide an approval for a gate. This is per *gate*, not a global role: the
+    requester is simply whoever triggered it. A principal qualifies if it holds ANY of `roles`
+    OR its level meets `min_level`. With neither set, nobody qualifies (fail closed)."""
+
+    roles: frozenset[str] = frozenset()
+    min_level: str | None = None
+    allow_self: bool = False  # may the requester approve their own request?
+
+
+@dataclass(frozen=True)
 class Policy:
     """Per-request policy supplied by the caller (CLI flags, API body, token claims)."""
 
@@ -95,6 +137,7 @@ class RequestContext:
     prompt: str
     policy: Policy = field(default_factory=Policy)
     approvals: ApprovalStore | None = None
+    rbac: RoleHierarchy = field(default_factory=RoleHierarchy)
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -159,6 +202,7 @@ class GateSpec:
     on_deny: OnDeny = OnDeny.DENY
     message: str | None = None  # default reason when the predicate returns False
     description: str | None = None
+    approvers: ApproverPolicy | None = None  # ASK mode: who may approve (None -> engine default)
 
 
 @dataclass(frozen=True)
@@ -217,6 +261,7 @@ class Approval:
     gate: str
     reason: str
     requested_by: str  # Principal.subject
+    approvers: ApproverPolicy = field(default_factory=ApproverPolicy)  # snapshot at request time
     state: ApprovalState = ApprovalState.REQUESTED
     decided_by: str | None = None
     note: str | None = None
@@ -227,14 +272,29 @@ class ApprovalStore(Protocol):
     """Approvals are scoped to a session: a grant in session A never unlocks session B."""
 
     async def request(
-        self, *, session_id: str, skill: str | None, gate: str, reason: str, requested_by: str
+        self,
+        *,
+        session_id: str,
+        skill: str | None,
+        gate: str,
+        reason: str,
+        requested_by: str,
+        approvers: ApproverPolicy,
     ) -> Approval: ...
+
+    async def get(self, approval_id: str) -> Approval | None: ...
 
     async def find(self, *, session_id: str, skill: str | None, gate: str) -> Approval | None: ...
 
     async def decide(
         self, approval_id: str, *, granted: bool, decided_by: str, note: str | None = None
-    ) -> Approval: ...
+    ) -> Approval:
+        """Raw state change, no authorization. Callers go through hollow.core.rbac.decide()."""
+        ...
+
+    async def list_pending(self) -> Sequence[Approval]:
+        """All REQUESTED approvals across sessions (for approver inboxes)."""
+        ...
 
     async def list_for_session(self, session_id: str) -> Sequence[Approval]: ...
 

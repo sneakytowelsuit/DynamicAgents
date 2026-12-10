@@ -9,6 +9,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from hollow.core.types import ApproverPolicy, RoleHierarchy
+
 
 class SourceConfig(BaseModel):
     """One skill source. `type: local` uses `path`; other types read `options`."""
@@ -17,6 +19,27 @@ class SourceConfig(BaseModel):
     type: Literal["local", "s3", "db", "git"] = "local"
     path: str = "skills"
     options: dict[str, Any] = Field(default_factory=dict)
+
+
+class ApproverConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    roles: list[str] = Field(default_factory=list)
+    min_level: str | None = "admin"
+    allow_self: bool = False
+
+    def to_policy(self) -> ApproverPolicy:
+        return ApproverPolicy(frozenset(self.roles), self.min_level, self.allow_self)
+
+
+class RBACConfig(BaseModel):
+    """Job-level hierarchy (lowest first) + the approver policy for ASK gates that declare none."""
+
+    model_config = ConfigDict(extra="forbid")
+    levels: list[str] = Field(default_factory=lambda: list(RoleHierarchy().levels))
+    default_approvers: ApproverConfig = Field(default_factory=ApproverConfig)
+
+    def hierarchy(self) -> RoleHierarchy:
+        return RoleHierarchy(tuple(self.levels))
 
 
 class HollowConfig(BaseModel):
@@ -33,6 +56,7 @@ class HollowConfig(BaseModel):
     gate_timeout_s: float = 10.0
     # Where, relative to the session workspace, the harness discovers skills.
     skills_subdir: str = ".claude/skills"
+    rbac: RBACConfig = Field(default_factory=RBACConfig)
 
 
 def default_config() -> HollowConfig:

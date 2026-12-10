@@ -25,3 +25,10 @@ harness:
 workspace_root: .state/sessions
 gate_timeout_s: 10.0
 skills_subdir: .claude/skills
+
+# RBAC: job levels (lowest first; holding one implies those below) and the approver policy
+# for ASK gates that don't declare their own. Functional roles (oncall, dba, release-manager)
+# are plain roles. Requester/approver are relationships to a gate, never global roles.
+rbac:
+  levels: [user, senior, manager, director, admin]
+  default_approvers: { roles: [], min_level: admin, allow_self: false }

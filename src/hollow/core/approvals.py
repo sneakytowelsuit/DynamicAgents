@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import replace
 
-from hollow.core.types import Approval, ApprovalState
+from hollow.core.types import Approval, ApprovalState, ApproverPolicy
 
 
 class InMemoryApprovalStore:
@@ -21,7 +21,14 @@ class InMemoryApprovalStore:
         self._lock = asyncio.Lock()
 
     async def request(
-        self, *, session_id: str, skill: str | None, gate: str, reason: str, requested_by: str
+        self,
+        *,
+        session_id: str,
+        skill: str | None,
+        gate: str,
+        reason: str,
+        requested_by: str,
+        approvers: ApproverPolicy | None = None,
     ) -> Approval:
         async with self._lock:
             existing = self._find(session_id, skill, gate)
@@ -34,6 +41,7 @@ class InMemoryApprovalStore:
                 gate=gate,
                 reason=reason,
                 requested_by=requested_by,
+                approvers=approvers or ApproverPolicy(),
             )
             self._approvals[approval.id] = approval
             self._events[approval.id] = asyncio.Event()
@@ -73,6 +81,10 @@ class InMemoryApprovalStore:
     async def list_for_session(self, session_id: str) -> Sequence[Approval]:
         async with self._lock:
             return [a for a in self._approvals.values() if a.session_id == session_id]
+
+    async def list_pending(self) -> Sequence[Approval]:
+        async with self._lock:
+            return [a for a in self._approvals.values() if a.state is ApprovalState.REQUESTED]
 
     async def get(self, approval_id: str) -> Approval | None:
         async with self._lock:

@@ -16,6 +16,7 @@ from hollow.core.types import (
     Approval,
     ApprovalState,
     ApprovalStore,
+    ApproverPolicy,
     Decision,
     GateContext,
     GateOutcome,
@@ -63,8 +64,12 @@ class GateRegistry:
         on_deny: OnDeny | str = OnDeny.DENY,
         message: str | None = None,
         description: str | None = None,
+        approvers: ApproverPolicy | None = None,
     ) -> Callable[[GatePredicate], GatePredicate]:
-        """Decorator: `@registry.gate("business_hours", on_deny="ask", message="Closed")`."""
+        """Decorator: `@registry.gate("business_hours", on_deny="ask", message="Closed")`.
+
+        `approvers` (ASK mode) says who may approve, e.g.
+        `ApproverPolicy(roles=frozenset({"release-manager"}), min_level="director")`."""
 
         def decorate(fn: GatePredicate) -> GatePredicate:
             self.register(
@@ -74,6 +79,7 @@ class GateRegistry:
                     on_deny=OnDeny(on_deny),
                     message=message,
                     description=description or inspect.getdoc(fn),
+                    approvers=approvers,
                 )
             )
             return fn
@@ -103,10 +109,13 @@ class GateEngine:
         approvals: ApprovalStore | None = None,
         *,
         timeout_s: float = 10.0,
+        default_approvers: ApproverPolicy | None = None,
     ):
         self.registry = registry or default_registry
         self.approvals = approvals
         self.timeout_s = timeout_s
+        # Used for ASK gates that don't declare `approvers`. Fail-safe default: admins only.
+        self.default_approvers = default_approvers or ApproverPolicy(min_level="admin")
 
     async def preconditions(self, ctx: RequestContext, names: Sequence[str]) -> Decision:
         return await self._decide(Stage.PRECONDITION, ctx, None, names, override=None)
@@ -193,7 +202,12 @@ class GateEngine:
                 return GateResult.deny(f"approval rejected by {found.decided_by}{note}")
             if found.state is ApprovalState.REQUESTED:
                 return GateResult.pending(f"awaiting approval: {reason}", found.id)
-        created = await store.request(**key, reason=reason, requested_by=req.principal.subject)
+        created = await store.request(
+            **key,
+            reason=reason,
+            requested_by=req.principal.subject,
+            approvers=spec.approvers or self.default_approvers,
+        )
         return GateResult.pending(f"awaiting approval: {reason}", created.id)
 
 
