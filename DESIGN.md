@@ -147,3 +147,28 @@ Event `data` payloads come from the runtime and the adapter. Each turn starts wi
 `tool_result`, `gate` (`verdict`, `skill`, `stage`, `reasons[]`, `halt`), `skill_loaded`,
 `approval_requested` (`approval_id`, `skill`, `gate`, `reason`), `approval_decided`, `halted`
 (`reasons[]`), `error`, and `done`. The web app renders `gate` and approval events as cards.
+
+## Phase 3 decisions: MCP and identity (agreed 2026-12-09)
+
+* **Hollow MCP gateway.** Harnesses connect only to hollow's gateway, and the real MCP servers
+  are declared once in `hollow.yaml`.
+  * Skills reference servers with `metadata: hollow-mcp: "<names>"`. They grant individual
+    tools with `allowed-tools: mcp__<server>__<tool>`.
+  * A skill can never define a server or change its identity mode.
+  * For each session, the gateway shows a skill's tools only after that skill has loaded, and
+    sends `tools/list_changed` when the set changes.
+  * The gateway re-checks the ledger, injects credentials, and writes the audit log.
+* **Identity modes** are set per server or per tool, and the operator controls them:
+  * `user`: on-behalf-of token exchange (RFC 8693) using the user's token.
+  * `agent_for_user`: a delegation exchange that produces an `act` claim. This is preview in
+    Keycloak 26.8; if it doesn't work, fall back to a signed actor attestation.
+  * `agent`: client credentials for `hollow-agent`.
+  * `user_connected`: third-party accounts linked through PKCE. Deferred.
+* **Late resume.** Each gate chooses how work resumes after an approval. The default is to wait
+  for the requester to come back with a fresh login. The alternatives are a consented
+  `offline_access` token, or letting the approval authorize the `agent_for_user` identity.
+* **Demo server.** A demo `tickets` MCP server validates Keycloak tokens and records who did
+  what, with one tool per identity mode.
+* **Attribution.** Hollow's append-only audit log, plus the `act` claim in tokens. The log
+  chain runs: tool call → session → request → requester → approvals and approvers → identity
+  mode → token jti.

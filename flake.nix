@@ -20,8 +20,22 @@
         # libstdc++/libgcc_s/zlib from "standard" paths that don't exist on NixOS.
         # Without nix-ld we expose them via LD_LIBRARY_PATH inside the dev shell only.
         wheelRuntimeLibs = with pkgs; [ stdenv.cc.cc.lib zlib openssl ];
+
+        # `callPackage file {}` = "call the function in `file`, filling its arguments by name
+        # from pkgs". See nix/keycloak-dev.nix for the details.
+        keycloak-dev = pkgs.callPackage ./nix/keycloak-dev.nix { };
+        dev-stack = pkgs.callPackage ./nix/dev-stack.nix { inherit keycloak-dev; };
       in
       {
+        # `packages` are things you BUILD (`nix build .#keycloak-dev`).
+        packages = { inherit keycloak-dev dev-stack; default = dev-stack; };
+
+        # `apps` are things you RUN (`nix run .#dev`): each points at an executable.
+        apps = {
+          dev = { type = "app"; program = pkgs.lib.getExe dev-stack; meta.description = "keycloak + api + web via process-compose"; };
+          keycloak = { type = "app"; program = pkgs.lib.getExe keycloak-dev; meta.description = "Keycloak only (dev mode, state in .state/)"; };
+        };
+
         devShells.default = pkgs.mkShell {
           packages = [
             python
@@ -39,6 +53,7 @@
             pkgs.temporal-cli
             pkgs.process-compose
             pkgs.keycloak
+            keycloak-dev # our wrapper: Keycloak with state under .state/
           ];
 
           env = {
@@ -53,7 +68,7 @@
           shellHook = ''
             if [ ! -d .venv ]; then
               echo "hollow: creating .venv with uv sync"
-              uv sync --quiet --all-extras
+              uv sync --quiet
             fi
             export VIRTUAL_ENV="$PWD/.venv"
             export PATH="$PWD/.venv/bin:$PATH"

@@ -1,0 +1,52 @@
+# process-compose: a tiny docker-compose-style supervisor for plain processes (no containers).
+# Run via `nix run .#dev` (adds keycloak-dev/pnpm to PATH) or `process-compose up` inside the devShell.
+version: "0.5"
+
+# Per-process log files (also visible live in the TUI).
+log_location: .state/logs/process-compose.log
+log_level: info
+
+processes:
+  keycloak:
+    command: keycloak-dev        # nix/keycloak-dev.nix; state in .state/keycloak
+    log_location: .state/logs/keycloak.log
+    readiness_probe:
+      http_get: { host: localhost, port: 8180, path: /realms/hollow/.well-known/openid-configuration }
+      initial_delay_seconds: 5
+      period_seconds: 3
+      failure_threshold: 60      # first boot copies + augments Keycloak: allow ~3 min
+    availability: { restart: on_failure, backoff_seconds: 5, max_restarts: 3 }
+
+  api:
+    command: hollow-server       # src/hollow/server, port 8000
+    log_location: .state/logs/api.log
+    environment:
+      - "HOLLOW_OIDC_ISSUER=http://localhost:8180/realms/hollow"
+      - "HOLLOW_OIDC_AUDIENCE=hollow-api"
+    depends_on:
+      keycloak: { condition: process_healthy }
+    readiness_probe:
+      http_get: { host: localhost, port: 8000, path: /healthz }
+      initial_delay_seconds: 2
+      period_seconds: 3
+    availability: { restart: on_failure, backoff_seconds: 3, max_restarts: 3 }
+
+  web:
+    # Install deps on first run only, then start Vite (port 5173, proxies /api to :8000).
+    command: "[ -d web/node_modules ] || pnpm -C web install; exec pnpm -C web dev"
+    log_location: .state/logs/web.log
+    depends_on:
+      api: { condition: process_healthy }
+    readiness_probe:
+      http_get: { host: localhost, port: 5173, path: / }
+      initial_delay_seconds: 3
+      period_seconds: 3
+    availability: { restart: on_failure, backoff_seconds: 3, max_restarts: 3 }
+
+  # Phase 3 (workflows): uncomment, and add `temporal: { condition: process_started }`
+  # to whatever depends on it.
+  # temporal:
+  #   command: temporal server start-dev --db-filename .state/temporal.db --ui-port 8233
+  #   log_location: .state/logs/temporal.log
+  #   readiness_probe:
+  #     http_get: { host: localhost, port: 8233, path: / }
