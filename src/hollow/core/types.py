@@ -22,6 +22,10 @@ from typing import Any, Literal, Protocol, runtime_checkable
 META_REQUIRES = "hollow-requires"  # space-separated gate names, e.g. "on_vpn git_clean"
 META_ON_DENY = "hollow-on-deny"  # "deny" | "halt" | "ask" — overrides each gate's default
 META_TRIGGERS = "hollow-triggers"  # Python regex (case-insensitive) for the free router layer
+#: Per-tool gates a skill adds (docs/wave4.md §3): space-separated `<tool>=<gate>[,<gate>...]`
+#: pairs, e.g. "mcp__tickets__close_stale_tickets=bulk_close_approved". A skill can only ADD
+#: tool gates; operator-declared ones (hollow.yaml) always apply as well.
+META_TOOL_REQUIRES = "hollow-tool-requires"
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,9 @@ class SkillManifest:
     # sha256 over the bundle's files (path-sorted). Approvals pin it: a skill edited while an
     # approval waits must not inherit that approval.
     digest: str | None = None
+    # tool full name (mcp__<server>__<tool> or a harness tool like "Bash") -> gate names,
+    # parsed from META_TOOL_REQUIRES. Operator tool gates are merged in by the engine.
+    tool_requires: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -153,6 +160,7 @@ class Stage(StrEnum):
     PRECONDITION = "precondition"  # before any model/router call
     ROUTE = "route"  # after the router predicts skills, before the main model runs
     LOAD = "load"  # the harness is trying to load a skill (Skill tool call)
+    TOOL = "tool"  # a tool call (gateway for MCP/skill tools; harness hook for built-ins)
 
 
 class Verdict(StrEnum):
@@ -234,10 +242,22 @@ PROBLEM_GATES_FAILED = "gates-failed"  # aggregate; see Decision.problem()
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    """The call a TOOL-stage gate is judging. `args` are visible to predicates but are never
+    shown to approvers (they see a summary, like prompts)."""
+
+    name: str  # full harness name: mcp__<server>__<tool>, mcp__hollow_skills__<x>, or "Bash"
+    args: Mapping[str, Any] = field(default_factory=dict)
+    args_digest: str = ""  # sha256 of canonical JSON args (gateway.app.args_digest)
+    server: str | None = None  # MCP server name; None for harness built-ins
+
+
+@dataclass(frozen=True)
 class GateContext:
     stage: Stage
     request: RequestContext
     skill: SkillManifest | None  # None for global preconditions
+    tool: ToolCall | None = None  # set only at Stage.TOOL
 
 
 #: A gate predicate. Returning a bare bool is allowed: False maps to DENY with the gate's
@@ -253,6 +273,9 @@ class GateSpec:
     message: str | None = None  # default reason when the predicate returns False
     description: str | None = None
     approvers: ApproverPolicy | None = None  # ASK mode: who may approve (None -> engine default)
+    # TOOL stage, ASK mode: what a grant covers. "call" = these exact args, used once;
+    # "tool" = any args to this tool for the rest of the session (until the grant expires).
+    scope: ApprovalScope = "call"
 
 
 @dataclass(frozen=True)
@@ -327,6 +350,14 @@ class Decision:
 # ---------------------------------------------------------------------------
 
 
+#: What a tool-stage approval covers (GateSpec.scope).
+ApprovalScope = Literal["call", "tool"]
+#: "gate": a gate on behalf of a session. "skill_update": an operator review of a held remote
+#: skill version (docs/wave4.md §2); its session_id is SKILL_UPDATE_SESSION_PREFIX + source.
+ApprovalKind = Literal["gate", "skill_update"]
+SKILL_UPDATE_SESSION_PREFIX = "skill-source:"
+
+
 class ApprovalState(StrEnum):
     REQUESTED = "requested"
     GRANTED = "granted"
@@ -358,6 +389,11 @@ class Approval:
     summary: str | None = None  # what approvers see INSTEAD of the prompt
     summary_source: Literal["model", "requester", "template"] | None = None
     shared: bool = True  # False: requester hasn't released it to approvers yet
+    # --- wave 4 (docs/wave4.md) ---
+    kind: ApprovalKind = "gate"
+    tool: str | None = None  # TOOL-stage approvals: the tool full name
+    args_digest: str | None = None  # scope "call": bound to these exact args
+    consumed_at: float | None = None  # scope "call": a used grant no longer counts
 
 
 @runtime_checkable
@@ -381,13 +417,32 @@ class ApprovalStore(Protocol):
         summary: str | None = None,
         summary_source: Literal["model", "requester", "template"] | None = None,
         shared: bool = True,
+        kind: ApprovalKind = "gate",
+        tool: str | None = None,
+        args_digest: str | None = None,
     ) -> Approval:
-        """Idempotent while a REQUESTED approval exists for (session, skill, gate)."""
+        """Idempotent while a REQUESTED approval exists for the key
+        (session, skill, gate, tool, args_digest). `kind` is stored, not part of the key."""
         ...
 
     async def get(self, approval_id: str) -> Approval | None: ...
 
-    async def find(self, *, session_id: str, skill: str | None, gate: str) -> Approval | None: ...
+    async def find(
+        self,
+        *,
+        session_id: str,
+        skill: str | None,
+        gate: str,
+        tool: str | None = None,
+        args_digest: str | None = None,
+    ) -> Approval | None:
+        """Most recent approval for exactly that key (None tool/args match only None)."""
+        ...
+
+    async def consume(self, approval_id: str, *, at: float) -> Approval:
+        """Mark a GRANTED, not-yet-consumed approval as used (scope "call"). Atomic: of two
+        concurrent callers exactly one succeeds; the other gets ValueError. KeyError if unknown."""
+        ...
 
     async def decide(
         self,
@@ -714,6 +769,9 @@ class McpServerSpec:
     scopes: tuple[str, ...] = ()
     tool_identity: Mapping[str, IdentityMode] = field(default_factory=dict)  # per-tool override
     description: str = ""
+    # Operator tool gates (docs/wave4.md §3): tool name (glob) -> gate names. Always enforced,
+    # in addition to any a loaded skill declares via META_TOOL_REQUIRES.
+    tool_gates: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     def identity_for(self, tool: str) -> IdentityMode:
         return self.tool_identity.get(tool, self.identity)
@@ -842,3 +900,110 @@ class Summarizer(Protocol):
     quote the prompt or include personal data, credentials or content details."""
 
     async def summarize(self, *, prompt: str, skill: str | None, gate: str, reason: str) -> str: ...
+
+
+# ---------------------------------------------------------------------------
+# Notifications (wave 4, docs/wave4.md §1): durable, per-recipient, pushed live
+# ---------------------------------------------------------------------------
+
+NotificationType = Literal["reminder", "waiting_for_user", "skill_update"]
+
+
+@dataclass(frozen=True)
+class Notification:
+    id: str
+    recipient: str  # Principal.subject; a notification is only ever shown to its recipient
+    type: NotificationType
+    data: Mapping[str, Any]  # never raw prompts or tool args
+    created_at: float
+    dedupe_key: str | None = None  # unique when set: re-delivery is a no-op
+    read_at: float | None = None
+    resolved_at: float | None = None  # the thing it was about is settled (decided, expired...)
+    session_id: str | None = None
+    approval_id: str | None = None
+
+
+@runtime_checkable
+class NotificationStore(Protocol):
+    async def add(self, n: Notification) -> Notification | None:
+        """Insert; returns None (and changes nothing) if `dedupe_key` already exists."""
+        ...
+
+    async def deliver_due_reminders(self, now: float, approvals: ApprovalStore) -> int:
+        """Atomically turn each due approval reminder into a `reminder` notification for the
+        approver who set it (dedupe key `reminder:<approval>:<approver>:<remind_at>`), skipping
+        approvals no longer REQUESTED. Safe to run from any process, concurrently."""
+        ...
+
+    async def list(
+        self, recipient: str, *, unread_only: bool = False, include_resolved: bool = False
+    ) -> Sequence[Notification]: ...
+
+    async def mark_read(self, recipient: str, ids: Sequence[str] | None, *, at: float) -> int:
+        """ids None = all of the recipient's. Only the recipient's own rows are touched."""
+        ...
+
+    async def resolve(
+        self, *, approval_id: str | None = None, session_id: str | None = None,
+        type: NotificationType | None = None, at: float,
+    ) -> int: ...
+
+    def subscribe(self, recipient: str) -> AsyncIterator[Notification]:
+        """Live feed of new notifications for one recipient (Postgres: LISTEN/NOTIFY)."""
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Remote skill versions (wave 4, docs/wave4.md §2): SEP-2640 skills over MCP
+# ---------------------------------------------------------------------------
+
+#: trusted: every update applies (audited). guarded (default): text-only updates apply;
+#: capability changes are held for review while the last approved version keeps serving.
+#: instructions: like guarded, and scripts never run.
+TrustMode = Literal["trusted", "guarded", "instructions"]
+
+
+@dataclass(frozen=True)
+class CapabilityFingerprint:
+    """What a skill version can DO, independent of its prose. Two versions with equal
+    fingerprints differ only in text, so a guarded source applies the update automatically."""
+
+    allowed_tools: frozenset[str] = frozenset()
+    mcp_servers: frozenset[str] = frozenset()
+    requires: frozenset[str] = frozenset()  # gate names
+    on_deny: str | None = None
+    tool_requires: frozenset[tuple[str, str]] = frozenset()  # (tool, gate)
+    scripts: frozenset[tuple[str, str]] = frozenset()  # (path, sha256)
+
+
+@dataclass(frozen=True)
+class SkillVersion:
+    source: str
+    skill: str
+    digest: str  # bundle digest (SkillManifest.digest)
+    fingerprint: CapabilityFingerprint
+    state: Literal["approved", "held", "rejected"]
+    fetched_at: float
+    approval_id: str | None = None  # the kind="skill_update" approval for a held version
+    decided_by: str | None = None
+
+
+@runtime_checkable
+class SkillVersionStore(Protocol):
+    """Content-addressed cache of remote skill bundles + their review state, so a held update
+    never takes the last approved version offline ("stale-while-review")."""
+
+    async def put_bundle(self, source: str, bundle: SkillBundle) -> None: ...
+
+    async def get_bundle(self, source: str, skill: str, digest: str) -> SkillBundle | None: ...
+
+    async def record(self, version: SkillVersion) -> SkillVersion: ...
+
+    async def get(self, source: str, skill: str, digest: str) -> SkillVersion | None: ...
+
+    async def current_approved(self, source: str, skill: str) -> SkillVersion | None: ...
+
+    async def set_state(
+        self, source: str, skill: str, digest: str, state: Literal["approved", "held", "rejected"],
+        *, decided_by: str | None = None,
+    ) -> SkillVersion: ...

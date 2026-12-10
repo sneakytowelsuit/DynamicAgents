@@ -12,17 +12,14 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-from hollow.core.types import ApproverPolicy, IdentityMode, McpServerSpec, RoleHierarchy
+from hollow.core.types import (
+    ApproverPolicy,
+    IdentityMode,
+    McpServerSpec,
+    RoleHierarchy,
+    TrustMode,
+)
 from hollow.orchestration.config import OrchestratorConfig
-
-
-class SourceConfig(BaseModel):
-    """One skill source. `type: local` uses `path`; other types read `options`."""
-
-    model_config = ConfigDict(extra="forbid")
-    type: Literal["local", "s3", "db", "git"] = "local"
-    path: str = "skills"
-    options: dict[str, Any] = Field(default_factory=dict)
 
 
 class ApproverConfig(BaseModel):
@@ -33,6 +30,26 @@ class ApproverConfig(BaseModel):
 
     def to_policy(self) -> ApproverPolicy:
         return ApproverPolicy(frozenset(self.roles), self.min_level, self.allow_self)
+
+
+class SourceConfig(BaseModel):
+    """One skill source. `type: local` uses `path`; `type: mcp` reads skills from an MCP server
+    (SEP-2640, docs/wave4.md §2) named in `server` (an `mcp_servers` entry, so URL overrides,
+    identity mode and audit apply); other types read `options`."""
+
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["local", "s3", "db", "git", "mcp"] = "local"
+    path: str = "skills"
+    options: dict[str, Any] = Field(default_factory=dict)
+    # --- type: mcp ---
+    server: str | None = None
+    name: str | None = None  # SkillSource.name; defaults to "mcp:<server>"
+    trust: TrustMode = "guarded"
+    # Who reviews held updates. Admin-only today; set roles/min_level per source to delegate.
+    reviewers: ApproverConfig = Field(default_factory=ApproverConfig)
+    refresh_s: float = Field(default=300.0, gt=0)  # how often skills/list is re-read
+    # Servers this source's skills may reach (allowed-tools/hollow-mcp outside it are dropped).
+    allowed_servers: list[str] = Field(default_factory=list)
 
 
 class RBACConfig(BaseModel):
@@ -67,6 +84,8 @@ class McpServerConfig(BaseModel):
     scopes: list[str] = Field(default_factory=list)
     tool_identity: dict[str, IdentityMode] = Field(default_factory=dict)
     description: str = ""
+    # tool name (fnmatch glob, without the mcp__<server>__ prefix) -> gate names
+    tool_gates: dict[str, list[str]] = Field(default_factory=dict)
 
     def to_spec(self) -> McpServerSpec:
         return McpServerSpec(
@@ -77,6 +96,7 @@ class McpServerConfig(BaseModel):
             tuple(self.scopes),
             dict(self.tool_identity),
             self.description,
+            {k: tuple(v) for k, v in self.tool_gates.items()},
         )
 
 
@@ -110,6 +130,9 @@ class HollowConfig(BaseModel):
     problems: ProblemsConfig = Field(default_factory=ProblemsConfig)
     approvals: ApprovalsConfig = Field(default_factory=ApprovalsConfig)
     mcp_servers: list[McpServerConfig] = Field(default_factory=list)
+    # Operator gates on harness built-in tools (fnmatch glob -> gate names), e.g.
+    # {"Bash": ["shell_ok"]}. MCP tools are gated per server (mcp_servers[].tool_gates).
+    tool_gates: dict[str, list[str]] = Field(default_factory=dict)
     # Parsed by hollow.identity.load_identity_config (secrets are env var NAMES, not values).
     identity: dict[str, Any] | None = None
     # outbox (default) | temporal; env HOLLOW_ORCHESTRATOR / HOLLOW_TEMPORAL_* override it.

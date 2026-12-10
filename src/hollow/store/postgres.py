@@ -26,6 +26,7 @@ import asyncpg
 
 from hollow.core.types import (
     Approval,
+    ApprovalKind,
     ApprovalState,
     ApproverPolicy,
     AuditRecord,
@@ -239,6 +240,10 @@ def _approval(r: asyncpg.Record) -> Approval:
         summary=r["summary"],
         summary_source=r["summary_source"],
         shared=r["shared"],
+        kind=r["kind"],
+        tool=r["tool"],
+        args_digest=r["args_digest"],
+        consumed_at=r["consumed_at"],
     )
 
 
@@ -291,24 +296,31 @@ class PostgresApprovalStore:
         summary: str | None = None,
         summary_source: Literal["model", "requester", "template"] | None = None,
         shared: bool = True,
+        kind: ApprovalKind = "gate",
+        tool: str | None = None,
+        args_digest: str | None = None,
     ) -> Approval:
         # The partial unique index approvals_one_open_idx enforces "one open request per
-        # (session, skill, gate)"; ON CONFLICT DO NOTHING + re-select makes this idempotent.
+        # (session, skill, gate, tool, args)"; ON CONFLICT DO NOTHING + re-select makes this
+        # idempotent.
         for _ in range(5):
             await self._pool.execute(
                 "INSERT INTO approvals (id, session_id, skill, gate, reason, requested_by,"
                 " approvers, skill_digest, created_at, expires_at, decision_deadline,"
-                " supersedes, justification, summary, summary_source, shared)"
-                " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)"
+                " supersedes, justification, summary, summary_source, shared, kind, tool,"
+                " args_digest)"
+                " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)"
                 " ON CONFLICT DO NOTHING",
                 uuid.uuid4().hex, session_id, skill, gate, reason, requested_by,
                 approvers_to_json(approvers or ApproverPolicy()), skill_digest, time.time(),
                 expires_at, decision_deadline, supersedes, justification, summary,
-                summary_source, shared,
+                summary_source, shared, kind, tool, args_digest,
             )  # fmt: skip
             row = await self._pool.fetchrow(
                 "SELECT * FROM approvals WHERE session_id = $1 AND skill IS NOT DISTINCT FROM $2"
-                " AND gate = $3 AND state = 'requested'", session_id, skill, gate,
+                " AND gate = $3 AND tool IS NOT DISTINCT FROM $4"
+                " AND args_digest IS NOT DISTINCT FROM $5 AND state = 'requested'",
+                session_id, skill, gate, tool, args_digest,
             )  # fmt: skip
             if row is not None:
                 return _approval(row)
@@ -319,12 +331,33 @@ class PostgresApprovalStore:
         r = await self._pool.fetchrow("SELECT * FROM approvals WHERE id = $1", approval_id)
         return _approval(r) if r else None
 
-    async def find(self, *, session_id: str, skill: str | None, gate: str) -> Approval | None:
+    async def find(
+        self,
+        *,
+        session_id: str,
+        skill: str | None,
+        gate: str,
+        tool: str | None = None,
+        args_digest: str | None = None,
+    ) -> Approval | None:
         r = await self._pool.fetchrow(
             "SELECT * FROM approvals WHERE session_id = $1 AND skill IS NOT DISTINCT FROM $2"
-            " AND gate = $3 ORDER BY ord DESC LIMIT 1", session_id, skill, gate,
+            " AND gate = $3 AND tool IS NOT DISTINCT FROM $4"
+            " AND args_digest IS NOT DISTINCT FROM $5 ORDER BY ord DESC LIMIT 1",
+            session_id, skill, gate, tool, args_digest,
         )  # fmt: skip
         return _approval(r) if r else None
+
+    async def consume(self, approval_id: str, *, at: float) -> Approval:
+        row = await self._pool.fetchrow(
+            "UPDATE approvals SET consumed_at = $2 WHERE id = $1 AND state = 'granted'"
+            " AND consumed_at IS NULL RETURNING *", approval_id, at,
+        )  # fmt: skip
+        if row is not None:
+            return _approval(row)
+        if await self._pool.fetchval("SELECT 1 FROM approvals WHERE id = $1", approval_id) is None:
+            raise KeyError(f"unknown approval {approval_id!r}")
+        raise ValueError(f"approval {approval_id} is not an unused grant")
 
     async def decide(
         self,

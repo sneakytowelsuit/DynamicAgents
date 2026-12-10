@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import Literal
 
-from hollow.core.types import Approval, ApprovalState, ApproverPolicy
+from hollow.core.types import Approval, ApprovalKind, ApprovalState, ApproverPolicy
 
 
 class InMemoryApprovalStore:
@@ -40,9 +40,12 @@ class InMemoryApprovalStore:
         summary: str | None = None,
         summary_source: Literal["model", "requester", "template"] | None = None,
         shared: bool = True,
+        kind: ApprovalKind = "gate",
+        tool: str | None = None,
+        args_digest: str | None = None,
     ) -> Approval:
         async with self._lock:
-            existing = self._find(session_id, skill, gate)
+            existing = self._find(session_id, skill, gate, tool, args_digest)
             if existing is not None and existing.state is ApprovalState.REQUESTED:
                 return existing
             approval = Approval(
@@ -62,22 +65,53 @@ class InMemoryApprovalStore:
                 summary=summary,
                 summary_source=summary_source,
                 shared=shared,
+                kind=kind,
+                tool=tool,
+                args_digest=args_digest,
             )
             self._approvals[approval.id] = approval
             self._events[approval.id] = asyncio.Event()
             return approval
 
-    async def find(self, *, session_id: str, skill: str | None, gate: str) -> Approval | None:
+    async def find(
+        self,
+        *,
+        session_id: str,
+        skill: str | None,
+        gate: str,
+        tool: str | None = None,
+        args_digest: str | None = None,
+    ) -> Approval | None:
         async with self._lock:
-            return self._find(session_id, skill, gate)
+            return self._find(session_id, skill, gate, tool, args_digest)
 
-    def _find(self, session_id: str, skill: str | None, gate: str) -> Approval | None:
+    def _find(
+        self,
+        session_id: str,
+        skill: str | None,
+        gate: str,
+        tool: str | None = None,
+        args_digest: str | None = None,
+    ) -> Approval | None:
         """Most recent approval for the key (dicts keep insertion order)."""
         match = None
         for a in self._approvals.values():
-            if a.session_id == session_id and a.skill == skill and a.gate == gate:
+            if (a.session_id, a.skill, a.gate, a.tool, a.args_digest) == (
+                session_id, skill, gate, tool, args_digest,
+            ):  # fmt: skip
                 match = a
         return match
+
+    async def consume(self, approval_id: str, *, at: float) -> Approval:
+        async with self._lock:
+            a = self._approvals.get(approval_id)
+            if a is None:
+                raise KeyError(f"unknown approval {approval_id!r}")
+            if a.state is not ApprovalState.GRANTED or a.consumed_at is not None:
+                raise ValueError(f"approval {approval_id} is not an unused grant")
+            a = replace(a, consumed_at=at)
+            self._approvals[approval_id] = a
+            return a
 
     async def decide(
         self,
