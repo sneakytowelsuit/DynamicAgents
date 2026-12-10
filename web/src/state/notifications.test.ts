@@ -44,6 +44,7 @@ describe('notification state', () => {
   it('deep-links: waiting sessions open the session, everything else the approvals inbox', () => {
     expect(targetOf(n('1', { type: 'waiting_for_user', session_id: 's9' }))).toEqual({ kind: 'session', id: 's9' })
     expect(targetOf(n('2'))).toEqual({ kind: 'approvals' })
+    expect(targetOf(n('3', { type: 'skill_update', approval_id: 'a3' }))).toEqual({ kind: 'approvals' })
     expect(targetOf(n('3', { type: 'waiting_for_user', session_id: null }))).toEqual({ kind: 'approvals' })
   })
 })

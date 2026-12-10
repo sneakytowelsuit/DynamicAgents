@@ -48,4 +48,19 @@ describe('notification text', () => {
     expect(out).toContain('Q4 report')
     expect(out).toContain('mcp__tickets__whoami')
   })
+  it('renders a held skill update with source, skill and the diff', () => {
+    const out = html(
+      <div>
+        {text({
+          ...base,
+          type: 'skill_update',
+          data: { source: 'mcp:skills', skill: 'text-stats', summary: 'adds script scripts/w.py', from_digest: null, to_digest: 'abc123def456' },
+        })}
+      </div>,
+    )
+    expect(out).toContain('Skill update held for review')
+    expect(out).toContain('mcp:skills/text-stats')
+    expect(out).toContain('adds script scripts/w.py')
+    expect(out).toContain('abc123def456')
+  })
 })

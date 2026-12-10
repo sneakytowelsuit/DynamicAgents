@@ -38,6 +38,8 @@ These are the decisions the user made on 2026-12-10. This file is the build spec
     (SSE, only the caller's own, `Last-Event-ID` resumes). `GET /api/notifications?unread=1`
     lists, `POST /api/notifications/read {ids?}` marks read (never deletes), and
     `DELETE /api/notifications` is kept as "mark all read".
+  * **Role recipients:** a notification's `recipient` may also be `role:<name>` (skill-update
+    reviews, `docs/mcp-skills.md`); read state is then per viewer. See `docs/wave4.md` section 1.
   * **Resolution:** when the approval is decided, expires or is superseded by a re-request, its
     notifications get `resolved_at` and disappear from the default list.
   * **TTL warning:** if `remind_at` is after the request's decision deadline, the UI warns and
