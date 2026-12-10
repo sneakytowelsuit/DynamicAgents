@@ -39,9 +39,8 @@ async def test_tool_and_args_are_part_of_the_key(stores: Stores) -> None:
     assert t1.id == t1_again.id
     assert len({skill_level.id, t1.id, t2.id, whole_tool.id}) == 4
     ap = stores.approvals
-    assert (
-        await ap.find(session_id="s", skill="ticket-admin", gate="bulk_close_approved")
-    ).id == skill_level.id
+    assert (await ap.find(session_id="s", skill="ticket-admin", gate="bulk_close_approved")).id \
+        == skill_level.id
     found = await ap.find(session_id="s", skill="ticket-admin", gate="bulk_close_approved",
                           tool="mcp__tickets__close", args_digest="d2")  # fmt: skip
     assert found.id == t2.id
