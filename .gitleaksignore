@@ -1,0 +1,6 @@
+# Reviewed gitleaks findings (not real secrets). Re-run: nix run nixpkgs#gitleaks -- git .
+# - process-compose.yaml: the `tickets:` process definition (generic-api-key heuristic).
+# - docs/identity.md: the documented DEV-ONLY client secret `hollow-runtime-dev-secret`
+#   (also the realm-import default; override with HOLLOW_RUNTIME_CLIENT_SECRET).
+f006692aefe9f6d0658433a34f39569acbf353c4:process-compose.yaml:generic-api-key:48
+36b91262343000dab24cabcd3f58ea714744f80e:docs/identity.md:curl-auth-user:68
