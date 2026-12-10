@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable
 from typing import Any
 
 from temporalio.client import Client
@@ -97,11 +97,9 @@ class TemporalOrchestrator:
         client: RuntimeClient,
         cfg: TemporalConfig,
         *,
-        deliver_reminders: Callable[[], Awaitable[Any]] | None = None,
         temporal_client: Client | None = None,  # tests inject their own
     ) -> None:
         self.stores, self.runtime_client, self.cfg = stores, client, cfg
-        self._deliver_reminders = deliver_reminders
         self._tclient = temporal_client
         self.starter: TemporalStarter | None = None
         self.relay: OutboxRelay | None = None
@@ -113,7 +111,7 @@ class TemporalOrchestrator:
         self.starter = TemporalStarter(tc, self.cfg.task_queue)
         self.relay = OutboxRelay(self.stores, self.starter, poll_s=self.cfg.relay_poll_s)
         if self.cfg.embed_worker:
-            acts = HollowActivities(self.stores, self.runtime_client, self._deliver_reminders)
+            acts = HollowActivities(self.stores, self.runtime_client)
             worker = make_worker(tc, self.cfg, acts)
             self._tasks.append(asyncio.create_task(worker.run()))
             self._worker = worker

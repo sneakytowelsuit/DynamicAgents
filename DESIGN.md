@@ -205,6 +205,12 @@ The **platform's session ID is canonical**, and approvals always return to that 
   `InvokeRequest(kind=approval_decided, principal=owner, user_token=None)`, retrying with backoff.
 * **Identity on resume:** with `user_token=None` (resumed by an approver's action), tools that run
   as the user wait for the requester to return. That is the per-gate default for late resume.
+* **Notifications are durable** (`NotificationStore`, `notifications` table, wave 4): a due
+  snooze reminder, "session X needs you" (a tool call that needed the absent user) and, later,
+  skill-update reviews are rows addressed to one recipient, deduplicated by `dedupe_key`, marked
+  read (never deleted) and resolved when the thing they were about is settled. Any process can
+  deliver them (outbox sweeper, API, standalone Temporal worker); Postgres `NOTIFY` wakes the
+  API's single LISTEN connection, which fans out to `GET /api/notifications/stream` (SSE).
 * **Expiry:** a sweeper calls `ApprovalStore.expire_due(now)` periodically. Approvals still REQUESTED
   past `expires_at` become EXPIRED, emit an event, and the session is notified.
 * **Temporal:** the Postgres outbox and sweeper come first. A Temporal implementation follows 3a

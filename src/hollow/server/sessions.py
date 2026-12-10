@@ -16,7 +16,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -30,6 +30,7 @@ from hollow.core.types import (
     HollowEvent,
     InvokeKind,
     InvokeRequest,
+    Notification,
     Policy,
     Principal,
     RuntimeClient,
@@ -179,7 +180,6 @@ class ControlPlane:
         self._default_approvers = default_approvers or ApproverPolicy(min_level="admin")
         self._gate_approvers = gate_approvers
         self.known: dict[str, Principal] = {}
-        self._notes: dict[str, list[dict[str, Any]]] = {}
         self._sum_locks: dict[str, asyncio.Lock] = {}
         # Set by the app lifespan (hollow.orchestration): told about approval lifecycle changes.
         self.orchestrator: Any = None
@@ -532,6 +532,7 @@ class ControlPlane:
         except ValueError as e:
             raise Conflict(str(e)) from e
         a = decided
+        await self.stores.notifications.resolve(approval_id=a.id, at=time.time())
         await self._hook("on_approval_decided", a)
         standing_id = None
         if auto_approve_s is not None:
@@ -645,6 +646,7 @@ class ControlPlane:
             justification=just,
             shared=self.cfg.summary_review == "optional",
         )
+        await self.stores.notifications.resolve(approval_id=a.id, at=now)  # superseded
         await self._summarize(created)
         await self._emit(
             a.session_id,
@@ -735,34 +737,51 @@ class ControlPlane:
 
     # -- notifications (approver-scoped) ---------------------------------------------------
 
-    def notifications(self, principal: Principal) -> list[dict[str, Any]]:
-        return list(self._notes.get(principal.subject, ()))
+    async def notification_json(self, n: Notification) -> dict[str, Any]:
+        """Wire form. The approval summary is looked up at read time (never stored in the
+        notification), so it is only shown while the requester has it released."""
+        summary = None
+        if n.type == "reminder" and n.approval_id:
+            a = await self.stores.approvals.get(n.approval_id)
+            summary = a.summary if a is not None and self._released(a) else None
+        return {
+            "id": n.id,
+            "type": n.type,
+            "data": dict(n.data),
+            "created_at": n.created_at,
+            "read_at": n.read_at,
+            "resolved_at": n.resolved_at,
+            "session_id": n.session_id,
+            "approval_id": n.approval_id,
+            # Flat copies of the common fields, as the pre-durable API returned them.
+            "skill": n.data.get("skill"),
+            "gate": n.data.get("gate"),
+            "remind_at": n.data.get("remind_at"),
+            "summary": summary,
+        }
 
-    def clear_notifications(self, principal: Principal) -> int:
-        return len(self._notes.pop(principal.subject, ()))
+    async def notifications(
+        self, principal: Principal, unread_only: bool = False
+    ) -> list[dict[str, Any]]:
+        rows = await self.stores.notifications.list(principal.subject, unread_only=unread_only)
+        return [await self.notification_json(n) for n in rows]
+
+    async def mark_notifications_read(
+        self, principal: Principal, ids: Sequence[str] | None = None
+    ) -> int:
+        """Marks the caller's own notifications read (never deletes); other people's ids are
+        simply not matched."""
+        return await self.stores.notifications.mark_read(principal.subject, ids, at=time.time())
+
+    async def clear_notifications(self, principal: Principal) -> int:
+        return await self.mark_notifications_read(principal, None)
 
     async def deliver_reminders(self) -> int:
-        """Turn due snoozes into notifications for exactly the approver who set them. In-memory
-        (a restart drops undelivered notifications, but the approval is still in the inbox)."""
-        n = 0
-        for aid, approver, remind_at in await self.stores.approvals.due_reminders(time.time()):
-            a = await self.stores.approvals.get(aid)
-            if a is None or a.state is not ApprovalState.REQUESTED:
-                continue
-            self._notes.setdefault(approver, []).append(
-                {
-                    "id": uuid.uuid4().hex[:12],
-                    "type": "reminder",
-                    "approval_id": aid,
-                    "skill": a.skill,
-                    "gate": a.gate,
-                    "summary": a.summary if self._released(a) else None,
-                    "remind_at": remind_at,
-                    "created_at": time.time(),
-                }
-            )
-            n += 1
-        return n
+        """Turn due snoozes into durable notifications for exactly the approver who set them
+        (the store claims and inserts in one transaction; any process may call this)."""
+        return await self.stores.notifications.deliver_due_reminders(
+            time.time(), self.stores.approvals
+        )
 
     # -- standing approvals ----------------------------------------------------------------
 
@@ -912,6 +931,7 @@ class ControlPlane:
     async def sweep_expired(self) -> list[Approval]:
         expired = list(await self.stores.approvals.expire_due(time.time()))
         for a in expired:
+            await self.stores.notifications.resolve(approval_id=a.id, at=time.time())
             await self._emit(
                 a.session_id,
                 "approval_decided",

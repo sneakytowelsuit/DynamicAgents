@@ -193,7 +193,9 @@ export class MockApi implements Api {
   }
 
   listNotifications = async (): Promise<Notification[]> => []
-  clearNotifications = async () => ({ cleared: 0 })
+  markNotificationsRead = async () => ({ read: 0 })
+  streamNotifications = (_on: (n: Notification) => void, signal: AbortSignal) =>
+    new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
 
   private standing: StandingApproval[] = []
   listStanding = async (_scope?: StandingScope) => {

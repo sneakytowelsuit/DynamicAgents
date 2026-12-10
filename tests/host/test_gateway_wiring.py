@@ -23,26 +23,62 @@ async def test_turn_gets_capability_token_and_gateway_info(env):
     assert adapter.runs[0]["extra"]["approval_ids"] == []
 
 
+async def waiting(env, **kw):
+    return await env.stores.notifications.list("alice", **kw)
+
+
 async def test_wait_for_user_is_noted_when_user_returns(env):
     host, adapter = env.host()
+    await host.invoke(msg("s1", "hi", "r0"))  # creates the session (owner alice)
     host._on_wait_for_user("s1", "tickets", "whoami", None)  # type: ignore[arg-type]
+    await host.flush_notifications()
+    (n,) = await waiting(env)  # the owner's bell: "session s1 needs you"
+    assert n.type == "waiting_for_user" and n.session_id == "s1" and n.recipient == "alice"
+    assert n.data["calls"] == ["mcp__tickets__whoami"]
+    assert n.dedupe_key == "wait:s1:mcp__tickets__whoami"
     await host.invoke(msg("s1", "approver resumed", "r1"))  # no user token: nothing yet
-    assert not any("retry it once" in n for n in adapter.runs[0]["notes"])
-    assert host._waiting == {"s1": ["mcp__tickets__whoami"]}
+    assert not any("retry it once" in n for n in adapter.runs[1]["notes"])
+    assert len(await waiting(env)) == 1
     await host.invoke(msg("s1", "I am back", "r2", user_token="fresh"))
-    notes = adapter.runs[1]["notes"]
+    notes = adapter.runs[2]["notes"]
     assert any("mcp__tickets__whoami" in n and "retry it once" in n for n in notes)
-    assert host._waiting == {}
+    assert await waiting(env) == []  # resolved: hidden
+    assert len(await waiting(env, include_resolved=True)) == 1
     await host.invoke(msg("s1", "again", "r3", user_token="fresh"))
-    assert not any("retry it once" in n for n in adapter.runs[2]["notes"])
+    assert not any("retry it once" in n for n in adapter.runs[3]["notes"])
+
+
+async def test_waiting_survives_a_restart_and_renotifies_after_resolution(env):
+    host, adapter = env.host()
+    await host.invoke(msg("s1", "hi", "r0"))
+    host._on_wait_for_user("s1", "tickets", "whoami", None)  # type: ignore[arg-type]
+    host._on_wait_for_user("s1", "tickets", "whoami", None)  # duplicate: still one
+    await host.flush_notifications()
+    assert len(await waiting(env)) == 1
+    host2, adapter2 = env.host()  # a new process over the same stores
+    await host2.invoke(msg("s1", "back", "r1", user_token="fresh"))
+    assert any("retry it once" in n for n in adapter2.runs[0]["notes"])
+    host2._on_wait_for_user("s1", "tickets", "whoami", None)  # waits AGAIN later
+    await host2.flush_notifications()
+    assert len(await waiting(env)) == 1  # a fresh, unresolved notification
+    await host2.invoke(msg("s1", "back again", "r2", user_token="fresh"))
+    assert any("retry it once" in n for n in adapter2.runs[1]["notes"])
 
 
 async def test_resume_without_token_does_not_clear_waiting(env):
     host, adapter = env.host()
     await host.invoke(msg("s1", "hi", "r1"))
     host._on_wait_for_user("s1", "tickets", "whoami", None)  # type: ignore[arg-type]
+    await host.flush_notifications()
     await host.invoke(InvokeRequest(InvokeKind.RESUME, "s1", "r2", ALICE, prompt="cont"))
-    assert host._waiting == {"s1": ["mcp__tickets__whoami"]}
+    assert len(await waiting(env)) == 1
+
+
+async def test_wait_for_unknown_session_is_ignored(env):
+    host, _ = env.host()
+    host._on_wait_for_user("nope", "tickets", "whoami", None)  # type: ignore[arg-type]
+    await host.flush_notifications()
+    assert await env.stores.notifications.list("alice") == []
 
 
 async def test_mount_serves_gateway_and_jwks(env):

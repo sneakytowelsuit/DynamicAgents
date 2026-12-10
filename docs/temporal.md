@@ -19,7 +19,7 @@ runtime creates approval ─▶ (reconcile loop / on_approval_created hook)
                               └─ start ApprovalLifecycleWorkflow id="approval-lifecycle:<id>"
    signals: decided | snoozed(approver, remind_at) | extended(deadline)
    timers : decision deadline -> activity expire_due_approvals (+ "approval_decided: expired" event)
-            snooze remind_at  -> activity deliver_reminders (ControlPlane.deliver_reminders)
+            snooze remind_at  -> activity deliver_reminders (NotificationStore.deliver_due_reminders)
 ```
 
 ## Why the outbox stays the source of truth
@@ -82,8 +82,9 @@ Containers: `docker compose -f compose.yaml -f compose.phase3a.yaml --profile ph
 with `HOLLOW_ORCHESTRATOR=temporal` (image `temporalio/temporal:1.10.1`; the app image must be
 built with the `temporal` extra: add it to `EXTRAS` in compose.yaml).
 
-Reminder notifications live in the API process's memory (`ControlPlane._notes`), so the worker
-that runs `deliver_reminders` must be the embedded one; a standalone worker only logs.
+Reminder notifications are durable (`notifications` table, written by the activity through the
+stores in one transaction), so an embedded and a standalone worker deliver them identically. The
+API process shows them through its own LISTEN connection (`GET /api/notifications/stream`).
 
 ## Watching a waiting approval in the UI
 

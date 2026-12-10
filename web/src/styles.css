@@ -102,5 +102,8 @@ label.inline { display: inline-flex; width: auto; align-items: center; gap: .35r
 .tabs { display: flex; gap: .35rem; margin: .5rem 0; }
 .notifs { position: relative; }
 .notif-panel { position: absolute; right: 0; top: 2.2rem; z-index: 20; width: 22rem; max-width: 90vw; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: .6rem; box-shadow: 0 4px 16px #0004; }
+.notif-panel li.unread { border-left: 3px solid var(--accent, #4b8bf5); padding-left: .4rem; }
+.notif-item { all: unset; cursor: pointer; display: block; width: 100%; }
+.notif-item:focus-visible { outline: 2px solid var(--accent, #4b8bf5); }
 .notif-panel ul { list-style: none; margin: 0 0 .5rem; padding: 0; display: flex; flex-direction: column; gap: .4rem; }
 .messages .cards { margin-top: .5rem; }

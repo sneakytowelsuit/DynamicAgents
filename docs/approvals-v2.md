@@ -28,7 +28,18 @@ These are the decisions the user made on 2026-12-10. This file is the build spec
   `not_before = effective_at`, so the session continues automatically at that time. The grant's
   validity (`approval_ttl_s`) starts at `effective_at`.
 * **Decide later (snooze).** An approver sets a personal reminder, `remind_at`, for each
-  approval. The sweeper raises it in that approver's inbox when it is due.
+  approval. When it is due it becomes a **durable notification** for that approver (table
+    `notifications`, see `docs/wave4.md` section 1): the store claims the due reminder rows and
+    inserts the notifications in one transaction (`FOR UPDATE SKIP LOCKED`, dedupe key
+    `reminder:<approval>:<approver>:<remind_at>`), so the outbox sweeper, the API or a standalone
+    Temporal worker can all deliver it and a restart loses nothing. Approvals that are no longer
+    REQUESTED are skipped.
+  * **Where it shows up:** the header bell, pushed live over `GET /api/notifications/stream`
+    (SSE, only the caller's own, `Last-Event-ID` resumes). `GET /api/notifications?unread=1`
+    lists, `POST /api/notifications/read {ids?}` marks read (never deletes), and
+    `DELETE /api/notifications` is kept as "mark all read".
+  * **Resolution:** when the approval is decided, expires or is superseded by a re-request, its
+    notifications get `resolved_at` and disappear from the default list.
   * **TTL warning:** if `remind_at` is after the request's decision deadline, the UI warns and
     offers **"extend deadline"**. Any eligible approver may extend it, and the extension is
     recorded.

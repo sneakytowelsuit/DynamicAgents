@@ -1,4 +1,4 @@
-"""`Stores`: the seven stores bundled, plus the one cross-store transaction we need."""
+"""`Stores`: the eight stores bundled, plus the one cross-store transaction we need."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from hollow.core.types import (
     ApprovalStore,
     AuditLog,
     EventLog,
+    NotificationStore,
     Outbox,
     SessionLease,
     SessionStore,
@@ -32,6 +33,7 @@ class Stores:
     outbox: Outbox
     audit: AuditLog
     standing: StandingApprovalStore
+    notifications: NotificationStore
     # Backend-specific pieces, filled in by open_stores (not part of the public surface).
     _decide_and_enqueue: Callable[..., Awaitable[Approval]] = field(repr=False, default=None)  # type: ignore[assignment]
     _closer: _Closer | None = field(repr=False, default=None)
@@ -112,6 +114,7 @@ def _open_memory() -> Stores:
         MemoryStandingApprovalStore,
         MemoryTranscriptStore,
     )
+    from hollow.store.notifications import MemoryNotificationStore
 
     approvals, outbox = MemoryApprovalStore(), MemoryOutbox()
 
@@ -154,5 +157,6 @@ def _open_memory() -> Stores:
         outbox=outbox,
         audit=MemoryAuditLog(),
         standing=MemoryStandingApprovalStore(),
+        notifications=MemoryNotificationStore(),
         _decide_and_enqueue=decide_and_enqueue,
     )
