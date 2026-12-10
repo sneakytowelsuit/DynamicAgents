@@ -32,7 +32,7 @@ class Settings:
     audience: str = "tickets-mcp"
     jwks_url: str | None = None
     actor_jwks_url: str | None = None
-    actor_issuer: str = "hollow"
+    actor_issuer: str = "hollow-runtime"  # hollow.identity AttestationConfig.issuer default
     agent_client: str = "hollow-agent"  # the azp that may bulk-close
     leeway_s: float = 5.0
     jwks_min_refresh_s: float = 10.0
@@ -140,17 +140,26 @@ class Verifier:
         )
 
     async def _decode(
-        self, ks: _KeySet, token: str, *, issuer: str, audience: str | None, what: str
+        self,
+        ks: _KeySet,
+        token: str,
+        *,
+        issuer: str,
+        audience: str | None,
+        what: str,
+        algorithms: tuple[str, ...] = ("RS256",),
     ) -> dict[str, Any]:
+        # Allow-list per token kind: Keycloak access tokens are RS256; hollow's actor
+        # attestations are ES256 (hollow.identity ActorSigner). Never accept "none"/HS*.
         try:
             header = jwt.get_unverified_header(token)
-            if header.get("alg") != "RS256" or not header.get("kid"):
-                raise AuthError(f"{what}: RS256 with a kid is required")
+            if header.get("alg") not in algorithms or not header.get("kid"):
+                raise AuthError(f"{what}: one of {list(algorithms)} with a kid is required")
             key = await ks.key(header["kid"])
             return jwt.decode(  # type: ignore[no-any-return]
                 token,
                 key,
-                algorithms=["RS256"],
+                algorithms=list(algorithms),
                 issuer=issuer,
                 audience=audience,
                 leeway=self.settings.leeway_s,
@@ -188,8 +197,15 @@ class Verifier:
         )
         att = headers.get("x-hollow-actor")
         if att and (s.actor_jwks_url or self._actor.fetcher):
+            # The attestation is minted for this server's audience; checking it stops an
+            # attestation issued for another downstream server being replayed here.
             a = await self._decode(
-                self._actor, att, issuer=s.actor_issuer, audience=None, what="actor attestation"
+                self._actor,
+                att,
+                issuer=s.actor_issuer,
+                audience=s.audience,
+                what="actor attestation",
+                algorithms=("ES256", "RS256"),
             )
             if str(a["sub"]) != ident.sub:
                 raise AuthError("actor attestation is for a different subject")

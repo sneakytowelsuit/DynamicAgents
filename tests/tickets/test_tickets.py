@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 
-from .conftest import Desk, result
+from .conftest import Desk, Signer, result
 
 
 def sc(resp):  # structured content of a successful tool call
@@ -29,7 +29,7 @@ def test_wrong_audience_and_issuer_rejected(desk: Desk) -> None:
 
 
 def test_token_signed_by_unknown_key_rejected(desk: Desk) -> None:
-    forged = desk.hollow.sign(  # valid RS256, but not a key in the Keycloak JWKS
+    forged = Signer("not-keycloak").sign(  # valid RS256, but not a key in the Keycloak JWKS
         {"iss": "http://localhost:8180/realms/hollow", "sub": "a", "aud": "tickets-mcp"}
     )
     assert desk.call("whoami", token=forged)["http"] == 401
@@ -63,7 +63,9 @@ def test_attestation_fallback_supplies_actor_and_approvals(desk: Desk) -> None:
     att = desk.attestation("alice-id", approvals=["ap-1", "ap-2"])
     out = sc(
         desk.call(
-            "create_ticket", {"title": "t", "body": "b"}, desk.user_token(),
+            "create_ticket",
+            {"title": "t", "body": "b"},
+            desk.user_token(),
             headers={"X-Hollow-Actor": att},
         )  # fmt: skip
     )
@@ -87,7 +89,10 @@ def test_attestation_for_other_subject_or_bad_signature_rejected(desk: Desk) -> 
     other = desk.attestation("mallory-id")
     r = desk.call("whoami", token=desk.user_token(), headers={"X-Hollow-Actor": other})
     assert r["http"] == 401
-    forged = desk.kc.sign({"iss": "hollow", "sub": "alice-id", "act": {"sub": "hollow-agent"}})
+    forged = desk.kc.sign(  # right claims, but signed by Keycloak's key, not hollow's
+        {"iss": "hollow-runtime", "sub": "alice-id", "aud": "tickets-mcp",
+         "act": {"sub": "hollow-agent"}}
+    )  # fmt: skip
     r = desk.call("whoami", token=desk.user_token(), headers={"X-Hollow-Actor": forged})
     assert r["http"] == 401
 
@@ -135,3 +140,12 @@ def test_initialize_and_tools_list_like_a_real_client(desk: Desk) -> None:
     lst = desk.client.post("/mcp", headers=h, json=body)
     names = {t["name"] for t in lst.json()["result"]["tools"]}
     assert names == {"whoami", "list_my_tickets", "create_ticket", "close_stale_tickets"}
+
+
+def test_attestation_for_another_audience_rejected(desk: Desk) -> None:
+    """An attestation minted for a different downstream server must not be replayable here."""
+    token, _, _ = desk.hollow.sign(
+        user_sub="alice-id", agent_id="hollow-agent", audience="other-mcp"
+    )
+    r = desk.call("whoami", token=desk.user_token(), headers={"X-Hollow-Actor": token})
+    assert r["http"] == 401

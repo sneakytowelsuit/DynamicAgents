@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 from starlette.testclient import TestClient
 
+from hollow.identity.attestation import ActorSigner
 from hollow_demo.tickets.auth import Settings, Verifier
 from hollow_demo.tickets.db import TicketDB
 from hollow_demo.tickets.server import create_app
@@ -42,8 +43,10 @@ def kc() -> Signer:
 
 
 @pytest.fixture(scope="session")
-def hollow_signer() -> Signer:
-    return Signer("hollow-1")
+def hollow_signer() -> ActorSigner:
+    # The REAL signer hollow's identity broker uses (ES256, iss hollow-runtime, aud = server
+    # audience), so these tests pin the contract between hollow.identity and the tickets server.
+    return ActorSigner.generate()
 
 
 @dataclass
@@ -51,7 +54,7 @@ class Desk:
     client: TestClient
     db: TicketDB
     kc: Signer
-    hollow: Signer
+    hollow: ActorSigner
     _n: int = 0
 
     def user_token(self, sub: str = "alice-id", **extra: Any) -> str:
@@ -65,11 +68,12 @@ class Desk:
             {"iss": ISS, "sub": "sa-agent", "aud": "tickets-mcp", "azp": "hollow-agent", **extra}
         )
 
-    def attestation(self, sub: str, approvals: list[str] | None = None, **extra: Any) -> str:
-        return self.hollow.sign(
-            {"iss": "hollow", "sub": sub, "act": {"sub": "hollow-agent"},
-             "approvals": approvals or [], **extra}
+    def attestation(self, sub: str, approvals: list[str] | None = None) -> str:
+        token, _jti, _exp = self.hollow.sign(
+            user_sub=sub, agent_id="hollow-agent", audience="tickets-mcp",
+            approvals=approvals or [],
         )  # fmt: skip
+        return token
 
     def call(
         self, tool: str, args: dict[str, Any] | None = None, token: str | None = None,
@@ -96,7 +100,7 @@ def result(resp: dict[str, Any]) -> dict[str, Any]:
 
 
 @pytest.fixture
-def desk(kc: Signer, hollow_signer: Signer) -> Iterator[Desk]:
+def desk(kc: Signer, hollow_signer: ActorSigner) -> Iterator[Desk]:
     async def kc_jwks() -> dict[str, Any]:
         return kc.jwks()
 
