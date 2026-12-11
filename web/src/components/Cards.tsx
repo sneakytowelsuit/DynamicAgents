@@ -45,6 +45,7 @@ export function ProblemBlock({ problem, hidden = [] }: { problem: Problem; hidde
     ] as [string, string | undefined][]
   ).filter((c): c is [string, string] => !!c[1] && !hidden.includes(c[0]))
   const steps = Array.isArray(problem.next_steps) ? problem.next_steps : []
+  const suggest = Array.isArray(problem.suggest) ? problem.suggest.filter((n) => typeof n === 'string') : []
   return (
     <div className="problem">
       <p>
@@ -52,6 +53,9 @@ export function ProblemBlock({ problem, hidden = [] }: { problem: Problem; hidde
         {problem.detail ?? (kind === 'other' ? '' : problem.title)}
       </p>
       {steps.map((s, i) => <p key={i} className="next-step">{s}</p>)}
+      {suggest.length > 0 && (
+        <p className="small chips">Alternative: {suggest.map((n) => <span key={n} className="chip"><code>{n}</code></span>)}</p>
+      )}
       {kind === 'blocked' && needs.length > 0 && (
         <p className="small chips">Required: {needs.map((n) => <span key={n} className="chip"><code>{n}</code></span>)}</p>
       )}

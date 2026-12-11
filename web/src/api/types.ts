@@ -262,6 +262,8 @@ export interface Problem {
   next_steps?: string[]
   /** what a require_role/require_level gate needed */
   required?: { roles?: string[]; min_level?: string | null }
+  /** alternative skills hollow validated for this denial (visible to the session) */
+  suggest?: string[]
   problems?: Problem[]
   errors?: { loc: string; msg: string; type?: string }[]
   [extension: string]: unknown

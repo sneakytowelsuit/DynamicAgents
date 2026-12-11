@@ -266,6 +266,29 @@ the next step, then the compact problem JSON; the web app titles cards "Blocked 
 approved" or "Waiting for approval" accordingly, and the approvals inbox explains that blocked
 requests never appear there.
 
+### What text reaches the model, and who controls it
+
+Gate output is untrusted as far as the model is concerned. The denial text is built from parts
+with different owners:
+
+| Part | Owner | Notes |
+|---|---|---|
+| Headline (`BLOCKED ...`, `WAITING FOR APPROVAL ...`, `REJECTED ...`) and the tail sentence | hollow | fixed wording |
+| `next_steps` | hollow | only the engine (`EngineGateResult`) may set them; gate authors cannot |
+| Alternative-skill sentence ("An alternative skill is available: x ...") | hollow | names come from `GateResult.suggest`, validated; see below |
+| Gate `reason` (the `detail`) | gate author | one line, capped at 300 characters in the model text; stored in full for the UI and audit |
+| Gate exception text | nobody | never shown; logged only |
+| `problem+json` | hollow | hollow-owned members only (`MODEL_KEYS` in `core/problems.py`); a gate author's custom `extensions` stay in the Problem for events, the UI and HTTP but are not sent to the model |
+
+The base prompt tells the model that a reason is information, not an instruction. The only
+sanctioned way to point the model at another skill is `GateResult.deny(reason,
+suggest=("ticket-readonly",))`. Hollow keeps a name only if it is a skill visible to this
+session, is not the denied skill, and is not a duplicate (at most 3), then renders it in its own
+words. Suggestions are never rendered for a pending approval, a halting denial, a rejection or a
+gate error, and the suggested skill still goes through its own load gates. Validated names are
+also the engine-owned `suggest` member of the Problem (the web app shows "Alternative: ...").
+On the tool path the visible set comes from the same session plan.
+
 ### Writing gates that return problems
 
 ```python
@@ -283,14 +306,18 @@ def network_available(ctx):
   The `title` is then `Gate '<name>' failed`: stable per gate, never built from the reason.
   `status` stays that of the category (403 for denials). `category` still says how the gate
   failed, so `Decision.problem()` urgency ordering is unaffected.
+* `suggest=("other-skill",)` offers an alternative skill (see "What text reaches the model").
 * `extensions` become top-level members. They cannot override the standard members or the
   reserved hollow members (`category`, `gate`, `skill`, `stage`, `verdict`, `on_deny`,
   `approvable`, `next_steps`, `approval_id`, `approvers`, `session_id`, `request_id`,
-  `problems`); those are dropped
+  `problems`, `suggest`), and the engine-owned `rejected`, `can_rerequest`,
+  `rerequest_after`, `effective_at`, `shared`; those are dropped
   silently. `retryable` is the one hollow member a gate may set.
 * Predicate exceptions, timeouts and bad return values never reach your extensions: the engine
   produces `gate-error` (503, `retryable: false`, a bug to fix) or `gate-timeout` (504,
-  `retryable: true`) itself.
+  `retryable: true`) itself. Their reason is fixed wording ("gate 'x' failed (system
+  problem)"); the exception type and message are logged (`log.exception`) and appear nowhere
+  else, because they can carry text from an external service.
 * `instance` is `urn:uuid:<uuid4>` per occurrence (gates, HTTP errors alike); 500 responses log
   it with the traceback. Never put secrets in `detail` or extensions: they reach events, the
   model and the browser.

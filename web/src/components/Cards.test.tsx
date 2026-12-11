@@ -67,3 +67,12 @@ describe('ChatRow titles', () => {
     expect(html).toContain('can&#x27;t be approved')
   })
 })
+
+describe('alternative skill suggestion', () => {
+  it('shows validated suggestions', () => {
+    const html = renderToStaticMarkup(<ProblemBlock problem={{ ...blocked, suggest: ['ticket-readonly'] }} />)
+    expect(html).toContain('Alternative:')
+    expect(html).toContain('ticket-readonly')
+    expect(renderToStaticMarkup(<ProblemBlock problem={blocked} />)).not.toContain('Alternative:')
+  })
+})
