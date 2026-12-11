@@ -12,6 +12,7 @@ Hook outputs follow the shapes verified against the CLI (see scripts/probe_skill
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -32,6 +33,8 @@ from hollow.core.types import (
     ToolCall,
     Verdict,
 )
+
+log = logging.getLogger(__name__)
 
 SKILL_TOOL = "Skill"
 FILE_TOOLS = frozenset({"Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS"})
@@ -93,10 +96,11 @@ class HookLogic:
                 # (their call does not reach it twice), so they are not judged here.
                 return await self._tool_gates(name, tool_input)
             return result
-        except Exception as e:  # fail closed
+        except Exception:  # fail closed
+            log.exception("hook error for tool %s", name)
             return pre_decision(
                 False,
-                f"hollow hook error ({type(e).__name__}: {e}); blocked.",
+                "hollow hook error; blocked (fail closed).",
                 self._tool_problem(P.PROBLEM_INTERNAL, "hook error; blocked (fail closed)"),
             )
 
@@ -169,7 +173,7 @@ class HookLogic:
 
     async def _refuse_skill(self, skill: SkillManifest, decision: Decision) -> dict[str, Any]:
         st = self.state
-        reasons = "; ".join(r.rstrip(".") for r in decision.reasons) or "a gate denied it"
+        reasons = P.model_reasons(decision.reasons, "a gate denied it")
         if decision.halt:
             st.halt_reasons = decision.reasons or [reasons]
             st.emit("halted", **halted_data(st.halt_reasons, [decision], skill=skill.name))
@@ -379,7 +383,7 @@ class HookLogic:
                 st.halt_reasons = reasons
                 st.emit("halted", **halted_data(reasons, [decision]))
                 prob = decision.problem()
-                text = P.model_headline(prob) if prob else "; ".join(reasons)
+                text = P.model_headline(prob) if prob else P.model_reasons(reasons, "denied")
                 return {"decision": "block", "reason": P.with_problem(text, prob) if prob else text}
         notes = st.plan.context_notes
         if notes:

@@ -84,7 +84,8 @@ async def test_exception_timeout_unknown_fail_closed(reg):
     d = await e.evaluate(Stage.LOAD, ctx(), skill("boom", "slow", "missing", "ok"))
     assert d.verdict is Verdict.DENY
     text = " | ".join(d.reasons)
-    assert "kaput" in text and "timed out" in text and "not registered" in text
+    assert "kaput" not in text  # exception text never reaches reasons
+    assert "boom" in text and "timed out" in text and "not registered" in text
     assert len(d.outcomes) == 4
 
 

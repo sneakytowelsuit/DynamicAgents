@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -175,8 +175,23 @@ RESERVED = frozenset(Problem.STANDARD) | frozenset(
         "problems",
         "tool",
         "scope",
+        "suggest",  # validated alternative skills; only the engine sets it (GateResult.suggest)
     }
 )
+
+#: Extensions only the gate engine (EngineGateResult) may set. A plain gate's
+#: `problem_extensions` with these keys is dropped, so a gate cannot forge e.g. `rejected`.
+ENGINE_OWNED = frozenset({"rejected", "can_rerequest", "rerequest_after", "effective_at", "shared"})
+
+#: What `problem_for_model` keeps of a GATE problem (one that carries a `gate` member): hollow's
+#: own members only. Gate-author extensions (non-reserved keys) stay in the Problem for the UI,
+#: events and HTTP but never reach the model. `instance` is dropped separately; `problems` is
+#: reduced to a summary. `required` (role/level, from built-in gates) is sanitised on the way out.
+MODEL_KEYS = (
+    (RESERVED - {"instance"}) | ENGINE_OWNED | frozenset({"retryable", "required", "problems"})
+)
+MAX_SUGGESTIONS = 3
+MAX_MODEL_REASON = 300
 
 _ABSOLUTE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
@@ -322,6 +337,7 @@ def gate_problem(
     category: str | None = None,
     tool: str | None = None,
     scope: str | None = None,
+    suggest: Sequence[str] = (),
 ) -> Problem:
     """The Problem for one non-ALLOW gate outcome (TOOL stage: `tool` names the tool; `scope`
     is what an approval would cover, "call" or "tool"). `category` defaults to what the outcome
@@ -364,8 +380,11 @@ def gate_problem(
                 "allow_self": approvers.allow_self,
             }
     for k, v in res.problem_extensions.items():
-        if k not in RESERVED:
-            ext[k] = v
+        if k in RESERVED or (k in ENGINE_OWNED and not trusted):
+            continue
+        ext[k] = v
+    if suggest:
+        ext["suggest"] = list(suggest)
     ext["next_steps"] = _next_steps(cat, ext.get("required"), approvers)
     if trusted and res.problem_extensions.get("next_steps"):
         ext["next_steps"] = list(res.problem_extensions["next_steps"])
@@ -466,13 +485,67 @@ def tool_problem(
 # -- model-facing text ----------------------------------------------------------------------
 
 MAX_MODEL_PROBLEMS = 3
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+
+
+def model_reason(text: str | None, limit: int = MAX_MODEL_REASON) -> str:
+    """A reason as the model reads it: one line (newlines and control characters become
+    spaces), at most `limit` characters, ellipsis when cut. The stored Problem keeps the full
+    text for the UI and audit."""
+    out = " ".join(_CONTROL.sub(" ", str(text or "")).split())
+    return out if len(out) <= limit else out[: limit - 1].rstrip() + "\u2026"
+
+
+def model_reasons(reasons: Sequence[str], fallback: str) -> str:
+    """`"; ".join(reasons)` for model-facing fallbacks, one line and capped."""
+    return model_reason("; ".join(r.rstrip(".") for r in reasons) or fallback)
+
+
+def validate_suggestions(
+    names: Sequence[str], visible: Collection[str] | None, denied_skill: str | None
+) -> list[str]:
+    """Keep only suggestions that name a skill visible to this session, not the denied skill
+    itself; deduplicated, in order, at most MAX_SUGGESTIONS. Unknown visibility: none."""
+    out: list[str] = []
+    for n in names:
+        if (
+            isinstance(n, str)
+            and visible is not None
+            and n in visible
+            and n != denied_skill
+            and n not in out
+        ):
+            out.append(n)
+    return out[:MAX_SUGGESTIONS]
+
+
+def suggestion_sentence(names: Sequence[str]) -> str:
+    """The fixed hollow wording that lets the model switch to another skill."""
+    if len(names) == 1:
+        return (
+            f"An alternative skill is available: {names[0]}. You may load it instead; "
+            "it is checked by its own gates."
+        )
+    return (
+        f"Alternative skills are available: {', '.join(names)}. You may load one of them "
+        "instead; each is checked by its own gates."
+    )
+
+
+def _model_required(required: Any) -> dict[str, Any] | None:
+    if not isinstance(required, Mapping):
+        return None
+    roles = [model_reason(str(r), 64) for r in required.get("roles") or ()][:10]
+    level = required.get("min_level")
+    return {"roles": roles, "min_level": model_reason(str(level), 64) if level else None}
 
 
 def model_headline(p: Problem) -> str:
     """The unambiguous first sentence(s) of a gate denial for the model: BLOCKED (cannot be
-    approved) vs WAITING FOR APPROVAL, then the specific reason and the next step."""
+    approved) vs WAITING FOR APPROVAL, then the specific reason and the next step. Reasons are
+    one line and capped (`model_reason`); alternative skills are hollow's own sentence."""
     x = p.extensions
-    detail = (p.detail or p.title or "denied").rstrip(". ")
+    detail = model_reason(p.detail or p.title or "denied").rstrip(". ")
     steps = " ".join(str(s) for s in x.get("next_steps") or ())
     if x.get("rejected"):
         head = f"REJECTED by an approver: {detail}."
@@ -482,20 +555,45 @@ def model_headline(p: Problem) -> str:
         head = f"BLOCKED (cannot be approved; system problem): {detail}."
     else:
         head = f"BLOCKED (cannot be approved): {detail}."
-    return f"{head} {steps}".rstrip()
+    text = f"{head} {steps}".rstrip()
+    names = x.get("suggest") or ()
+    waiting = x.get("category") == "approval_required" or x.get("approvable") is True
+    if names and not waiting and not x.get("rejected") and x.get("on_deny") != "halt":
+        text = f"{text} {suggestion_sentence([str(n) for n in names])}"
+    return text
 
 
 def problem_for_model(p: Problem) -> str:
     """Compact JSON for the denial text the model receives. Drops `instance`; reduces the
-    `problems` list to type/gate/detail, or to a count when there are more than 3."""
+    `problems` list to type/gate/detail, or to a count when there are more than 3. For a gate
+    problem only hollow-owned members (MODEL_KEYS) survive: gate-author extensions are
+    UI-only. `detail` is one line and capped."""
     d = p.to_dict()
     d.pop("instance", None)
+    if "gate" in d:
+        d = {k: v for k, v in d.items() if k in MODEL_KEYS}
+        if "retryable" in d and not isinstance(d["retryable"], bool):
+            del d["retryable"]
+        if "required" in d:
+            req = _model_required(d["required"])
+            d.pop("required")
+            if req is not None:
+                d["required"] = req
+    if d.get("detail") is not None:
+        d["detail"] = model_reason(d["detail"])
     many = d.pop("problems", None)
     if many:
         if len(many) > MAX_MODEL_PROBLEMS:
             d["problems_count"] = len(many)
         else:
-            d["problems"] = [{k: m[k] for k in ("type", "gate", "detail") if k in m} for m in many]
+            d["problems"] = [
+                {
+                    k: model_reason(m[k]) if k == "detail" else m[k]
+                    for k in ("type", "gate", "detail")
+                    if k in m
+                }
+                for m in many
+            ]
     return json.dumps(d, separators=(",", ":"), default=str)
 
 

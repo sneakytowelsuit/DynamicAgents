@@ -185,6 +185,11 @@ class GateResult:
     # members (type/title/status/detail/instance) can't be overridden via `problem_extensions`.
     problem_type: str | None = None
     problem_extensions: Mapping[str, Any] = field(default_factory=dict)
+    # Names of alternative skills the gate suggests when it denies. Hollow validates them where
+    # it renders the denial (must be visible to the session, not the denied skill; max 3) and
+    # words the suggestion itself; the suggested skill still goes through its own load gates.
+    # Ignored for PENDING and halting denials.
+    suggest: tuple[str, ...] = ()
 
     @classmethod
     def allow(cls) -> GateResult:
@@ -197,8 +202,16 @@ class GateResult:
         *,
         problem_type: str | None = None,
         extensions: Mapping[str, Any] | None = None,
+        suggest: Sequence[str] = (),
     ) -> GateResult:
-        return cls(Verdict.DENY, reason, None, problem_type, dict(extensions or {}))
+        return cls(
+            Verdict.DENY,
+            reason,
+            None,
+            problem_type,
+            dict(extensions or {}),
+            (suggest,) if isinstance(suggest, str) else tuple(suggest),
+        )
 
     @classmethod
     def pending(cls, reason: str, approval_id: str) -> GateResult:

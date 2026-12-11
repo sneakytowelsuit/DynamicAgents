@@ -36,6 +36,8 @@ class SessionState:
     def update_plan(self, plan: Plan) -> None:
         self.plan = plan
         self.visible = {m.name: m for m in plan.visible_skills}
+        # Read by the gate engine to validate `GateResult.suggest` (only visible skills).
+        plan.request.extra["visible_skills"] = tuple(self.visible)
         self.halt_reasons = None
 
     def emit(self, type_: str, **data: Any) -> None:

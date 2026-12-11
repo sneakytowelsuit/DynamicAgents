@@ -22,6 +22,7 @@ from hollow.core.problems import (
     PROBLEM_APPROVAL_SCHEDULED,
     EngineGateResult,
     gate_problem,
+    validate_suggestions,
 )
 from hollow.core.types import (
     Approval,
@@ -320,6 +321,19 @@ class GateEngine:
         if outcome.result.verdict is Verdict.ALLOW:
             return outcome
         req = gctx.request
+        res = outcome.result
+        suggest: list[str] = []
+        if (
+            res.suggest
+            and res.verdict is Verdict.DENY
+            and category not in ("error", "timeout")
+            and outcome.on_deny is not OnDeny.HALT
+        ):
+            suggest = validate_suggestions(
+                res.suggest,
+                req.extra.get("visible_skills"),
+                gctx.skill.name if gctx.skill else None,
+            )
         problem = gate_problem(
             outcome,
             stage=gctx.stage,
@@ -331,6 +345,7 @@ class GateEngine:
             category=category,
             tool=gctx.tool.name if gctx.tool else None,
             scope=self._scope_of(outcome.gate) if gctx.tool else None,
+            suggest=suggest,
         )
         return replace(outcome, problem=problem)
 
@@ -355,12 +370,13 @@ class GateEngine:
                 if inspect.isawaitable(raw):
                     raw = await raw
         except TimeoutError:
-            return GateResult.deny(
-                f"gate '{spec.name}' timed out after {self.timeout_s}s"
-            ), "timeout"
-        except Exception as e:
+            log.error("gate %s timed out after %ss", spec.name, self.timeout_s)
+            return GateResult.deny(f"gate '{spec.name}' timed out (system problem)"), "timeout"
+        except Exception:
             log.exception("gate %s raised", spec.name)
-            return GateResult.deny(f"gate '{spec.name}' errored: {type(e).__name__}: {e}"), "error"
+            # The exception text may come from an external service: it is logged above and
+            # never put in the denial (model, UI, HTTP). The reason is fixed hollow wording.
+            return GateResult.deny(f"gate '{spec.name}' failed (system problem)"), "error"
         if isinstance(raw, GateResult):
             if raw.verdict is Verdict.DENY and not raw.reason:
                 return GateResult.deny(spec.message or f"gate '{spec.name}' denied"), None
@@ -369,8 +385,8 @@ class GateEngine:
             if raw:
                 return GateResult.allow(), None
             return GateResult.deny(spec.message or f"gate '{spec.name}' denied"), None
-        bad = f"gate '{spec.name}' returned {type(raw).__name__}, expected bool or GateResult"
-        return GateResult.deny(bad), "error"
+        log.error("gate %s returned %s, expected bool or GateResult", spec.name, type(raw).__name__)
+        return GateResult.deny(f"gate '{spec.name}' failed (system problem)"), "error"
 
     async def _ask(self, spec: GateSpec, gctx: GateContext, failed: GateResult) -> GateResult:
         store = self.approvals or gctx.request.approvals

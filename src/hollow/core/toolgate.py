@@ -84,7 +84,7 @@ def refusal(tool: str, d: Decision) -> tuple[str, Problem | None]:
     tell the user and stop (like a pending LOAD gate); the session resumes by itself when it
     is decided."""
     prob = d.problem()
-    reasons = "; ".join(r.rstrip(".") for r in d.reasons) or "a gate denied it"
+    reasons = P.model_reasons(d.reasons, "a gate denied it")
     head = P.model_headline(prob) if prob else f"BLOCKED (cannot be approved): {reasons}."
     if d.verdict is Verdict.PENDING:
         tail = (

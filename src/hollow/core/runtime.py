@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from hollow.core import problems as P
 from hollow.core.config import HollowConfig
 from hollow.core.gates import GateEngine, check_policy
 from hollow.core.types import (
@@ -142,7 +143,7 @@ class HollowRuntime:
             for o in d.outcomes:
                 if o.result.verdict is Verdict.PENDING:
                     events.append(_approval_event(ev, d, o))
-            why = "; ".join(d.reasons) or "a gate failed"
+            why = P.model_reasons(d.reasons, "a gate failed")
             notes.append(
                 f"Skill '{name}' was loaded earlier but its gates no longer pass ({why}). "
                 "Its tools are locked again; tell the user."
@@ -205,7 +206,7 @@ class HollowRuntime:
 
 
 def _hidden_note(name: str, d: Decision) -> str:
-    reasons = "; ".join(d.reasons) or "a gate failed"
+    reasons = P.model_reasons(d.reasons, "a gate failed")
     if d.verdict is Verdict.PENDING:
         return f"Skill '{name}' is unavailable until approved: {reasons}"
     return f"Skill '{name}' is unavailable: {reasons}"
