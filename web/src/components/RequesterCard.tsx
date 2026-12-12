@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { fmtIn, fmtTime, type Api, type Approval } from '../api/types'
-import { Chain, StateBadges, ToolScope } from './ApprovalParts'
+import { CallDetails, Chain, StateBadges, ToolScope } from './ApprovalParts'
 import { toastError, useToast } from './Toasts'
 
 /** What the requester can do with their own approval: review and send the summary to approvers,
@@ -44,7 +44,8 @@ export function RequesterCard({ a, api, onChanged }: { a: Approval; api: Api; on
         ) : (
           <p><strong>Review &amp; send to approvers.</strong> This is exactly what approvers will see in place of your message. Edit it if needed, then send.</p>
         )}
-        <label className="note">What approvers will see
+        <CallDetails a={a} />
+        <label className="note">Your summary (approvers see it labelled as the requester's)
           <textarea rows={3} value={text} onChange={(e) => setText(e.target.value)} disabled={busy || a.summary_editable === false} />
         </label>
         <p className="muted small">

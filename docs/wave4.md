@@ -155,7 +155,8 @@ from the page itself. If a server does not advertise the extension, fall back to
   * `tool`: the key includes `tool` only. Any arguments are allowed until the grant expires.
   * Standing approvals, re-requests, scheduled grants, deadlines and reminders all apply
     unchanged.
-* **Privacy.** Approvers never see the raw arguments. The summarizer describes the intended
+* **Privacy.** Approvers never see the raw arguments, except fields the operator declares in
+  `approver_fields` (shown verbatim; docs/approvals-v2.md section 4). The summarizer describes the intended
   call from the tool name and arguments, with the same rules as for prompts, and the requester
   reviews it and releases it. The approval view shows the tool name and the scope.
 * **Pending and resume.** A pending tool gate ends the turn the same way a pending load gate

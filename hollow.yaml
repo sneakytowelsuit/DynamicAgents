@@ -91,6 +91,10 @@ mcp_servers:
     # Always enforced; skills can add more (metadata hollow-tool-requires), never remove these.
     tool_gates:
       close_stale_tickets: [bulk_close_approved]
+    # Argument fields approvers see verbatim on the request (top-level keys; everything else
+    # stays hidden). Operator-only: a skill cannot change what its approvers see.
+    approver_fields:
+      close_stale_tickets: [older_than_days]
     description: Demo ticket desk
   # The demo SEP-2640 skills server (src/hollow_demo/skills_server). The skills source above
   # reads it as the hollow-agent (identity: agent); it exposes no tools to sessions.

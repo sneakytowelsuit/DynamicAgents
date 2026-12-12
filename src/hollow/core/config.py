@@ -91,6 +91,8 @@ class McpServerConfig(BaseModel):
     description: str = ""
     # tool name (fnmatch glob, without the mcp__<server>__ prefix) -> gate names
     tool_gates: dict[str, list[str]] = Field(default_factory=dict)
+    # tool name (glob, bare) -> top-level argument names approvers see verbatim on a request
+    approver_fields: dict[str, list[str]] = Field(default_factory=dict)
 
     @field_validator("name")
     @classmethod
@@ -111,6 +113,7 @@ class McpServerConfig(BaseModel):
             dict(self.tool_identity),
             self.description,
             {k: tuple(v) for k, v in self.tool_gates.items()},
+            {k: tuple(v) for k, v in self.approver_fields.items()},
         )
 
 
@@ -147,6 +150,9 @@ class HollowConfig(BaseModel):
     # Operator gates on harness built-in tools (fnmatch glob -> gate names), e.g.
     # {"Bash": ["shell_ok"]}. MCP tools are gated per server (mcp_servers[].tool_gates).
     tool_gates: dict[str, list[str]] = Field(default_factory=dict)
+    # Same shape, for harness built-ins and gateway-local tools (globs over full names): the
+    # top-level argument names approvers see verbatim. MCP tools: mcp_servers[].approver_fields.
+    approver_fields: dict[str, list[str]] = Field(default_factory=dict)
     # Operator-set values exposed to gates as `ctx.request.trusted` (never from a request).
     trusted_attributes: dict[str, Any] = Field(default_factory=dict)
     # Parsed by hollow.identity.load_identity_config (secrets are env var NAMES, not values).

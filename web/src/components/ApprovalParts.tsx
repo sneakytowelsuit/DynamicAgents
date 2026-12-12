@@ -1,4 +1,24 @@
+import { Fragment } from 'react'
 import { fmtIn, fmtTime, type Approval, type ChainEntry } from '../api/types'
+
+/** Operator-declared argument fields, shown verbatim (distinct from the requester's summary). */
+export function CallDetails({ a }: { a: { call_details?: Record<string, unknown> | null } }) {
+  const entries = Object.entries(a.call_details ?? {})
+  if (entries.length === 0) return null
+  return (
+    <div className="call-details">
+      <strong className="small">Call details (verbatim, from the actual call)</strong>
+      <dl className="meta">
+        {entries.map(([k, v]) => (
+          <Fragment key={k}>
+            <dt><code>{k}</code></dt>
+            <dd><code>{typeof v === 'string' ? v : JSON.stringify(v)}</code></dd>
+          </Fragment>
+        ))}
+      </dl>
+    </div>
+  )
+}
 
 /** Earlier approvals this request follows (re-request chain). */
 export function Chain({ chain }: { chain?: ChainEntry[] }) {

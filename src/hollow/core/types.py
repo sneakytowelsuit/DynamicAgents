@@ -277,8 +277,8 @@ PROBLEM_GATES_FAILED = "gates-failed"  # aggregate; see Decision.problem()
 
 @dataclass(frozen=True)
 class ToolCall:
-    """The call a TOOL-stage gate is judging. `args` are visible to predicates but are never
-    shown to approvers (they see a summary, like prompts)."""
+    """The call a TOOL-stage gate is judging. `args` are visible to predicates. Approvers see
+    only the fields the operator declared (`approver_fields`) plus the requester's summary."""
 
     name: str  # full harness name: mcp__<server>__<tool>, mcp__skills__<skill>__<script>, or "Bash"
     args: Mapping[str, Any] = field(default_factory=dict)
@@ -431,6 +431,9 @@ class Approval:
     tool: str | None = None  # TOOL-stage approvals: the tool full name
     args_digest: str | None = None  # scope "call": bound to these exact args
     consumed_at: float | None = None  # scope "call": a used grant no longer counts
+    # TOOL-stage: the operator-declared argument fields (`approver_fields`) of the call that
+    # opened this request, verbatim (truncated). Approvers see this; undeclared args never.
+    call_details: Mapping[str, Any] | None = None
 
 
 @runtime_checkable
@@ -457,6 +460,7 @@ class ApprovalStore(Protocol):
         kind: ApprovalKind = "gate",
         tool: str | None = None,
         args_digest: str | None = None,
+        call_details: Mapping[str, Any] | None = None,
     ) -> Approval:
         """Idempotent while a REQUESTED approval exists for the key
         (session, skill, gate, tool, args_digest). `kind` is stored, not part of the key."""
@@ -809,6 +813,9 @@ class McpServerSpec:
     # Operator tool gates (docs/wave4.md §3): tool name (glob) -> gate names. Always enforced,
     # in addition to any a loaded skill declares via META_TOOL_REQUIRES.
     tool_gates: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Operator-declared argument fields approvers see verbatim: tool name (glob) -> top-level
+    # argument names. Everything else about the call stays hidden from approvers.
+    approver_fields: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     def identity_for(self, tool: str) -> IdentityMode:
         return self.tool_identity.get(tool, self.identity)

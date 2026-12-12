@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from fnmatch import fnmatchcase
 from typing import Any
 
@@ -26,6 +26,40 @@ def args_digest(args: Mapping[str, Any] | None) -> str:
     """sha256 of the canonical JSON args (the key a `call`-scope approval is pinned to)."""
     canon = json.dumps(args or {}, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(canon.encode()).hexdigest()
+
+
+MAX_DETAIL_VALUE_CHARS = 500
+MAX_DETAILS_CHARS = 2000
+
+
+def approver_details(args: Mapping[str, Any] | None, fields: Sequence[str]) -> dict[str, Any]:
+    """The operator-declared argument fields approvers see, extracted from the real call args.
+
+    Top-level keys only (no nested paths). Values are made JSON-safe; a value whose JSON is over
+    MAX_DETAIL_VALUE_CHARS is replaced by its truncated JSON text plus a note, and once the
+    whole mapping would pass MAX_DETAILS_CHARS the remaining fields are dropped with a marker.
+    Fields the operator did not declare are never included. A declared field the call did not
+    pass is simply absent."""
+    out: dict[str, Any] = {}
+    used = 0
+    for name in dict.fromkeys(fields):
+        if not args or name not in args:
+            continue
+        try:
+            text = json.dumps(args[name], default=str, sort_keys=True)
+            value: Any = json.loads(text)
+        except (TypeError, ValueError):
+            text = repr(args[name])
+            value = text
+        if len(text) > MAX_DETAIL_VALUE_CHARS:
+            value = f"{text[:MAX_DETAIL_VALUE_CHARS]}... (truncated, {len(text)} characters)"
+            text = value
+        used += len(name) + len(text)
+        if used > MAX_DETAILS_CHARS:
+            out["_truncated"] = "further declared fields omitted (too large)"
+            break
+        out[name] = value
+    return out
 
 
 def skill_for_tool(
@@ -52,7 +86,9 @@ def approval_events(d: Decision, call: ToolCall) -> list[dict[str, Any]]:
 
     `tool_args` are the raw arguments. They exist ONLY in this event, which lands in the
     owner-only event log (like the `user_prompt` event) so the summarizer can describe the
-    intended call; they are never stored on the approval nor shown to approvers."""
+    intended call; they are never stored on the approval. Approvers see only the operator-declared
+    `approver_fields` (`approver_details`, stored as `Approval.call_details`) and the
+    requester's summary."""
     try:
         raw = json.dumps(call.args, default=str, sort_keys=True)
     except (TypeError, ValueError):

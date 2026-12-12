@@ -24,6 +24,7 @@ from hollow.core.problems import (
     gate_problem,
     validate_suggestions,
 )
+from hollow.core.toolgate import approver_details
 from hollow.core.types import (
     Approval,
     ApprovalScope,
@@ -152,6 +153,7 @@ class GateEngine:
         # Operator tool gates (docs/wave4.md section 3): `tool_gates` globs over harness
         # built-ins ("Bash"); each MCP server's own `tool_gates` globs over its bare tool names.
         self.tool_gates = {k: tuple(v) for k, v in (tool_gates or {}).items()}
+        self.approver_fields: dict[str, tuple[str, ...]] = {}
         self.servers = {s.name: s for s in servers}
 
     async def preconditions(self, ctx: RequestContext, names: Sequence[str]) -> Decision:
@@ -171,11 +173,33 @@ class GateEngine:
     # -- TOOL stage (docs/wave4.md section 3) ---------------------------------------------
 
     def configure_tools(
-        self, tool_gates: Mapping[str, Sequence[str]], servers: Sequence[McpServerSpec]
+        self,
+        tool_gates: Mapping[str, Sequence[str]],
+        servers: Sequence[McpServerSpec],
+        approver_fields: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
-        """Set the operator tool gates after construction (the host does this from its config)."""
+        """Set the operator tool gates after construction (the host does this from its config).
+        `approver_fields` (globs over full names of built-ins and gateway-local tools) is the
+        counterpart of each server's own `approver_fields`."""
         self.tool_gates = {k: tuple(v) for k, v in tool_gates.items()}
+        self.approver_fields = {k: tuple(v) for k, v in (approver_fields or {}).items()}
         self.servers = {s.name: s for s in servers}
+
+    def approver_fields_for(self, call: ToolCall) -> tuple[str, ...]:
+        """Argument fields the operator lets approvers see for this call (union of matches)."""
+        names: list[str] = []
+        spec = self.servers.get(call.server) if call.server else None
+        if spec is not None:
+            prefix = f"mcp__{spec.name}__"
+            bare = call.name[len(prefix) :] if call.name.startswith(prefix) else call.name
+            for pat, fields in spec.approver_fields.items():
+                if fnmatchcase(bare, pat):
+                    names.extend(fields)
+        else:
+            for pat, fields in self.approver_fields.items():
+                if fnmatchcase(call.name, pat):
+                    names.extend(fields)
+        return tuple(dict.fromkeys(names))
 
     def gates_for_tool(self, call: ToolCall, skill: SkillManifest | None) -> tuple[str, ...]:
         """Operator gates UNION the skill's `hollow-tool-requires` for this call. A skill can
@@ -430,8 +454,14 @@ class GateEngine:
             standing = await self.standing.find_active(
                 requester=req.principal.subject, gate=spec.name, skill=skill, now=now
             )
+        call_details: dict[str, Any] | None = None
+        if gctx.tool is not None:
+            fields = self.approver_fields_for(gctx.tool)
+            if fields:  # the args of the call that triggered this request, declared fields only
+                call_details = approver_details(gctx.tool.args, fields)
         created = await store.request(
             **key,
+            call_details=call_details,
             reason=reason,
             requested_by=req.principal.subject,
             approvers=spec.approvers or self.default_approvers,

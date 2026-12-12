@@ -90,6 +90,8 @@ pre.wrap { white-space: pre-wrap; }
 .problem .chips .chip { display: inline-block; margin: 0 0.35em 0 0.25em; padding: 0 0.5em; border: 1px solid currentColor; border-radius: 999px; opacity: 0.85; }
 
 .summary { font-weight: 500; margin: .35rem 0; }
+.call-details { border-left: 3px solid currentColor; padding-left: .6rem; margin: .4rem 0; }
+.requester-summary { opacity: .9; margin: .35rem 0; }
 .badges { margin-left: .35rem; }
 .badge.sched { background: var(--infobg); color: var(--info); margin-left: .35rem; }
 .badge.snoozed { background: var(--warnbg); color: var(--warn); margin-left: .35rem; }

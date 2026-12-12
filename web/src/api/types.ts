@@ -54,7 +54,7 @@ export interface SessionDetail extends SessionSummary {
 export interface PolicyInput {
   allow_skills?: string[]
   deny_skills?: string[]
-  attributes?: Record<string, unknown>
+  client_hints?: Record<string, unknown>
 }
 
 export type ApprovalState = 'requested' | 'granted' | 'rejected' | 'expired'
@@ -93,6 +93,8 @@ export interface Approval {
   /** per-tool gating: the tool the approval is for, and what a grant covers (never the args) */
   tool?: string | null
   scope?: 'call' | 'tool' | null
+  /** operator-declared argument fields of the triggering call, verbatim (nothing else) */
+  call_details?: Record<string, unknown> | null
   requested_by: string
   requested_by_name?: string | null
   approvers?: ApproverPolicy
@@ -100,7 +102,7 @@ export interface Approval {
   decided_by?: string | null
   decided_by_name?: string | null
   note?: string | null
-  // approvals v2: approvers never see the prompt, only this summary
+  // approvals v2: approvers never see the prompt; the summary is written by a model or the requester
   summary?: string | null
   summary_source?: 'model' | 'requester' | 'template' | null
   shared?: boolean

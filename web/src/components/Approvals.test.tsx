@@ -110,6 +110,17 @@ describe('per-tool approvals', () => {
     expect(out).toContain('mcp__tickets__close_stale_tickets')
     expect(out).toContain('this exact call, once')
   })
+  it('approver sees declared call details verbatim, apart from the requester summary', () => {
+    const out = html(<ApprovalRow a={{ ...t, call_details: { older_than_days: 90, project: 'ALPHA' } }} api={api} onDone={() => {}} />)
+    expect(out).toContain('Call details')
+    expect(out).toContain('older_than_days')
+    expect(out).toContain('90')
+    expect(out).toContain('ALPHA')
+    expect(out).toContain('summary (')
+  })
+  it('no call details block when none are declared', () => {
+    expect(html(<ApprovalRow a={t} api={api} onDone={() => {}} />)).not.toContain('Call details')
+  })
   it('load-gate approvals show no tool line', () => {
     expect(html(<ApprovalRow a={base} api={api} onDone={() => {}} />)).not.toContain('tool-scope')
   })

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ApiError, fmtTime, type Api, type Approval, type ReminderWarning } from '../api/types'
-import { Chain, Deadline, StateBadges, ToolScope } from './ApprovalParts'
+import { CallDetails, Chain, Deadline, StateBadges, ToolScope } from './ApprovalParts'
 import { RequesterCard } from './RequesterCard'
 import { toastError, useToast } from './Toasts'
 import { DURATIONS, HOUR, fromLocalInput, toLocalInput } from './time'
@@ -76,7 +76,13 @@ export function ApprovalRow({ a, api, onDone }: { a: Approval; api: Api; onDone:
         <code>{a.skill ?? '(no skill)'}</code> · gate <code>{a.gate}</code> <StateBadges a={a} />
       </div>
       <ToolScope a={a} />
-      {a.summary && <p className="summary">{a.summary}</p>}
+      <CallDetails a={a} />
+      {a.summary && (
+        <div className="requester-summary">
+          <span className="muted small">Requester's summary ({a.summary_source === 'requester' ? 'written by the requester' : a.summary_source === 'model' ? 'written by a model' : 'standard text'}; not verified)</span>
+          <p className="summary">{a.summary}</p>
+        </div>
+      )}
       <p className="muted small">Reason: {a.reason}</p>
       <dl className="meta">
         <dt>Requester</dt><dd>{a.requested_by_name ?? a.requested_by}</dd>

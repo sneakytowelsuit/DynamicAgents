@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import Literal
+from typing import Any, Literal
 
 from hollow.core.types import Approval, ApprovalKind, ApprovalState, ApproverPolicy
 
@@ -43,6 +43,7 @@ class InMemoryApprovalStore:
         kind: ApprovalKind = "gate",
         tool: str | None = None,
         args_digest: str | None = None,
+        call_details: Mapping[str, Any] | None = None,
     ) -> Approval:
         async with self._lock:
             existing = self._find(session_id, skill, gate, tool, args_digest)
@@ -68,6 +69,7 @@ class InMemoryApprovalStore:
                 kind=kind,
                 tool=tool,
                 args_digest=args_digest,
+                call_details=dict(call_details) if call_details is not None else None,
             )
             self._approvals[approval.id] = approval
             self._events[approval.id] = asyncio.Event()

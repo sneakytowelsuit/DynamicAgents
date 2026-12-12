@@ -73,3 +73,13 @@ async def test_skill_update_kind_roundtrips(stores: Stores) -> None:
                   kind="skill_update", skill_digest="abc")  # fmt: skip
     got = await stores.approvals.get(a.id)
     assert got.kind == "skill_update" and got.skill_digest == "abc"
+
+
+async def test_call_details_roundtrip(stores: Stores) -> None:
+    details = {"older_than_days": 90, "projects": ["A", "B"], "dry_run": False}
+    a = await req(stores, tool="mcp__tickets__close", args_digest="d9", call_details=details)
+    assert a.call_details == details
+    got = await stores.approvals.get(a.id)
+    assert got is not None and got.call_details == details
+    plain = await req(stores, gate="other")
+    assert plain.call_details is None

@@ -182,3 +182,54 @@ def test_tool_scope_continuation_text():
     )  # fmt: skip
     t = tool_continuation(a, "Dave")
     assert "Bash" in t and "Retry that tool call" in t and "exactly" not in t
+
+
+# ------------------------------------------------ operator-declared call details
+
+
+async def test_declared_fields_visible_verbatim_undeclared_and_prompt_hidden(env):
+    env[1].approver_fields = {TOOL: ("older_than_days", "project", "absent")}
+    args = {"older_than_days": 90, "project": "ALPHA", "owner": MARKER}
+    a = await raise_approval(env, args)
+    assert a.call_details == {"older_than_days": 90, "project": "ALPHA"}
+    cp = plane(env, Recorder())
+    await cp.ensure_summaries()
+    (theirs,) = await cp.inbox(DAVE)
+    assert theirs["call_details"] == {"older_than_days": 90, "project": "ALPHA"}
+    seen = json.dumps(theirs)
+    assert MARKER not in seen and "please clean up" not in seen and "tool_args" not in seen
+
+
+async def test_requester_editing_summary_does_not_change_details(env):
+    env[1].approver_fields = {TOOL: ("older_than_days",)}
+    a = await raise_approval(env, {"older_than_days": 90})
+    cp = plane(env, Recorder())
+    await cp.ensure_summaries()
+    v = await cp.update_summary(ALICE, a.id, "Only closes 1 ticket, honest", share=True)
+    assert v["summary"] == "Only closes 1 ticket, honest" and v["summary_source"] == "requester"
+    assert v["call_details"] == {"older_than_days": 90}
+    assert (await env[0].approvals.get(a.id)).call_details == {"older_than_days": 90}
+
+
+async def test_no_declared_fields_means_no_details(env):
+    a = await raise_approval(env, {"older_than_days": 90})
+    assert a.call_details is None
+    (v,) = await plane(env, Recorder()).inbox(DAVE)
+    assert v["call_details"] is None
+
+
+async def test_huge_values_are_truncated(env):
+    env[1].approver_fields = {TOOL: ("body",)}
+    a = await raise_approval(env, {"body": "x" * 5000})
+    assert len(a.call_details["body"]) < 700 and "truncated" in a.call_details["body"]
+
+
+async def test_rerequest_keeps_details(env):
+    env[1].approver_fields = {TOOL: ("older_than_days",)}
+    a = await raise_approval(env, {"older_than_days": 7})
+    cp = plane(env, Recorder())
+    await cp.ensure_summaries()
+    await env[0].approvals.decide(a.id, granted=False, decided_by="dave", note="no")
+    cp.cfg = ApprovalsConfig(summary_review="optional", rerequest_cooldown_s=0)
+    v = await cp.rerequest(ALICE, a.id, "again")
+    assert v["call_details"] == {"older_than_days": 7}

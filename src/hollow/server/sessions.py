@@ -121,9 +121,11 @@ def approval_json(a: Approval) -> dict[str, Any]:
         "skill": a.skill,
         "gate": a.gate,
         "kind": a.kind,
-        # TOOL-stage approvals: which tool and what a grant covers. Never the arguments (an
-        # approver sees only the released summary); the args digest is not exposed either.
+        # TOOL-stage approvals: which tool and what a grant covers. `call_details` are the
+        # operator-declared argument fields, verbatim; no other argument and not the args
+        # digest is exposed.
         "tool": a.tool,
+        "call_details": dict(a.call_details) if a.call_details else None,
         "scope": (("call" if a.args_digest else "tool") if a.tool else None),
         "reason": a.reason,
         "requested_by": a.requested_by,
@@ -745,6 +747,7 @@ class ControlPlane:
             kind=a.kind,
             tool=a.tool,
             args_digest=a.args_digest,
+            call_details=a.call_details,
         )
         await self.stores.notifications.resolve(approval_id=a.id, at=now)  # superseded
         await self._summarize(created)

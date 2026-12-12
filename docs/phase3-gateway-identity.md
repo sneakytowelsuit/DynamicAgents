@@ -85,7 +85,7 @@ harmless tool (`whoami`) and a dangerous one (`close_stale_tickets`).
   in the owner-only event log (like `user_prompt`) and are handed to the summarizer, which
   describes the call under the same no-quote/no-PII rules (output is also rejected if it quotes
   the args). Approver and requester views show `tool` and `scope` (`call` = "this exact call,
-  once", `tool` = "this tool for the session"), never the arguments or the digest.
+  once", `tool` = "this tool for the session"), never the digest and never arguments, except operator-declared `approver_fields` (`call_details`, docs/approvals-v2.md section 4).
 * **Problem members** (RFC 9457 extensions on tool-stage gate problems): `tool` (full tool name)
   and, when approval is required, `scope` (`call` | `tool`). `stage` is `"tool"`.
 * **Audit.** Every TOOL-stage outcome writes an `AuditRecord`: allowed (with the consumed grant in

@@ -244,6 +244,7 @@ def _approval(r: asyncpg.Record) -> Approval:
         tool=r["tool"],
         args_digest=r["args_digest"],
         consumed_at=r["consumed_at"],
+        call_details=r["call_details"],
     )
 
 
@@ -299,6 +300,7 @@ class PostgresApprovalStore:
         kind: ApprovalKind = "gate",
         tool: str | None = None,
         args_digest: str | None = None,
+        call_details: Mapping[str, Any] | None = None,
     ) -> Approval:
         # The partial unique index approvals_one_open_idx enforces "one open request per
         # (session, skill, gate, tool, args)"; ON CONFLICT DO NOTHING + re-select makes this
@@ -308,13 +310,14 @@ class PostgresApprovalStore:
                 "INSERT INTO approvals (id, session_id, skill, gate, reason, requested_by,"
                 " approvers, skill_digest, created_at, expires_at, decision_deadline,"
                 " supersedes, justification, summary, summary_source, shared, kind, tool,"
-                " args_digest)"
-                " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)"
+                " args_digest, call_details)"
+                " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)"
                 " ON CONFLICT DO NOTHING",
                 uuid.uuid4().hex, session_id, skill, gate, reason, requested_by,
                 approvers_to_json(approvers or ApproverPolicy()), skill_digest, time.time(),
                 expires_at, decision_deadline, supersedes, justification, summary,
                 summary_source, shared, kind, tool, args_digest,
+                dict(call_details) if call_details is not None else None,
             )  # fmt: skip
             row = await self._pool.fetchrow(
                 "SELECT * FROM approvals WHERE session_id = $1 AND skill IS NOT DISTINCT FROM $2"

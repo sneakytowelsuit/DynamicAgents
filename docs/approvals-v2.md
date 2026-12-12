@@ -69,7 +69,7 @@ These are the decisions the user made on 2026-12-10. This file is the build spec
 * **API:** `POST/GET /api/standing-approvals`, and `DELETE /api/standing-approvals/{id}` to
   revoke. Only the creator or an admin may revoke.
 
-## 4. Privacy: approvers never see the raw prompt
+## 4. Privacy: approvers never see the raw prompt or undeclared arguments
 
 * The control plane **stops exposing** `prompt_excerpt`, and the triggering prompt is not
   stored for approvers. The prompt stays in the session's event log, which only the owner can
@@ -88,3 +88,30 @@ These are the decisions the user made on 2026-12-10. This file is the build spec
   * With `optional`, it is shared at once and stays editable until it is decided.
 * **What approvers see:** summary, requester name, skill, gate, reason, the requester's
   justification, the deadline, and any chain of re-requests. They never see the prompt.
+* **Call details (operator-declared fields).** A summary is written by a model or the
+  requester, so on its own it is not evidence of what a tool call will do. For TOOL-stage
+  approvals the operator therefore declares, per gated tool, which argument fields approvers
+  see **verbatim**:
+
+  ```yaml
+  mcp_servers:
+    - name: tickets
+      approver_fields:                        # bare tool name (glob) -> top-level arg names
+        close_stale_tickets: [older_than_days, project]
+  approver_fields:                            # built-ins / gateway-local tools: full names
+    Bash: [command]
+  ```
+
+  At request time hollow extracts those fields from the actual call arguments (for `call`
+  scope these are the arguments the grant's digest binds; for `tool` scope, the arguments of
+  the call that opened the request), stores them on the approval (`call_details`, migration
+  0009) and shows them in the approver inbox and the web card under "Call details", separate
+  from the "Requester's summary". Rules: operator config only (a skill cannot declare or
+  change what its approvers see); top-level keys only, no nested paths; values are shown as
+  JSON, a value over 500 characters is truncated with a note and the whole block is capped at
+  about 2000 characters; a declared field the call did not pass is absent; fields from
+  several matching globs are merged. The requester editing the summary never changes them, and
+  a re-request carries them over. With no `approver_fields`, approvers see only the summary,
+  as before. Undeclared arguments and the prompt stay hidden from approvers; the raw args
+  still exist only in the owner-only event log. Declare only fields that are safe for
+  approvers to read: they are shown verbatim, including to the requester's own view.
