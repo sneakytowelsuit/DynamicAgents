@@ -257,7 +257,12 @@ class CompiledPolicy:
         )
         dw = _dw()
         self._schema = lru_cache(maxsize=32)(self._schema_for)
-        report = dw.validate(source, self._schema(self.base_actions), self.events)
+        try:
+            report = dw.validate(source, self._schema(self.base_actions), self.events)
+        except dw.DogwoodError as e:  # a syntax error raises instead of reporting
+            raise ValueError(
+                f"dogwood policy for gate {name!r} is invalid: {e.diagnostic['message']}"
+            ) from None
         if not report["passed"]:
             msgs = "; ".join(e["message"] for e in report["errors"][:5])
             raise ValueError(f"dogwood policy for gate {name!r} is invalid: {msgs}")

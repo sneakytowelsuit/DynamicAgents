@@ -93,7 +93,9 @@ async def _record_grant(
     from hollow.core.config import HistoryConfig
     from hollow.policy.history import HistoryRecorder
 
-    rec = HistoryRecorder(stores.history, HistoryConfig(), harness="hollow")
+    rec = HistoryRecorder(
+        stores.history, HistoryConfig(), harness="hollow", clock=lambda: time.time()
+    )
     await rec.record_approval(approval, decided_by_roles=principal.roles, hierarchy=hierarchy)
 
 
