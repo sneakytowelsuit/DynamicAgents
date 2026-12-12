@@ -211,6 +211,9 @@ class GateResult:
     # words the suggestion itself; the suggested skill still goes through its own load gates.
     # Ignored for PENDING and halting denials.
     suggest: tuple[str, ...] = ()
+    # DENY only: may an approval open for this denial? False = a plain refusal even when the gate
+    # runs in ASK mode (e.g. a policy server said the denial cannot be requested).
+    approvable: bool = True
 
     @classmethod
     def allow(cls) -> GateResult:
@@ -224,6 +227,7 @@ class GateResult:
         problem_type: str | None = None,
         extensions: Mapping[str, Any] | None = None,
         suggest: Sequence[str] = (),
+        approvable: bool = True,
     ) -> GateResult:
         return cls(
             Verdict.DENY,
@@ -232,6 +236,7 @@ class GateResult:
             problem_type,
             dict(extensions or {}),
             (suggest,) if isinstance(suggest, str) else tuple(suggest),
+            approvable,
         )
 
     @classmethod
@@ -292,6 +297,10 @@ class GateContext:
     request: RequestContext
     skill: SkillManifest | None  # None for global preconditions
     tool: ToolCall | None = None  # set only at Stage.TOOL
+    # Set by the engine only for a GateSpec with `reevaluate=True`: the granted, unused,
+    # unexpired approval for this very request. The predicate presents it to its policy server,
+    # which decides afresh (the approval is an input, not a bypass).
+    approval: Approval | None = None
 
 
 #: A gate predicate. Returning a bare bool is allowed: False maps to DENY with the gate's
@@ -310,6 +319,9 @@ class GateSpec:
     # TOOL stage, ASK mode: what a grant covers. "call" = these exact args, used once;
     # "tool" = any args to this tool for the rest of the session (until the grant expires).
     scope: ApprovalScope = "call"
+    # ASK mode: a grant does not itself allow. The engine hands the grant to the predicate
+    # (`GateContext.approval`) and the predicate's fresh verdict stands (AuthZEN ARAP style).
+    reevaluate: bool = False
 
 
 @dataclass(frozen=True)
@@ -816,6 +828,8 @@ class McpServerSpec:
     # Operator-declared argument fields approvers see verbatim: tool name (glob) -> top-level
     # argument names. Everything else about the call stays hidden from approvers.
     approver_fields: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Operator AuthZEN mappings (hollow.policy): tool name (glob) -> the validated config entry.
+    authzen_mappings: Mapping[str, Any] = field(default_factory=dict)
 
     def identity_for(self, tool: str) -> IdentityMode:
         return self.tool_identity.get(tool, self.identity)

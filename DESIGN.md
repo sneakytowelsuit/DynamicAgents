@@ -334,6 +334,12 @@ skill_gates:                      # key: skill name or fnmatch glob (all matchin
 * **Fingerprint.** The overlay is operator config; sources never see it, so changing it does not
   alter a remote skill's capability fingerprint or trigger a skill-update review.
 
+### Policy gates (AuthZEN)
+
+`authzen_gates` in hollow.yaml declare gates that ask an OpenID AuthZEN PDP (COAZ-MCP request
+mapping, ARAP approvals). They are ordinary gate names. The grant of an approval never satisfies
+them: the PDP is asked again with the approval as input. See docs/policy-authzen.md.
+
 ### Skill scripts run sandboxed
 
 Skill scripts run under `script_sandbox: auto | bwrap | none` (hollow.yaml; bubblewrap, no

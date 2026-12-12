@@ -36,9 +36,11 @@ processes:
       - "HOLLOW_OIDC_ISSUER=http://localhost:8180/realms/hollow"
       - "HOLLOW_OIDC_AUDIENCE=hollow-api"
       - "HOLLOW_RUNTIME_SELF_URL=http://127.0.0.1:8000"   # harness -> in-process MCP gateway
+      - "HOLLOW_PDP_APPROVAL_KEY=dev-only-pdp-approval-key"   # hollow.yaml policy.pdps (DEMO ONLY)
     depends_on:
       keycloak: { condition: process_healthy }
       postgres: { condition: process_healthy }
+      pdp: { condition: process_healthy }
     readiness_probe:
       http_get: { host: localhost, port: 8000, path: /healthz }
       initial_delay_seconds: 2
@@ -81,6 +83,21 @@ processes:
     readiness_probe:
       http_get: { host: localhost, port: 8301, path: /healthz }
       initial_delay_seconds: 2
+      period_seconds: 3
+    availability: { restart: on_failure, backoff_seconds: 3, max_restarts: 3 }
+
+  pdp:
+    # Demo AuthZEN policy decision point backed by Cedar (src/hollow_demo/pdp), port 8302.
+    # Policies: demo/policies/*.cedar, re-read on every request (docs/policy-authzen.md).
+    command: hollow-pdp
+    log_location: .state/logs/pdp.log
+    environment:
+      - "PDP_PORT=8302"
+      - "PDP_POLICIES=demo/policies"
+      - "PDP_APPROVAL_KEY=dev-only-pdp-approval-key"   # shared with the api (DEMO ONLY)
+    readiness_probe:
+      http_get: { host: localhost, port: 8302, path: /healthz }
+      initial_delay_seconds: 1
       period_seconds: 3
     availability: { restart: on_failure, backoff_seconds: 3, max_restarts: 3 }
 

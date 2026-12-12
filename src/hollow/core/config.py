@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from hollow.core.types import (
     ApproverPolicy,
@@ -21,6 +21,7 @@ from hollow.core.types import (
     TrustMode,
 )
 from hollow.orchestration.config import OrchestratorConfig
+from hollow.policy.mapping import MappingError, validate_mapping
 
 
 class ApproverConfig(BaseModel):
@@ -79,6 +80,72 @@ class ProblemsConfig(BaseModel):
 RESERVED_MCP_SERVER = "skills"
 
 
+class PdpConfig(BaseModel):
+    """One AuthZEN policy decision point (docs/policy-authzen.md). `url` is the PDP identifier
+    (a base URL); the evaluation endpoints are `<url>/access/v1/evaluation[s]` unless
+    `discovery` reads them from `<url>/.well-known/authzen-configuration`."""
+
+    model_config = ConfigDict(extra="forbid")
+    url: str
+    timeout_s: float = Field(default=2.0, gt=0)
+    discovery: bool = False
+    # Env var NAME holding the bearer token hollow presents to the PDP (never the token itself).
+    bearer_env: str | None = None
+    # Env var NAME holding a secret shared with the PDP. Set: approvals presented for
+    # re-evaluation carry a signed `state` bound to the exact request (hollow.policy.approval).
+    approval_key_env: str | None = None
+
+    @field_validator("url")
+    @classmethod
+    def _http_url(cls, v: str) -> str:
+        if not re.match(r"^https?://[^/\s]+", v):
+            raise ValueError("pdp url must be an http(s) URL")
+        return v
+
+
+class PolicyConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pdps: dict[str, PdpConfig] = Field(default_factory=dict)
+
+
+class AuthzenGateConfig(BaseModel):
+    """A named gate that asks a PDP. Usable anywhere a Python gate name is (hollow-requires,
+    hollow-tool-requires, tool_gates, skill_gates, preconditions)."""
+
+    model_config = ConfigDict(extra="forbid")
+    pdp: str  # a `policy.pdps` key
+    on_deny: OnDeny = OnDeny.DENY  # ask: an approvable (ARAP) denial opens a hollow approval
+    approvers: ApproverConfig | None = None  # ask mode; None -> rbac.default_approvers
+    scope: Literal["call", "tool"] = "call"  # TOOL stage, ask mode
+    message: str | None = None
+    description: str | None = None
+    # A denial is approvable when the PDP says so (ARAP `context.access_request`). Only for a
+    # PDP that says nothing does this decide: true = such denials may be requested (ask mode).
+    requestable_by_default: bool = False
+    # Keys of `trusted_attributes` (operator-set, never client input) sent as subject properties.
+    subject_attributes: list[str] = Field(default_factory=list)
+    # Send the caller's UNTRUSTED client_hints, labelled `context.client_hints`. Off by default.
+    client_hints: bool = False
+
+
+class AuthzenMappingConfig(BaseModel):
+    """COAZ `x-authzen-mapping` for one tool (operator-authored; see hollow.policy.mapping)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    mapping: dict[str, Any] = Field(alias="x-authzen-mapping")
+    # Approvers see the top-level arguments the mapping reads, in addition to `approver_fields`.
+    approvers_see_mapped_args: bool = False
+
+    @field_validator("mapping")
+    @classmethod
+    def _valid(cls, v: dict[str, Any]) -> dict[str, Any]:
+        try:
+            validate_mapping(v)
+        except MappingError as e:
+            raise ValueError(str(e)) from None
+        return v
+
+
 class McpServerConfig(BaseModel):
     """One downstream MCP server exposed through the hollow gateway (docs/phase3-*.md)."""
 
@@ -94,6 +161,8 @@ class McpServerConfig(BaseModel):
     tool_gates: dict[str, list[str]] = Field(default_factory=dict)
     # tool name (glob, bare) -> top-level argument names approvers see verbatim on a request
     approver_fields: dict[str, list[str]] = Field(default_factory=dict)
+    # tool name (glob, bare) -> COAZ x-authzen-mapping for authzen gates on this server's tools
+    authzen_mappings: dict[str, AuthzenMappingConfig] = Field(default_factory=dict)
 
     @field_validator("name")
     @classmethod
@@ -115,6 +184,7 @@ class McpServerConfig(BaseModel):
             self.description,
             {k: tuple(v) for k, v in self.tool_gates.items()},
             {k: tuple(v) for k, v in self.approver_fields.items()},
+            dict(self.authzen_mappings),
         )
 
 
@@ -170,6 +240,12 @@ class HollowConfig(BaseModel):
     # Same shape, for harness built-ins and gateway-local tools (globs over full names): the
     # top-level argument names approvers see verbatim. MCP tools: mcp_servers[].approver_fields.
     approver_fields: dict[str, list[str]] = Field(default_factory=dict)
+    # Standards-based policy gates (docs/policy-authzen.md): PDPs, the gates that ask them, and
+    # per-tool COAZ mappings for built-in/gateway-local tools (globs over full names; MCP tools
+    # use mcp_servers[].authzen_mappings).
+    policy: PolicyConfig = Field(default_factory=PolicyConfig)
+    authzen_gates: dict[str, AuthzenGateConfig] = Field(default_factory=dict)
+    authzen_mappings: dict[str, AuthzenMappingConfig] = Field(default_factory=dict)
     # Operator-set values exposed to gates as `ctx.request.trusted` (never from a request).
     trusted_attributes: dict[str, Any] = Field(default_factory=dict)
     # Skill-script isolation (docs/identity.md): auto = bubblewrap when usable, else none with a
@@ -180,6 +256,16 @@ class HollowConfig(BaseModel):
     identity: dict[str, Any] | None = None
     # outbox (default) | temporal; env HOLLOW_ORCHESTRATOR / HOLLOW_TEMPORAL_* override it.
     orchestrator: OrchestratorConfig = Field(default_factory=OrchestratorConfig)
+
+    @model_validator(mode="after")
+    def _authzen_refs(self) -> HollowConfig:
+        for name, g in self.authzen_gates.items():
+            if g.pdp not in self.policy.pdps:
+                known = ", ".join(sorted(self.policy.pdps)) or "none declared"
+                raise ValueError(
+                    f"authzen_gates[{name!r}] names unknown pdp {g.pdp!r} (policy.pdps: {known})"
+                )
+        return self
 
 
 def default_config() -> HollowConfig:
@@ -209,6 +295,7 @@ def apply_env_overrides(
     services are reached by name, not localhost):
 
     * HOLLOW_MCP_<NAME>_URL          -> mcp_servers[name].url   (e.g. HOLLOW_MCP_TICKETS_URL)
+    * HOLLOW_PDP_<NAME>_URL          -> policy.pdps[name].url   (e.g. HOLLOW_PDP_CEDAR_DEMO_URL)
     * HOLLOW_IDENTITY_ISSUER         -> identity.issuer
     * HOLLOW_IDENTITY_TOKEN_ENDPOINT -> identity.token_endpoint (internal URL; issuer unchanged)
     """
@@ -223,6 +310,13 @@ def apply_env_overrides(
         servers.append(srv)
     if servers:
         out["mcp_servers"] = servers
+    pdps = dict((out.get("policy") or {}).get("pdps") or {})
+    for name, pdp in pdps.items():
+        url = env.get(f"HOLLOW_PDP_{_env_key(str(name))}_URL")
+        if url:
+            pdps[name] = {**pdp, "url": url}
+    if pdps:
+        out["policy"] = {**out["policy"], "pdps": pdps}
     ident = dict(out.get("identity") or {})
     for key, var in (("issuer", "HOLLOW_IDENTITY_ISSUER"),
                      ("token_endpoint", "HOLLOW_IDENTITY_TOKEN_ENDPOINT")):  # fmt: skip
@@ -234,6 +328,12 @@ def apply_env_overrides(
 
 
 def import_gate_modules(config: HollowConfig) -> None:
-    """Import each `gate_modules` entry so its `@gate` decorators register."""
+    """Import each `gate_modules` entry so its `@gate` decorators register, then register the
+    config-declared `authzen_gates` in the default registry."""
     for mod in config.gate_modules:
         importlib.import_module(mod)
+    if config.authzen_gates:
+        from hollow.core.gates import default_registry
+        from hollow.policy.gate import register_authzen_gates
+
+        register_authzen_gates(default_registry, config)
