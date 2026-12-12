@@ -147,6 +147,8 @@ class HollowConfig(BaseModel):
     # Operator gates on harness built-in tools (fnmatch glob -> gate names), e.g.
     # {"Bash": ["shell_ok"]}. MCP tools are gated per server (mcp_servers[].tool_gates).
     tool_gates: dict[str, list[str]] = Field(default_factory=dict)
+    # Operator-set values exposed to gates as `ctx.request.trusted` (never from a request).
+    trusted_attributes: dict[str, Any] = Field(default_factory=dict)
     # Parsed by hollow.identity.load_identity_config (secrets are env var NAMES, not values).
     identity: dict[str, Any] | None = None
     # outbox (default) | temporal; env HOLLOW_ORCHESTRATOR / HOLLOW_TEMPORAL_* override it.

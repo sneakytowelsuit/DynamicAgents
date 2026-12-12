@@ -47,7 +47,7 @@ async def test_session_roundtrip_and_idempotent_create(stores: Stores) -> None:
     owner = Principal(subject="alice", name="Alice", roles=frozenset({"user", "dba"}))
     rec = SessionRecord(
         id="s1", owner=owner, title="t", created_at=1.5,
-        policy=Policy(deny_skills=("x",), attributes={"k": 1}),
+        policy=Policy(deny_skills=("x",), client_hints={"k": 1}),
     )  # fmt: skip
     assert await stores.sessions.create(rec) == rec
     again = await stores.sessions.create(
@@ -56,7 +56,9 @@ async def test_session_roundtrip_and_idempotent_create(stores: Stores) -> None:
     assert again.title == "t"  # first write wins
     got = await stores.sessions.get("s1")
     assert (
-        got is not None and got.owner.roles == {"user", "dba"} and got.policy.attributes == {"k": 1}
+        got is not None
+        and got.owner.roles == {"user", "dba"}
+        and got.policy.client_hints == {"k": 1}
     )
     assert await stores.sessions.get("nope") is None
     await stores.sessions.create(

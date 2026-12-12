@@ -67,6 +67,9 @@ class CreateSession(BaseModel):
 class PolicyBody(BaseModel):
     allow_skills: list[str] | None = None
     deny_skills: list[str] | None = None
+    #: Untrusted hints. Never grant anything (gates must not allow on them; DESIGN.md).
+    client_hints: dict[str, Any] = Field(default_factory=dict)
+    #: Deprecated name for `client_hints`, accepted for older clients.
     attributes: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -368,7 +371,7 @@ def create_app(
         policy = Policy(
             allow_skills=tuple(pol.allow_skills) if pol and pol.allow_skills else ("*",),
             deny_skills=tuple(pol.deny_skills or ()) if pol else (),
-            attributes=dict(pol.attributes) if pol else {},
+            client_hints={**pol.attributes, **pol.client_hints} if pol else {},
         )
         try:
             rid = await get_cp().start_turn(rec, p, body.prompt, policy, bearer_token(request))

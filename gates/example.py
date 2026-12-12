@@ -17,8 +17,9 @@ from hollow.core.types import ApproverPolicy, GateContext, GateResult
 
 @gate("network_available", message="No network connectivity.")
 def network_available(ctx: GateContext) -> GateResult:
-    """Cheap TCP connect to a public resolver; `policy.attributes['offline']` forces failure."""
-    if ctx.request.policy.attributes.get("offline"):
+    """Cheap TCP connect to a public resolver; the client hint `offline` forces
+    failure (restrictive only: a hint may deny, never grant)."""
+    if ctx.request.policy.client_hints.get("offline"):
         return GateResult.deny(
             "Network is disabled for this request (policy attribute offline).",
             problem_type="network-unavailable",  # resolved against problems.base_uri
@@ -47,7 +48,8 @@ gate("manager_or_above", message="Needs a manager or above.")(require_level("man
     approvers=ApproverPolicy(roles=frozenset({"release-manager"}), min_level="director"),
 )
 def release_approved(ctx: GateContext) -> GateResult:
-    """Release work needs a human sign-off unless the caller pre-approved it by attribute/env."""
-    if ctx.request.policy.attributes.get("release_approved") or os.environ.get("HOLLOW_RELEASE_OK"):
+    """Release work needs a human sign-off unless the operator pre-approved it (trusted
+    context or HOLLOW_RELEASE_OK in the server environment). Client hints are never consulted."""
+    if ctx.request.trusted.get("release_approved") or os.environ.get("HOLLOW_RELEASE_OK"):
         return GateResult.allow()
     return GateResult.deny("Release work needs sign-off from a release manager.")

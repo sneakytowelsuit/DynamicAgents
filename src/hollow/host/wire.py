@@ -31,7 +31,7 @@ def request_to_json(r: InvokeRequest) -> dict[str, Any]:
         else {
             "allow_skills": list(pol.allow_skills),
             "deny_skills": list(pol.deny_skills),
-            "attributes": dict(pol.attributes),
+            "client_hints": dict(pol.client_hints),
         },
         "approval_id": r.approval_id,
         "user_token": r.user_token,
@@ -64,7 +64,7 @@ def request_from_json(d: dict[str, Any], *, session_id: str | None = None) -> In
             else Policy(
                 allow_skills=tuple(pol.get("allow_skills") or ("*",)),
                 deny_skills=tuple(pol.get("deny_skills") or ()),
-                attributes=dict(pol.get("attributes") or {}),
+                client_hints=dict(pol.get("client_hints") or pol.get("attributes") or {}),
             ),
             approval_id=d.get("approval_id"),
             user_token=d.get("user_token"),

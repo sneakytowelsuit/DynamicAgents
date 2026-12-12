@@ -137,7 +137,7 @@ Ports: Keycloak `8180`, API `8000`, web `5173` (Vite proxies `/api` to the API),
 | `POST /api/sessions` | `{title?}` → `{id, title, owner, created_at}` |
 | `GET /api/sessions` | → the caller's own sessions |
 | `GET /api/sessions/{id}` | → session plus `events[]` history (owner only) |
-| `POST /api/sessions/{id}/messages` | `{prompt, policy?: {allow_skills?, deny_skills?, attributes?}}` → `202 {request_id}`. `409` if a turn is already running |
+| `POST /api/sessions/{id}/messages` | `{prompt, policy?: {allow_skills?, deny_skills?, client_hints?}}` (`attributes` is a deprecated alias of `client_hints`; both are untrusted, see "Trusted and untrusted gate input") → `202 {request_id}`. `409` if a turn is already running |
 | `GET /api/sessions/{id}/events` | SSE (owner only). `id: <seq>`, `event: <type>`, `data: {type, session_id, request_id, seq, ts, data}`. Supports `Last-Event-ID` resume and a keep-alive comment every 15s |
 | `GET /api/sessions/{id}/approvals` | → that session's approvals (owner only) |
 | `GET /api/approvals?state=requested` | → approvals the caller may see: their own, plus any they're eligible to decide. Each has `{…approval, session_title, prompt_excerpt, can_decide, why}` |
@@ -288,6 +288,23 @@ words. Suggestions are never rendered for a pending approval, a halting denial, 
 gate error, and the suggested skill still goes through its own load gates. Validated names are
 also the engine-owned `suggest` member of the Problem (the web app shows "Alternative: ...").
 On the tool path the visible set comes from the same session plan.
+
+### Trusted and untrusted gate input
+
+A gate sees two kinds of data, and the type says which:
+
+* **Trusted** (a gate may grant on it): `ctx.request.principal` (from the validated IdP token or
+  the signed control-plane request), `ctx.request.trusted` (a mapping hollow builds on the
+  server: subject, roles, plus the operator's `trusted_attributes` from hollow.yaml; never
+  copied from a request body), `ctx.request.rbac`, the approval store, and the operator's
+  environment (e.g. `HOLLOW_BULK_CLOSE_OK`).
+* **Untrusted** (anything the client typed): `ctx.request.policy.client_hints`, the prompt, and
+  tool arguments. **Never allow, skip an approval or raise a privilege because of untrusted
+  input.** A gate may use it to deny or to tune behaviour (the demo `network_available` gate
+  treats the hint `offline` as a request to fail). `policy.allow_skills`/`deny_skills` are
+  untrusted too, but they can only narrow: they are checked before gates run and never replace a
+  gate. `client_hints` was called `attributes` before; the old name is gone from the code (the
+  HTTP body and stored sessions still accept it and map it to `client_hints`).
 
 ### Writing gates that return problems
 

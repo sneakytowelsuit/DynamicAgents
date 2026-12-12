@@ -94,9 +94,9 @@ export function ChatView({ api, sessionId }: { api: Api; sessionId: string }) {
           try {
             const parsed: unknown = JSON.parse(attrs)
             if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('must be an object')
-            policy.attributes = parsed as Record<string, unknown>
+            policy.client_hints = parsed as Record<string, unknown>
           } catch (err) {
-            setPolicyError(`Attributes must be a JSON object (${err instanceof Error ? err.message : 'invalid'})`)
+            setPolicyError(`Hints must be a JSON object (${err instanceof Error ? err.message : 'invalid'})`)
             return
           }
         }
@@ -140,7 +140,7 @@ export function ChatView({ api, sessionId }: { api: Api; sessionId: string }) {
           <summary>Policy (sent with the next message)</summary>
           <label>allow_skills (comma-separated globs)<input value={allow} onChange={(e) => setAllow(e.target.value)} placeholder="*" /></label>
           <label>deny_skills<input value={deny} onChange={(e) => setDeny(e.target.value)} placeholder="deploy-*" /></label>
-          <label>attributes (JSON)<textarea rows={2} value={attrs} onChange={(e) => setAttrs(e.target.value)} placeholder='{"on_vpn": false}' /></label>
+          <label>client_hints (JSON, untrusted: never grants access)<textarea rows={2} value={attrs} onChange={(e) => setAttrs(e.target.value)} placeholder='{"on_vpn": false}' /></label>
           {policyError && <p className="inline-error" role="alert">{policyError}</p>}
         </details>
         <div className="row">

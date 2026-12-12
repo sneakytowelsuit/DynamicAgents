@@ -54,7 +54,7 @@ def policy_to_json(p: Policy) -> dict[str, Any]:
     return {
         "allow_skills": list(p.allow_skills),
         "deny_skills": list(p.deny_skills),
-        "attributes": dict(p.attributes),
+        "client_hints": dict(p.client_hints),
     }
 
 
@@ -62,7 +62,7 @@ def policy_from_json(d: Mapping[str, Any]) -> Policy:
     return Policy(
         allow_skills=tuple(d.get("allow_skills", ("*",))),
         deny_skills=tuple(d.get("deny_skills", ())),
-        attributes=dict(d.get("attributes", {})),
+        client_hints=dict(d.get("client_hints") or d.get("attributes") or {}),
     )
 
 

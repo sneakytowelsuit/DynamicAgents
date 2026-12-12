@@ -28,6 +28,7 @@ from hollow.core.types import (
     Policy,
     Principal,
     RequestContext,
+    server_trusted,
 )
 from hollow.host import AgentHost, HostError
 from hollow.host.factory import build_host
@@ -80,6 +81,7 @@ class ReplState:
             self.policy(),
             approvals=self.approvals,
             rbac=self.config.rbac.hierarchy(),
+            trusted=server_trusted(who, self.config.trusted_attributes),
         )
 
 

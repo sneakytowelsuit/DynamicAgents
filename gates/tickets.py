@@ -27,8 +27,7 @@ gate("ticket_writer", message="Creating tickets needs level senior or above.")(
     approvers=ApproverPolicy(roles=frozenset(), min_level="manager", allow_self=False),
 )
 def bulk_close_approved(ctx: GateContext) -> GateResult:
-    if ctx.request.policy.attributes.get("bulk_close_approved") or os.environ.get(
-        "HOLLOW_BULK_CLOSE_OK"
-    ):
+    # Operator-set only: server environment or trusted context. Never client input.
+    if ctx.request.trusted.get("bulk_close_approved") or os.environ.get("HOLLOW_BULK_CLOSE_OK"):
         return GateResult.allow()
     return GateResult.deny("Closing tickets in bulk needs sign-off from a manager or above.")

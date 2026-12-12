@@ -130,11 +130,29 @@ class ApproverPolicy:
 
 @dataclass(frozen=True)
 class Policy:
-    """Per-request policy supplied by the caller (CLI flags, API body, token claims)."""
+    """Per-request policy supplied by the caller (CLI flags, API body).
+
+    EVERYTHING here is untrusted client input. `allow_skills`/`deny_skills` can only narrow:
+    they are checked before any gate runs and a pass never skips a gate. `client_hints` is
+    free-form data the caller chose; a gate may use it to *restrict* or to tune behaviour, but
+    must never grant access, skip an approval or raise a privilege because of it. Anything a
+    gate may grant on lives in `RequestContext.trusted`."""
 
     allow_skills: tuple[str, ...] = ("*",)  # fnmatch globs; deny wins
     deny_skills: tuple[str, ...] = ()
-    attributes: Mapping[str, Any] = field(default_factory=dict)  # free-form, readable by gates
+    client_hints: Mapping[str, Any] = field(default_factory=dict)  # UNTRUSTED, caller-supplied
+
+
+def server_trusted(
+    principal: Principal, operator: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """The trusted attribute set a server builds for a request: the authenticated principal
+    plus operator config. Never include anything from a request body."""
+    return {
+        **(operator or {}),
+        "subject": principal.subject,
+        "roles": sorted(principal.roles),
+    }
 
 
 @dataclass
@@ -149,6 +167,9 @@ class RequestContext:
     approvals: ApprovalStore | None = None
     rbac: RoleHierarchy = field(default_factory=RoleHierarchy)
     extra: dict[str, Any] = field(default_factory=dict)
+    #: TRUSTED, server-set attributes: set by hollow or the operator, never copied from a
+    #: request body. A gate may grant on these (and on `principal`). Populated by the host.
+    trusted: Mapping[str, Any] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------

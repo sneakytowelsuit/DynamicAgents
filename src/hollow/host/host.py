@@ -52,6 +52,7 @@ from hollow.core.types import (
     Router,
     SessionRecord,
     SkillSource,
+    server_trusted,
 )
 from hollow.gateway import CapabilityTokens, Gateway, resolve_secret
 from hollow.host.errors import BadRequest, Busy, NotOwner, SessionNotFound
@@ -452,6 +453,7 @@ class AgentHost:
             approvals=self.stores.approvals,
             rbac=self.hierarchy,
             extra=extra,
+            trusted=server_trusted(req.principal, self.config.trusted_attributes),
         )
 
     async def _heartbeat(self, sid: str, holder: str) -> None:

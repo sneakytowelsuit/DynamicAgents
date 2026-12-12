@@ -49,6 +49,7 @@ class FakeAdapter:
         self.engine = engine
         self.release = threading.Event()
         self.seen: list[dict] = []
+        self.requests: list = []
 
     def factory(self, plan: Plan) -> FakeAdapter:
         return self
@@ -56,6 +57,7 @@ class FakeAdapter:
     async def run(self, plan: Plan, workspace: Path):
         req = plan.request
         self.seen.append(dict(req.extra))
+        self.requests.append(req)
 
         def ev(type_: str, **data: object) -> HollowEvent:
             return HollowEvent(type_, req.session_id, req.request_id, data)  # type: ignore[arg-type]
