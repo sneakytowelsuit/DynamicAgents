@@ -177,6 +177,17 @@ JSON-RPC 2.0 without the `jsonrpc` member.
       uv run pytest -q tests/adapters/codex/test_live.py -s
   ```
 
+## Event history (Dogwood)
+
+When the event history is on (`history.enabled`, or any `dogwood_gates`), the Codex built-ins write
+it like Claude's: `BuiltinGuard` records a `request` once the gates accepted the command (action
+`Bash`, the unwrapped `command`) or file change (action `Edit`, one call per path), unless a
+Dogwood gate judged it and wrote its own row. The matching `item/completed` writes a `response`
+(`completed`, exit code 0) or an `error`. A declined request leaves no row, as on the Claude path
+(a Dogwood gate records its own denial). Items hollow did not accept, and MCP tool calls (the
+gateway records those), are never recorded by the adapter. `record_fields` and `tags` apply to the
+names `Bash` / `Edit`; a path glob on `Bash` matches the whole `command` string.
+
 ## Known gaps vs the Claude adapter
 
 * No pending `defer`: a pending gate ends the turn and the continuation is a new turn (the model
