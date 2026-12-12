@@ -13,6 +13,8 @@ services:
       # the stack with `--profile temporal` and the API hosts the Temporal worker itself.
       HOLLOW_ORCHESTRATOR: ${HOLLOW_ORCHESTRATOR:-outbox}
       HOLLOW_MCP_SKILL_REGISTRY_URL: http://skills:8301/mcp
+      HOLLOW_PDP_CEDAR_DEMO_URL: http://pdp:8302
+      HOLLOW_PDP_APPROVAL_KEY: ${HOLLOW_PDP_APPROVAL_KEY:-dev-only-pdp-approval-key}
       HOLLOW_TEMPORAL_ADDRESS: temporal:7233
       HOLLOW_TEMPORAL_EMBED_WORKER: ${HOLLOW_TEMPORAL_EMBED_WORKER:-1}
     depends_on:
@@ -25,6 +27,8 @@ services:
   runtime:
     environment:
       HOLLOW_MCP_SKILL_REGISTRY_URL: http://skills:8301/mcp
+    depends_on:
+      pdp: { condition: service_healthy }
 
   # Optional Temporal (docs/temporal.md):
   #   HOLLOW_ORCHESTRATOR=temporal docker compose -f compose.yaml -f compose.phase3a.yaml \
@@ -113,6 +117,29 @@ services:
       - "8301:8301"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8301/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  # Demo AuthZEN policy decision point backed by Cedar (src/hollow_demo/pdp, docs/policy-authzen.md).
+  # The policies directory is bind-mounted: editing demo/policies/*.cedar applies on the next call.
+  pdp:
+    image: hollow-python:dev
+    profiles: [phase3a]
+    command: ["hollow-pdp"]
+    environment:
+      PDP_HOST: 0.0.0.0
+      PDP_PORT: "8302"
+      PDP_POLICIES: /app/demo/policies
+      PDP_PUBLIC_URL: http://pdp:8302
+      PDP_APPROVAL_KEY: ${HOLLOW_PDP_APPROVAL_KEY:-dev-only-pdp-approval-key}   # DEMO ONLY
+    volumes:
+      - ./demo/policies:/app/demo/policies:ro
+    ports:
+      - "8302:8302"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8302/healthz', timeout=3)"]
       interval: 5s
       timeout: 5s
       retries: 20

@@ -96,12 +96,24 @@ mcp_servers:
       close_stale_tickets: agent         # the agent's own identity; who-for lives in the audit log
     # Per-tool gates (docs/wave4.md section 3): glob over the bare tool name -> gate names.
     # Always enforced; skills can add more (metadata hollow-tool-requires), never remove these.
+    # ticket_policy asks the demo Cedar PDP (authzen_gates below): 30+ days is fine for anyone, fewer
+    # days needs a manager (a requestable denial -> approval). bulk_close_approved still follows.
     tool_gates:
-      close_stale_tickets: [bulk_close_approved]
+      close_stale_tickets: [ticket_policy, bulk_close_approved]
     # Argument fields approvers see verbatim on the request (top-level keys; everything else
     # stays hidden). Operator-only: a skill cannot change what its approvers see.
     approver_fields:
       close_stale_tickets: [older_than_days]
+    # COAZ x-authzen-mapping (operator-authored): which arguments reach the PDP, and as what.
+    # approvers_see_mapped_args also shows approvers the arguments read here (older_than_days).
+    authzen_mappings:
+      close_stale_tickets:
+        approvers_see_mapped_args: true
+        x-authzen-mapping:
+          evaluation:
+            action: { name: close_stale_tickets }
+            resource: { type: ticket_queue, id: all-open }
+            context: { older_than_days: $params.arguments.older_than_days }
     description: Demo ticket desk
   # The demo SEP-2640 skills server (src/hollow_demo/skills_server). The skills source above
   # reads it as the hollow-agent (identity: agent); it exposes no tools to sessions.
@@ -111,6 +123,27 @@ mcp_servers:
     audience: skills-mcp
     identity: agent
     description: Demo remote skills (SEP-2640)
+
+# AuthZEN policy gates (docs/policy-authzen.md). `pdps` are policy decision points; `authzen_gates`
+# are named gates that ask one and work anywhere a Python gate name does (hollow-requires,
+# hollow-tool-requires, tool_gates, skill_gates, preconditions). The demo PDP (hollow-pdp, port 8302,
+# Cedar policies in demo/policies) runs in the dev stack and compose. The PDP being down denies.
+#   on_deny: ask  -> a denial the PDP marks requestable (ARAP) opens a hollow approval; the
+#                    approval is presented to the PDP on the next evaluation, which decides again.
+#   approval_key_env: env var (name) with a secret shared with the PDP, so a granted approval
+#                    travels as signed state bound to the exact request.
+policy:
+  pdps:
+    cedar-demo:
+      url: http://localhost:8302       # containers: HOLLOW_PDP_CEDAR_DEMO_URL=http://pdp:8302
+      timeout_s: 2
+      approval_key_env: HOLLOW_PDP_APPROVAL_KEY
+authzen_gates:
+  ticket_policy:
+    pdp: cedar-demo
+    on_deny: ask
+    approvers: { min_level: manager }
+    scope: call
 
 # Operator gates per skill (name or fnmatch glob), applied to local and remote skills alike.
 # UNION with what a skill declares itself: a skill can add gates but never remove or weaken

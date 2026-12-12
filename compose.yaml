@@ -41,7 +41,7 @@ x-python: &python
     dockerfile: docker/python.Dockerfile
     args:
       # optional-dependency groups from pyproject.toml
-      EXTRAS: "claude server jev anthropic postgres demo temporal"
+      EXTRAS: "claude server jev anthropic postgres demo temporal cedar policy"
 
 x-agent-env: &agent-env
   # Credentials/knobs passed through from your shell or .env (unset => not set in the container).
@@ -120,6 +120,8 @@ services:
       HOLLOW_RUNTIME_SELF_URL: http://127.0.0.1:8080
       # Services are reached by name inside the compose network (see core/config.apply_env_overrides).
       HOLLOW_MCP_TICKETS_URL: http://tickets:8300/mcp
+      HOLLOW_PDP_CEDAR_DEMO_URL: http://pdp:8302
+      HOLLOW_PDP_APPROVAL_KEY: ${HOLLOW_PDP_APPROVAL_KEY:-dev-only-pdp-approval-key}
       HOLLOW_IDENTITY_TOKEN_ENDPOINT: http://keycloak:8080/realms/hollow/protocol/openid-connect/token
     volumes:
       - hollow-state:/app/.state
