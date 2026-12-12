@@ -1,2 +1,6 @@
 # Test-only HMAC key in the demo PDP tests (not a secret).
 284f28e1eaede14062967ffdcecd9d8ea32f5ddc:tests/policy/test_demo_pdp.py:generic-api-key:17
+# Comment text, not a key.
+f006692aefe9f6d0658433a34f39569acbf353c4:process-compose.yaml:generic-api-key:48
+# Demo Keycloak dummy users (password "password"), documented on purpose.
+36b91262343000dab24cabcd3f58ea714744f80e:docs/identity.md:curl-auth-user:68
