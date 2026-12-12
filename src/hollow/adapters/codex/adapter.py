@@ -81,6 +81,7 @@ class _Turn:
         self.usage: Any = None
         self.peer: proto.AppServerPeer | None = None
         self.interrupted = False
+        self.error_sent = False
 
     def emit(self, type_: str, **data: Any) -> None:
         req = self.plan.request
@@ -523,7 +524,7 @@ class CodexAdapter:
                 return out
             status = t.get("status")
             halted = turn.halted is not None
-            if status == "failed" and not halted:
+            if status == "failed" and not halted and not turn.error_sent:
                 msg = (t.get("error") or {}).get("message") or "the Codex turn failed"
                 out.append(ev("error", message=msg))
             out.append(
@@ -539,9 +540,19 @@ class CodexAdapter:
             )
         elif method == "thread/tokenUsage/updated":
             turn.usage = p.get("tokenUsage")
-        elif method == proto.N_ERROR and not p.get("willRetry"):
+        elif method == proto.N_ERROR and not p.get("willRetry") and not turn.error_sent:
+            turn.error_sent = True
             msg = (p.get("error") or {}).get("message") or "Codex reported an error"
             out.append(ev("error", message=msg))
+        elif method == "mcpServer/startupStatus/updated" and p.get("status") == "failed":
+            log.warning("codex could not start MCP server %s", p.get("name"))
+            out.append(
+                ev(
+                    "text",
+                    text=f"The gateway server '{p.get('name')}' could not be reached from Codex.",
+                    system=True,
+                )
+            )
         return out
 
 

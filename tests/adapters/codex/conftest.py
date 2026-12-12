@@ -37,6 +37,15 @@ Use echo.
 """
 
 
+SHELL_SKILL = """---
+name: shell-skill
+description: Runs echo and edits files.
+allowed-tools: Bash(echo:*) Edit
+---
+Use the shell.
+"""
+
+
 def msg(prompt: str, rid: str, sid: str = "s1") -> InvokeRequest:
     return InvokeRequest(InvokeKind.MESSAGE, sid, rid, ALICE, prompt=prompt)
 
@@ -71,10 +80,22 @@ class Rig:
 
 @pytest.fixture
 async def rig(tmp_path: Path) -> AsyncIterator[Rig]:
+    async with build_rig(tmp_path) as r:
+        yield r
+
+
+@asynccontextmanager
+async def build_rig(
+    tmp_path: Path, *, settings: CodexSettings | None = None, spawner: Any = None, **adapter_kw: Any
+) -> AsyncIterator[Rig]:
+    """Host + gateway + Codex adapter over memory stores and one fake downstream MCP server.
+    `spawner` None: the scripted FakeAppServer; pass `spawn_process` for the real binary."""
     r = Rig(tmp_path)
     skills = tmp_path / "skills" / "ticket-admin"
     skills.mkdir(parents=True)
     (skills / "SKILL.md").write_text(SKILL)
+    (tmp_path / "skills" / "shell-skill").mkdir()
+    (tmp_path / "skills" / "shell-skill" / "SKILL.md").write_text(SHELL_SKILL)
     registry = GateRegistry()
     registry.gate(
         "needs_mgr",
@@ -103,9 +124,9 @@ async def rig(tmp_path: Path) -> AsyncIterator[Rig]:
     )
     adapter = CodexAdapter(
         engine,
-        settings=CodexSettings(tmp_path / "codex-home"),
-        spawner=r.spawner,
-        turn_timeout_s=8.0,
+        settings=settings or CodexSettings(tmp_path / "codex-home"),
+        spawner=spawner or r.spawner,
+        **{"turn_timeout_s": 8.0, **adapter_kw},
     )
     down_app, seen = build_downstream()
     r.downstream_seen = seen  # type: ignore[attr-defined]
@@ -136,8 +157,10 @@ async def rig(tmp_path: Path) -> AsyncIterator[Rig]:
         gateway_connector=connector,
     )
     r.adapter = adapter  # type: ignore[attr-defined]
-    yield r
-    await r.host.aclose()
-    stop.set()
-    await holder
-    await r.stores.aclose()
+    try:
+        yield r
+    finally:
+        await r.host.aclose()
+        stop.set()
+        await holder
+        await r.stores.aclose()

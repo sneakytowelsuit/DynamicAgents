@@ -82,6 +82,7 @@ class AppServerPeer:
         self._next = 0
         self._pending: dict[int | str, tuple[str, asyncio.Future[Any]]] = {}
         self._reader: asyncio.Task[None] | None = None
+        self._eof = False
 
     def start(self) -> None:
         self._reader = asyncio.create_task(self._read())
@@ -106,6 +107,7 @@ class AppServerPeer:
         except Exception:
             log.exception("codex app-server reader failed")
         finally:
+            self._eof = True
             for _, fut in self._pending.values():
                 if not fut.done():
                     fut.set_exception(ConnectionError("codex app-server closed"))
@@ -128,6 +130,8 @@ class AppServerPeer:
             self.sink("notification", {"method": method, "params": msg.get("params") or {}})
 
     async def request(self, method: str, params: Any = None, *, deadline_s: float = 60.0) -> Any:
+        if self._eof:
+            raise ConnectionError("codex app-server closed")
         self._next += 1
         rid = self._next
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()

@@ -188,3 +188,48 @@ async def test_halted_gateway_event_interrupts_the_turn(rig):
     assert "halted" in types
     done = (await rig.events(type_="done"))[-1]
     assert done.data["halted"] is True
+
+
+async def test_no_auth_material_is_logged_stored_or_written(rig, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    home = rig.tmp / "codex-home"
+    home.mkdir(mode=0o700)
+    (home / "auth.json").write_text('{"tokens": {"access_token": "LOGIN-SECRET-xyz"}}')
+    captured: dict[str, str] = {}
+
+    async def script(srv: FakeAppServer, p: dict[str, Any]) -> None:
+        captured["token"] = srv.token
+        await srv.tool("skills", "load_skill", {"skill": "ticket-admin"})
+        srv.complete()
+
+    rig.script = script
+    await rig.invoke("hi", "r1")
+    rig.script = None
+    rig.server_kw["account"] = None  # and the error path
+    await rig.invoke("again", "r2")
+    haystack = [r.getMessage() + str(r.exc_text) for r in caplog.records]
+    haystack += [json.dumps(dict(e.data), default=str) for e in await rig.events()]
+    haystack += [(home / "config.toml").read_text()]
+    haystack += [" ".join(a) for a, _ in rig.spawned]
+    blob = "\n".join(haystack)
+    assert captured["token"] and captured["token"] not in blob
+    assert "LOGIN-SECRET" not in blob and "access_token" not in blob
+    assert "auth.json" not in " ".join(r.name + r.getMessage() for r in caplog.records)
+
+
+async def test_failed_turn_reports_one_error_and_retries_are_silent(rig):
+    async def script(srv: FakeAppServer, p: dict[str, Any]) -> None:
+        srv.notify("error", turnId="turn-1", willRetry=True, error={"message": "Reconnecting 1/5"})
+        srv.notify("mcpServer/startupStatus/updated", name="tickets", status="failed", error="x")
+        srv.notify("error", turnId="turn-1", willRetry=False, error={"message": "401 nope"})
+        srv.complete("failed", error={"message": "401 nope"})
+
+    rig.script = script
+    types = await rig.invoke("hi", "r1")
+    assert types[-1] == "done"
+    assert [e.data["message"] for e in await rig.events(type_="error")] == ["401 nope"]
+    texts = [e.data["text"] for e in await rig.events(type_="text")]
+    assert any("'tickets' could not be reached" in t for t in texts)
+    assert (await rig.events(type_="done"))[-1].data["is_error"] is True
