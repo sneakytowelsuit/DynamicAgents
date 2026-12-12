@@ -59,6 +59,18 @@ def pre_decision(
     return {"hookSpecificOutput": out}
 
 
+def defer_decision(reason: str) -> dict[str, Any]:
+    """PreToolUse `defer`: end the turn with `tool_deferred` so the call is resumed (its hook runs
+    again) once the approval is decided. Precedence in the CLI: deny > defer > ask > allow."""
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "defer",
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
 class HookLogic:
     def __init__(
         self,
@@ -70,7 +82,9 @@ class HookLogic:
         confine_files: bool = True,
         extra_roots: Sequence[Path] = (),
         skills_subdir: str = ".claude/skills",
+        defer_pending: bool = False,
     ):
+        self.defer_pending = defer_pending
         self.state = state
         self.engine = engine
         self.precondition_gates = tuple(precondition_gates)
@@ -157,6 +171,12 @@ class HookLogic:
             if st.interrupt is not None:
                 asyncio.create_task(st.interrupt())
         text, prob = toolgate.refusal(name, d)
+        if d.verdict is Verdict.PENDING and self.defer_pending:
+            # Hold the call instead of denying it: the turn ends as `tool_deferred` and the call
+            # (hook included) runs again when the approval's resume turn starts.
+            st.deferred = name
+            st.deferred_text = text
+            return defer_decision(text)
         return pre_decision(False, text)
 
     def _tool_problem(self, slug: str, detail: str, **ext: Any) -> Any:

@@ -22,6 +22,7 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
     HookMatcher,
+    PermissionResultDeny,
     ResultMessage,
     SystemMessage,
     TextBlock,
@@ -75,6 +76,15 @@ def tool_names(patterns: Sequence[str]) -> list[str]:
     return out
 
 
+async def _deny_fallthrough(tool_name: str, tool_input: dict[str, Any], context: Any) -> Any:
+    return PermissionResultDeny(
+        message=(
+            f"hollow: '{tool_name}' was not approved by a gate (the call fell through to the "
+            "permission flow, which always denies). Tell the user it is not available yet."
+        )
+    )
+
+
 def default_ledger(base_tools: Sequence[str]) -> SessionLedger:
     return SessionLedger(base_tools, extractors=CLAUDE_PROFILE.extractors)
 
@@ -105,6 +115,7 @@ class ClaudeSDKAdapter:
         sessions: SessionStore | None = None,
         ledgers: LedgerStore | None = None,
         idle_ttl_s: float = 1800.0,
+        defer_pending: bool = True,
     ):
         self.engine = engine
         skill_tool = CLAUDE_PROFILE.skill_tool or "Skill"
@@ -134,6 +145,7 @@ class ClaudeSDKAdapter:
         self.sessions = sessions
         self.ledgers = ledgers
         self.idle_ttl_s = idle_ttl_s
+        self.defer_pending = defer_pending
         self._persisted: dict[str, str] = {}  # hollow session -> sdk id already stored
 
     @classmethod
@@ -153,6 +165,7 @@ class ClaudeSDKAdapter:
             permission_mode=h.get("permission_mode", "default"),
             max_turns=h.get("max_turns"),
             sdk_options=h.get("sdk_options"),
+            defer_pending=h.get("defer_pending", True),
         )
         kw.update(overrides)
         return cls(engine, **kw)
@@ -293,6 +306,10 @@ class ClaudeSDKAdapter:
                 "UserPromptSubmit": [HookMatcher(matcher=None, hooks=[hooks.user_prompt_submit])],
             },
             env={"CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK": "1"},
+            # Anything the PreToolUse hook did not decide falls through to the permission flow;
+            # a `defer` the CLI ignores (it falls through, e.g. with several tool calls in one
+            # turn on some versions) must end as a DENY, never an allow.
+            can_use_tool=_deny_fallthrough,
         )
         mcp = self.mcp_config(plan)
         if mcp:
@@ -323,6 +340,7 @@ class ClaudeSDKAdapter:
             confine_files=self.confine_files,
             extra_roots=self.extra_read_roots,
             skills_subdir=self.skills_subdir,
+            defer_pending=self.defer_pending,
         )
 
     async def _ensure_client(self, st: SessionState, plan: Plan) -> ClaudeSDKClient:
@@ -380,8 +398,9 @@ class ClaudeSDKAdapter:
                 async for event in self._drain(st, ev):
                     yield event
                 await self._persist_mapping(st)
-                if st.halt_reasons is not None:
-                    await self._disconnect(st)  # interrupted client: reconnect (resume) next turn
+                if st.halt_reasons is not None or st.deferred is not None:
+                    # interrupted / deferred client: reconnect (resume) next turn
+                    await self._disconnect(st)
             except Exception as e:
                 log.exception("claude_sdk run failed")
                 yield ev("error", message=f"{type(e).__name__}: {e}")
@@ -471,6 +490,18 @@ class ClaudeSDKAdapter:
         elif isinstance(msg, ResultMessage):
             st.sdk_session_id = msg.session_id or st.sdk_session_id
             halted = st.halt_reasons is not None
+            deferred = msg.deferred_tool_use
+            if deferred is not None:
+                out.append(
+                    ev(
+                        "text",
+                        text=(
+                            f"'{deferred.name}' is waiting for approval. The session continues "
+                            "by itself when it is decided."
+                        ),
+                        system=True,
+                    )
+                )
             if msg.is_error and not halted and msg.subtype != "error_max_turns":
                 out.append(ev("error", message=f"{msg.subtype}: {msg.result or ''}".strip()))
             out.append(
@@ -484,6 +515,11 @@ class ClaudeSDKAdapter:
                     num_turns=msg.num_turns,
                     duration_ms=msg.duration_ms,
                     sdk_session_id=msg.session_id,
+                    **(
+                        {"deferred": True, "deferred_tool": deferred.name}
+                        if deferred is not None
+                        else {}
+                    ),
                 )
             )
         elif isinstance(msg, SystemMessage):

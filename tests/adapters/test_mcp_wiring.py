@@ -89,3 +89,25 @@ def test_client_reconnects_only_when_token_nears_expiry(tmp_path):
     assert a._token_stale(st, p) is True
     st.gateway_token = None
     assert a._token_stale(st, p) is False
+
+
+async def test_permission_fallthrough_is_a_deny_and_defer_is_on_by_default(tmp_path):
+    """A `defer` the CLI ignores falls through to the permission flow; that flow must deny."""
+    a = adapter()
+    p = plan([skill("a", ["Bash(ls)"])])
+    st = SessionState("s1", tmp_path / "ws", tmp_path / "ws" / "sk", SessionLedger(["Read"]))
+    st.update_plan(p)
+    opts = a.build_options(st, p, a._hooks(st))
+    assert opts.can_use_tool is not None
+    res = await opts.can_use_tool("Bash", {"command": "rm -rf /"}, None)
+    assert res.behavior == "deny" and "not approved by a gate" in res.message
+    assert a.defer_pending is True and a._hooks(st).defer_pending is True
+    assert ClaudeSDKAdapter_from_config_defer(False) is False
+
+
+def ClaudeSDKAdapter_from_config_defer(value: bool) -> bool:  # noqa: N802
+    from hollow.adapters.claude_sdk.adapter import ClaudeSDKAdapter
+    from hollow.core.config import HollowConfig
+
+    cfg = HollowConfig(harness={"defer_pending": value})
+    return ClaudeSDKAdapter.from_config(cfg, adapter().engine).defer_pending

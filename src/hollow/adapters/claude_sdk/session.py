@@ -26,6 +26,9 @@ class SessionState:
     #: Events produced inside hooks; the run loop drains this alongside SDK messages.
     queue: asyncio.Queue[Any] = field(default_factory=asyncio.Queue)
     halt_reasons: list[str] | None = None  # set when a hook halted the request
+    #: set when a hook returned `defer`: the turn ends as `tool_deferred` and resumes later
+    deferred: str | None = None
+    deferred_text: str | None = None
     #: Set by the adapter once a client exists: interrupts the in-flight turn.
     interrupt: Callable[[], Awaitable[None]] | None = None
     client: Any = None
@@ -41,6 +44,7 @@ class SessionState:
         # Read by the gate engine to validate `GateResult.suggest` (only visible skills).
         plan.request.extra["visible_skills"] = tuple(self.visible)
         self.halt_reasons = None
+        self.deferred = self.deferred_text = None
 
     def emit(self, type_: str, **data: Any) -> None:
         assert self.plan is not None

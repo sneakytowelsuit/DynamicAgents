@@ -139,3 +139,35 @@ async def test_ledger_denial_comes_before_tool_gates(tmp_path):
 def test_manifest_replace_keeps_tool_requires():
     sk = SkillManifest("s", "d", "t", tool_requires={"Bash": ("g",)})
     assert replace(sk, digest="x").tool_requires == {"Bash": ("g",)}
+
+
+async def test_pending_builtin_is_deferred_when_enabled(tmp_path):
+    st, h, store = make(tmp_path)
+    h.defer_pending = True
+    out = await h.pre_tool_use(pre("Bash", command="rm -rf /tmp/x"))
+    spec = out["hookSpecificOutput"]
+    assert spec["permissionDecision"] == "defer"  # never an allow
+    assert spec["permissionDecisionReason"].startswith("WAITING FOR APPROVAL")
+    assert st.deferred == "Bash"
+    (a,) = await store.list_for_session("sess")
+    assert a.tool == "Bash"  # the approval was requested exactly as for a denial
+    assert any(e.type == "approval_requested" for e in events(st))
+    # a blocked (not pending) call is still a deny, with or without defer
+    st2, h2, _ = make(tmp_path / "b", tool_gates={"Bash": ("never",)})
+    h2.defer_pending = True
+    assert decided(await h2.pre_tool_use(pre("Bash", command="ls")))[0] == "deny"
+    assert st2.deferred is None
+
+
+async def test_deferred_call_runs_again_after_the_grant(tmp_path):
+    st, h, store = make(tmp_path)
+    h.defer_pending = True
+    cmd = {"command": "echo hi"}
+    assert (await h.pre_tool_use(pre("Bash", **cmd)))["hookSpecificOutput"][
+        "permissionDecision"
+    ] == "defer"
+    (a,) = await store.list_for_session("sess")
+    await store.decide(a.id, granted=True, decided_by="mia")
+    # the resume turn re-fires the hook for the deferred call: now allowed (and the grant used)
+    assert decided(await h.pre_tool_use(pre("Bash", **cmd)))[0] == "allow"
+    assert (await store.get(a.id)).consumed_at is not None
