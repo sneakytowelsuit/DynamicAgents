@@ -348,6 +348,17 @@ skill_gates:                      # key: skill name or fnmatch glob (all matchin
 mapping, ARAP approvals). They are ordinary gate names. The grant of an approval never satisfies
 them: the PDP is asked again with the approval as input. See docs/policy-authzen.md.
 
+### Policy gates (Dogwood, history-aware)
+
+`dogwood_gates` evaluate a Dogwood policy (a Cedar superset with temporal rules: `formerly`,
+`since`, `count`) over an append-only event history that hollow writes at both enforcement
+points (server timestamps, trusted principal and session, only operator-declared argument
+fields, derived tags). Same gate-name rules as every gate; same approval-as-input model as the
+AuthZEN gates: a denial is approvable only if every determining forbid is annotated
+`@hollow_remediation("approval")`, and a grant becomes an `approval` event the policy itself must
+accept on re-evaluation. A concurrent burst cannot overrun a cap (advisory lock around read,
+decide and append). See docs/policy-dogwood.md.
+
 ### Skill scripts run sandboxed
 
 Skill scripts run under `script_sandbox: auto | bwrap | none` (hollow.yaml; bubblewrap, no

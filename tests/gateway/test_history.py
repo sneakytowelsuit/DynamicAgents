@@ -125,3 +125,59 @@ async def test_a_skill_load_through_the_gateway_is_recorded(make_rig):
     assert (e.action, e.kind, e.status, e.fields) == (
         "skill_load", "response", "ok", {"skill": "echoer"}
     )  # fmt: skip
+
+
+async def test_release_gate_end_to_end_with_the_real_demo_skill(make_rig, tmp_path):
+    """The repo's release-notes skill: publish is refused until run_tests passed, and a failing
+    run (the script exits 1) is an error event that does not unlock it."""
+    import shutil
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    cfg = HollowConfig.model_validate(
+        {
+            "history": {"record_fields": {"mcp__skills__release_notes__run_tests": ["suite"]}},
+            "dogwood_gates": {
+                "release_after_tests": {
+                    "policy": str(repo / "demo/policies/release_after_tests.dw"),
+                    "scope": "session",
+                }
+            },
+            "tool_gates": {"mcp__skills__release_notes__publish_notes": ["release_after_tests"]},
+        }
+    )
+    reg = GateRegistry()
+    register_dogwood_gates(reg, cfg)
+    store = MemoryHistoryStore()
+    rec = HistoryRecorder(store, cfg.history, harness="claude_sdk")
+    bind_history(reg, rec)
+    eng = GateEngine(reg, tool_gates=cfg.tool_gates)
+    rn = skill(
+        "release-notes",
+        "mcp__skills__release_notes__run_tests",
+        "mcp__skills__release_notes__publish_notes",
+    )
+    rig = make_rig(visible=[rn], loaded=[rn], engine=eng, gateway_kw={"history": rec})
+    shutil.copytree(repo / "skills/release-notes", rig.sessions.handle.skills_dir / "release-notes")
+    pub = {"version": "1.0.0", "notes": "## 1.0.0\n- x"}
+
+    async def go(tool, **args):
+        async with rig.client("/mcp/skills") as c:
+            return await c.call_tool(tool, args)
+
+    res = await go("release_notes__publish_notes", **pub)
+    assert res.is_error and "Run the tests first" in text_of(res)
+    assert (await go("release_notes__run_tests", suite="unit", failures=2)).is_error
+    assert (
+        await go("release_notes__publish_notes", **pub)
+    ).is_error  # a failing run unlocks nothing
+    assert not (await go("release_notes__run_tests", suite="unit")).is_error
+    res = await go("release_notes__publish_notes", **pub)
+    assert not res.is_error and "Published release notes for 1.0.0" in text_of(res)
+    tests_run = [
+        (e.kind, e.fields) for e in await store.query() if e.action.endswith("__run_tests")
+    ]
+    assert tests_run == [
+        ("request", {"suite": "unit"}), ("error", {"suite": "unit"}),
+        ("request", {"suite": "unit"}), ("response", {"suite": "unit"}),
+    ]  # fmt: skip

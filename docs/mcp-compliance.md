@@ -176,6 +176,14 @@ extension, the call returns `CreateTaskResult` instead of a refusal:
    before this change do not match new calls with the same arguments; they expire normally and
    a new approval is requested.
 
+10. **Dogwood gates are a source of "available" denials too.** A Dogwood denial whose every
+    determining forbid is annotated `@hollow_remediation("approval")` behaves like any other
+    approvable gate denial for SEP-2643/2848: `remediation` is `available` (on the task) for a
+    client that declared the tasks extension and `undisclosed` otherwise; a hard forbid (or a
+    re-evaluated denial) is `unavailable`. The engine stays two-valued, allow or deny; PENDING is
+    this enforcement point's behaviour for a remediable deny, and the approval is an input to a
+    fresh evaluation (a recorded `approval` event), never a bypass. See docs/policy-dogwood.md.
+
 ## Claude Code and `defer`
 
 The Claude adapter returns `permissionDecision: "defer"` from `PreToolUse` for a pending

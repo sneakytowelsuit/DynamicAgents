@@ -491,3 +491,26 @@ def _to_log(trace):
             f"@{ev['timestamp']} {scope} request_context({ctx}) {act}::{ev['kind']}({body})"
         )
     return "\n".join(lines) + "\n"
+
+
+async def test_usable_at_the_load_and_precondition_stages(tmp_path, stores):
+    from hollow.core.types import SkillManifest
+
+    src = (
+        "permit (principal, action, resource);\n"
+        'forbid (principal, action == Hollow::Action::"skill_load", resource)\n'
+        'when { context.input has skill && context.input.skill == "danger" };\n'
+        'forbid (principal, action == Hollow::Action::"precondition", resource)\n'
+        'when temporal { formerly within 1h Hollow::Action::"skill_load"::response{} };\n'
+    )
+    rig = build(tmp_path, stores, {"g": (src, {})}, {})
+    ctx = context()
+    safe = SkillManifest("safe", "d", "s", requires=("g",))
+    danger = SkillManifest("danger", "d", "s", requires=("g",))
+    from hollow.core.types import Stage
+
+    assert (await rig.engine.evaluate(Stage.LOAD, ctx, safe)).allowed
+    assert not (await rig.engine.evaluate(Stage.LOAD, ctx, danger)).allowed
+    assert (await rig.engine.preconditions(ctx, ["g"])).allowed  # nothing loaded yet
+    await rig.recorder.record_skill_load(ctx, "safe")
+    assert not (await rig.engine.preconditions(ctx, ["g"])).allowed  # a skill load is a fact
