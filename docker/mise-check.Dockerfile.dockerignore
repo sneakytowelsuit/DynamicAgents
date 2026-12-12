@@ -1,0 +1,19 @@
+# Context filter for docker/mise-check.Dockerfile (replaces the root .dockerignore for that build).
+# Never ship local secrets or state; unlike the root .dockerignore, tests/ and flake.nix stay.
+.git
+.direnv
+.venv
+.env
+.env.*
+!.env.example
+.state
+result
+result-*
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.ruff_cache
+node_modules
+**/node_modules
+web/dist
+web/*.tsbuildinfo

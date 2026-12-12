@@ -3,6 +3,7 @@
 Layer: demonstration. The spec is in [`spec/`](../spec/).
 
 No containers: everything is a Nix-provided process supervised by process-compose.
+Without Nix, `mise run dev` runs the same stack ([`dev-environment-mise.md`](dev-environment-mise.md)).
 All mutable state lives under `./.state/` (gitignored): `.state/keycloak`, `.state/logs`.
 
 ## Up / down

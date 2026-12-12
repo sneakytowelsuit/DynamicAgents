@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# compose: run the container stack with whichever compose implementation is installed.
+# Preference: docker compose, podman compose, docker-compose, podman-compose.
+#   scripts/dev/compose up --build
+#   scripts/dev/compose -f compose.yaml -f compose.phase3a.yaml --profile phase3a up --build
+# (Nix users: `nix run .#compose -- ...` wires rootless Podman for you; see nix/podman.nix.)
+set -euo pipefail
+if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+  exec docker compose "$@"
+elif command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then
+  exec podman compose "$@"
+elif command -v docker-compose >/dev/null 2>&1; then
+  exec docker-compose "$@"
+elif command -v podman-compose >/dev/null 2>&1; then
+  exec podman-compose "$@"
+fi
+echo "compose: no docker compose / podman compose / docker-compose / podman-compose found." >&2
+echo "Install Docker or Podman from your OS package manager (mise cannot provide them)." >&2
+exit 1

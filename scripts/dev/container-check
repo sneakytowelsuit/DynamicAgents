@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# container-check: build docker/mise-check.Dockerfile with podman or docker (rootless is fine).
+# A successful build means: mise install, mise run setup, test, lint and the service-binary
+# smoke checks all passed in a clean Debian container.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+engine="$(command -v podman || command -v docker || true)"
+[ -n "$engine" ] || { echo "container-check: need podman or docker" >&2; exit 1; }
+exec "$engine" build -f docker/mise-check.Dockerfile -t hollow-mise-check "$@" .
