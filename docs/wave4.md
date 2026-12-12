@@ -1,5 +1,7 @@
 # Wave 4: durable notifications, skills over MCP, per-tool gating
 
+Layer: reference implementation (durable notifications are demonstration). The spec is in [`spec/`](../spec/).
+
 These are the decisions the user made on 2026-12-10. This file is the build spec. The shared
 contracts already exist on branch `wave4`:
 

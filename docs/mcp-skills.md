@@ -1,5 +1,7 @@
 # Skills over MCP (SEP-2640): operator guide
 
+Layer: reference implementation (the demo skills server section is demonstration). The spec is in [`spec/`](../spec/).
+
 hollow can consume skills from an MCP server that implements
 [SEP-2640](https://modelcontextprotocol.io/seps/2640-skills-extension). The spec of record for
 the behaviour is `docs/wave4.md` section 2; this page is how to run and operate it.

@@ -1,5 +1,7 @@
 # Docker demo stack
 
+Layer: demonstration. The spec is in [`spec/`](../spec/).
+
 The whole stack in containers, for a machine without Nix: Keycloak, Postgres, the API (control
 plane), the web UI and, from Phase 3a, a one-shot migrator and the agent runtime.
 For the Nix flow see [dev-stack.md](dev-stack.md) (users, roles and gate matrix are the same).

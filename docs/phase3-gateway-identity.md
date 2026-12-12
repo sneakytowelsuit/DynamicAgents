@@ -1,5 +1,7 @@
 # Phase 3: MCP gateway, identity modes, audit
 
+Layer: reference implementation (identity modes and the tickets demo are demonstration). The spec is in [`spec/`](../spec/).
+
 These are the decisions agreed with the user on 2026-12-09, recorded in DESIGN.md under
 "Phase 3 decisions". This file is the build spec. The contract types (`IdentityMode`,
 `McpServerSpec`, `Credential`, `CredentialUnavailable`, `CredentialBroker`, `AuditRecord`,

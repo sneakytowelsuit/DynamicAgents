@@ -1,5 +1,7 @@
 # hollow
 
+Layer: reference implementation. The spec is in [`spec/`](spec/).
+
 A **hollow agent**: a single entry point with only global sensibilities (base prompt, safety,
 house style). For each request it composes a point-in-time agent from
 [Agent Skills](https://agentskills.io/specification) via progressive disclosure. Skills can

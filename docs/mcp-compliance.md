@@ -1,5 +1,7 @@
 # MCP compliance (spec 2026-07-28)
 
+Layer: reference implementation. The spec is in [`spec/`](../spec/).
+
 Hollow's MCP gateway (`hollow.gateway`) is the portable enforcement point for any MCP-capable
 harness: the Claude adapter and the Codex adapter (docs/harness-codex.md) both use it. This page lists which SEPs it
 implements, how, and where it deviates. Primary sources are linked at the end.
