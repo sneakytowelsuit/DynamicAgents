@@ -29,8 +29,10 @@ from hollow.core.types import (
     RequestContext,
     SkillManifest,
 )
-from hollow.gateway import CapabilityTokens, Gateway, SessionHandle
+from hollow.gateway import CapabilityTokens, Gateway, SessionHandle, SessionRefused
 from hollow.gateway.downstream import auth_headers
+from hollow.gateway.problems import problem
+from hollow.gateway.tokens import Capability
 from hollow.identity import StaticCredentialBroker
 from hollow.store.memory import MemoryAuditLog
 
@@ -130,14 +132,18 @@ def skill(name: str, *allowed: str, mcp: str = "fake") -> SkillManifest:
 
 @dataclass
 class FakeSessions:
-    """One warm session; `handle` is None to simulate a cold one."""
+    """A SessionResolver serving one fixed session; `handle` None = no such session."""
 
     handle: SessionHandle | None
     events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
 
-    def gateway_session(self, session_id: str) -> SessionHandle | None:
+    async def resolve(self, cap: Capability) -> SessionHandle:
         h = self.handle
-        return h if h is not None and h.session_id == session_id else None
+        if h is None or h.session_id != cap.session_id or h.owner != cap.subject:
+            raise SessionRefused(
+                problem("session-unknown", "no such session", base_uri="urn:hollow:problem:")
+            )
+        return h
 
 
 def make_handle(
@@ -168,7 +174,10 @@ def make_handle(
     def emit(type_: str, **data: Any) -> None:
         sessions_events.append((type_, data))
 
-    return SessionHandle(session_id, ctx, ledger, ws, ws / ".claude" / "skills", vis, emit)
+    return SessionHandle(
+        session_id, ctx, ledger, ws, ws / ".claude" / "skills", vis, emit, owner="bob",
+        loaded={m.name for m in loaded or []},
+    )  # fmt: skip
 
 
 @dataclass
@@ -182,7 +191,7 @@ class Rig:
     waits: list[tuple[str, str, str]]
 
     def token(self, session_id: str = "s1", request_id: str = "r1") -> str:
-        return self.tokens.issue(session_id, request_id)
+        return self.tokens.issue(session_id, request_id, "bob")
 
     def client(self, path: str = "/mcp/fake", token: str | None = None):  # type: ignore[no-untyped-def]
         t = token if token is not None else self.token()

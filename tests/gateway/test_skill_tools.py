@@ -45,7 +45,7 @@ async def test_list_and_run_release_notes(make_rig):
     shutil.copytree(REPO / "skills/release-notes", rig.sessions.handle.skills_dir / "release-notes")
     async with rig.client("/mcp/skills") as c:
         tools = (await c.list_tools()).tools
-        assert [t.name for t in tools] == ["release_notes__format_notes"]
+        assert [t.name for t in tools] == ["release_notes__format_notes", "load_skill"]
         assert "version" in tools[0].input_schema["properties"]
         res = await c.call_tool(
             "release_notes__format_notes",
@@ -76,10 +76,10 @@ async def test_unloaded_skill_tool_denied(make_rig):
     shutil.copytree(REPO / "skills/release-notes", rig.sessions.handle.skills_dir / "release-notes")
     async with rig.client("/mcp/skills") as c:
         # listed (a visible skill names it)...
-        assert len((await c.list_tools()).tools) == 1
+        assert len((await c.list_tools()).tools) == 2  # the script tool + load_skill
         # ...but not callable until the skill loads (ledger)
         res = await c.call_tool("release_notes__format_notes", {"version": "1", "changes": []})
-    assert res.is_error and "tool-not-permitted" in text_of(res)
+    assert res.is_error and "Load skill 'release-notes' first (load_skill)" in text_of(res)
 
 
 async def test_timeout_and_scrubbed_env(make_rig, monkeypatch):

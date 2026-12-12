@@ -48,7 +48,7 @@ from hollow.core.types import (
     TranscriptStore,
 )
 from hollow.gateway import SKILLS as SKILLS_SERVER
-from hollow.gateway import SessionHandle, peek_expiry
+from hollow.gateway import LiveTurn, peek_expiry
 
 log = logging.getLogger(__name__)
 
@@ -235,21 +235,14 @@ class ClaudeSDKAdapter:
 
     # -- MCP gateway ----------------------------------------------------------------------
 
-    def gateway_session(self, session_id: str) -> SessionHandle | None:
-        """SessionProvider for the gateway: the live turn of a warm session, else None (cold,
-        or between turns: the harness only calls MCP tools while a turn runs)."""
+    def live_turn(self, session_id: str) -> LiveTurn | None:
+        """LiveTurns for the gateway: the running turn of a warm session, else None (cold, or
+        between turns). The gateway does not need it (it serves cold sessions from the stores);
+        it only borrows the turn's request context (user token) and event stream."""
         st = self._sessions.get(session_id)
         if st is None or st.plan is None or not st.lock.locked():
             return None
-        return SessionHandle(
-            session_id,
-            st.plan.request,
-            st.ledger,
-            st.workspace,
-            st.skills_dir,
-            dict(st.visible),
-            st.emit,
-        )
+        return LiveTurn(st.plan.request, st.emit, st.workspace)
 
     @staticmethod
     def mcp_server_names(plan: Plan) -> list[str]:

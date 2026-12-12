@@ -66,17 +66,16 @@ def test_tool_names_skip_mcp():
     assert tool_names(["mcp__x__y", "Read", "Bash(ls:*)"]) == ["Read", "Bash"]
 
 
-def test_gateway_session_only_during_a_live_turn(tmp_path: Path):
+def test_live_turn_only_while_a_turn_runs(tmp_path: Path):
     a = adapter()
     p = plan([skill("a")])
-    assert a.gateway_session("s1") is None  # cold
+    assert a.live_turn("s1") is None  # cold
     st = a._state(p, tmp_path / "ws")
     st.update_plan(p)
-    assert a.gateway_session("s1") is None  # warm but no running turn
+    assert a.live_turn("s1") is None  # warm but no running turn
     st.lock._locked = True  # simulate the turn holding the lock
-    h = a.gateway_session("s1")
-    assert h is not None and h.request is p.request and h.ledger is st.ledger
-    assert set(h.visible) == {"a"}
+    h = a.live_turn("s1")
+    assert h is not None and h.request is p.request and h.workspace == st.workspace
 
 
 def test_client_reconnects_only_when_token_nears_expiry(tmp_path):
@@ -84,9 +83,9 @@ def test_client_reconnects_only_when_token_nears_expiry(tmp_path):
     toks = CapabilityTokens("s")
     st = SessionState("s1", tmp_path, tmp_path, SessionLedger())
     p = plan([skill("a")])
-    st.gateway_token = toks.issue("s1", "r0", ttl_s=3600)
+    st.gateway_token = toks.issue("s1", "r0", "u", ttl_s=3600)
     assert a._token_stale(st, p) is False
-    st.gateway_token = toks.issue("s1", "r0", ttl_s=100)
+    st.gateway_token = toks.issue("s1", "r0", "u", ttl_s=100)
     assert a._token_stale(st, p) is True
     st.gateway_token = None
     assert a._token_stale(st, p) is False

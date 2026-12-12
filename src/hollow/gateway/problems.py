@@ -11,11 +11,16 @@ PROBLEM_TOOL_NOT_PERMITTED = P.PROBLEM_TOOL_NOT_PERMITTED
 PROBLEM_SESSION_NOT_ACTIVE = "session-not-active"
 PROBLEM_DOWNSTREAM_ERROR = "downstream-error"
 PROBLEM_UNKNOWN_TOOL = "unknown-tool"
+PROBLEM_SKILL_NOT_LOADED = P.PROBLEM_SKILL_NOT_LOADED
+PROBLEM_SESSION_UNKNOWN = "session-unknown"
+PROBLEM_SESSION_OWNER = "session-owner-mismatch"
 
 _TITLES = {
     PROBLEM_SESSION_NOT_ACTIVE: ("Session not active", 409),
     PROBLEM_DOWNSTREAM_ERROR: ("Downstream server error", 502),
     PROBLEM_UNKNOWN_TOOL: ("Unknown tool", 404),
+    PROBLEM_SESSION_UNKNOWN: ("Session not found", 404),
+    PROBLEM_SESSION_OWNER: ("Session not found", 404),
 }
 
 
@@ -41,6 +46,8 @@ def headline(p: Problem, *, waiting: bool = False) -> str:
             f"WAITING FOR THE USER TO SIGN IN: {detail}. Tell the user this tool call needs "
             "them to be present, then stop; do not retry."
         )
+    elif slug == PROBLEM_SKILL_NOT_LOADED:
+        head = f"NOT LOADED: {detail}."
     elif slug == P.PROBLEM_TOOL_NOT_PERMITTED:
         head = f"BLOCKED (not permitted): {detail}."
     elif slug in ("credential-unavailable", PROBLEM_DOWNSTREAM_ERROR):
