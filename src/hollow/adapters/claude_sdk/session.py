@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from hollow.core.types import CapabilityLedger, HollowEvent, Plan, SkillManifest
+from hollow.core.types import CapabilityLedger, HollowEvent, LedgerStore, Plan, SkillManifest
 
 
 @dataclass
@@ -19,6 +19,8 @@ class SessionState:
     skills_dir: Path
     ledger: CapabilityLedger
     plan: Plan | None = None
+    #: durable ledger the unlocks are written through to (the gateway reads it); None: memory only
+    ledgers: LedgerStore | None = None
     visible: dict[str, SkillManifest] = field(default_factory=dict)
     loaded: set[str] = field(default_factory=set)  # skills whose LOAD gates passed
     #: Events produced inside hooks; the run loop drains this alongside SDK messages.

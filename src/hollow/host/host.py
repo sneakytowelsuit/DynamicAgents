@@ -113,7 +113,9 @@ class AgentHost:
                 config, stores=stores, broker=self.broker, connector=gateway_connector
             )
         factory = getattr(adapter, "factory", None) or (lambda plan: adapter)
-        self.runtime = HollowRuntime(config, sources, engine, router, factory)
+        self.runtime = HollowRuntime(
+            config, sources, engine, router, factory, ledgers=stores.ledgers
+        )
         # Operator tool gates (docs/wave4.md section 3) come from the config the host serves.
         engine.configure_tools(
             config.tool_gates, [m.to_spec() for m in config.mcp_servers], config.approver_fields
@@ -456,6 +458,7 @@ class AgentHost:
         if warm is None or not warm(record.id):
             stored = await self.stores.events.since(record.id, 0)
             names = [s.event.data.get("skill") for s in stored if s.event.type == "skill_loaded"]
+            names += [e.skill for e in await self.stores.ledgers.load(record.id)]
             extra["loaded_skills"] = list(dict.fromkeys(n for n in names if n))
         return RequestContext(
             record.id,

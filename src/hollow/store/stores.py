@@ -12,12 +12,14 @@ from hollow.core.types import (
     ApprovalStore,
     AuditLog,
     EventLog,
+    LedgerStore,
     NotificationStore,
     Outbox,
     SessionLease,
     SessionStore,
     SkillVersionStore,
     StandingApprovalStore,
+    TaskStore,
     TranscriptStore,
 )
 
@@ -36,6 +38,8 @@ class Stores:
     standing: StandingApprovalStore
     notifications: NotificationStore
     skill_versions: SkillVersionStore  # remote (SEP-2640) skill versions + review state
+    ledgers: LedgerStore  # durable session ledger (loaded skills + unlocked tools)
+    tasks: TaskStore  # durable MCP tasks (SEP-2663/2848)
     # Backend-specific pieces, filled in by open_stores (not part of the public surface).
     _decide_and_enqueue: Callable[..., Awaitable[Approval]] = field(repr=False, default=None)  # type: ignore[assignment]
     _closer: _Closer | None = field(repr=False, default=None)
@@ -106,6 +110,7 @@ def open_stores(dsn: str | None = None, *, migrate: bool = True) -> _Opening:
 
 
 def _open_memory() -> Stores:
+    from hollow.store.ledger import MemoryLedgerStore
     from hollow.store.memory import (
         MemoryApprovalStore,
         MemoryAuditLog,
@@ -118,6 +123,7 @@ def _open_memory() -> Stores:
     )
     from hollow.store.notifications import MemoryNotificationStore
     from hollow.store.skill_versions import MemorySkillVersionStore
+    from hollow.store.tasks import MemoryTaskStore
 
     approvals, outbox = MemoryApprovalStore(), MemoryOutbox()
 
@@ -162,5 +168,7 @@ def _open_memory() -> Stores:
         standing=MemoryStandingApprovalStore(),
         notifications=MemoryNotificationStore(),
         skill_versions=MemorySkillVersionStore(),
+        ledgers=MemoryLedgerStore(),
+        tasks=MemoryTaskStore(),
         _decide_and_enqueue=decide_and_enqueue,
     )

@@ -36,11 +36,13 @@ from hollow.adapters.claude_sdk.session import SessionState
 from hollow.adapters.claude_sdk.transcripts import ClaudeTranscriptBridge
 from hollow.core.gates import GateEngine
 from hollow.core.ledger import SessionLedger
+from hollow.core.loading import entry_for
 from hollow.core.runtime import halted_data
 from hollow.core.skills import mcp_servers_of
 from hollow.core.types import (
     CapabilityLedger,
     HollowEvent,
+    LedgerStore,
     Plan,
     SessionStore,
     TranscriptStore,
@@ -101,6 +103,7 @@ class ClaudeSDKAdapter:
         resume_ids: Mapping[str, str] | None = None,
         transcripts: TranscriptStore | None = None,
         sessions: SessionStore | None = None,
+        ledgers: LedgerStore | None = None,
         idle_ttl_s: float = 1800.0,
     ):
         self.engine = engine
@@ -129,6 +132,7 @@ class ClaudeSDKAdapter:
         self._resume: dict[str, str] = dict(resume_ids or {})
         self.transcripts = transcripts
         self.sessions = sessions
+        self.ledgers = ledgers
         self.idle_ttl_s = idle_ttl_s
         self._persisted: dict[str, str] = {}  # hollow session -> sdk id already stored
 
@@ -157,6 +161,7 @@ class ClaudeSDKAdapter:
         """Back the SDK's transcripts and the hollow->SDK session id mapping with the stores."""
         self.transcripts = stores.transcripts
         self.sessions = stores.sessions
+        self.ledgers = stores.ledgers
 
     def has_session(self, session_id: str) -> bool:
         """Warm: this process holds state for the session (False means a cold rebuild)."""
@@ -221,6 +226,7 @@ class ClaudeSDKAdapter:
                 workspace=workspace,
                 skills_dir=workspace / self.skills_subdir,
                 ledger=self.ledger_factory(self.base_tools),
+                ledgers=self.ledgers,
                 sdk_session_id=self._resume.get(sid)
                 or (plan.request.extra.get("harness") or {}).get(HARNESS_KEY),
             )
@@ -370,7 +376,7 @@ class ClaudeSDKAdapter:
         async with st.lock:
             st.update_plan(plan)
             st.last_used = time.monotonic()
-            self._restore_loaded(st, req)
+            await self._restore_loaded(st, req)
             while not st.queue.empty():  # stale events from a cancelled turn
                 st.queue.get_nowait()
             reader: asyncio.Task[None] | None = None
@@ -394,13 +400,19 @@ class ClaudeSDKAdapter:
                     await self._disconnect(st)  # abandoned mid-turn: drop the client
 
     @staticmethod
-    def _restore_loaded(st: SessionState, req: Any) -> None:
-        """Cold start: re-unlock skills whose LOAD gates the runtime re-passed."""
+    async def _restore_loaded(st: SessionState, req: Any) -> None:
+        """Cold start: re-unlock skills whose LOAD gates the runtime re-passed (and write the
+        unlock through to the durable ledger, which the gateway reads)."""
         for name in req.extra.get("rehydrated_skills") or ():
             m = st.visible.get(name)
             if m is not None and name not in st.loaded:
                 st.ledger.unlock(m)
                 st.loaded.add(name)
+                if st.ledgers is not None:
+                    try:
+                        await st.ledgers.record(st.session_id, req.principal.subject, entry_for(m))
+                    except Exception:
+                        log.exception("could not record the rehydrated skill %s", name)
 
     async def _persist_mapping(self, st: SessionState) -> None:
         sid, sdk_id = st.session_id, st.sdk_session_id
