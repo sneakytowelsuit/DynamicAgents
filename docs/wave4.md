@@ -86,21 +86,30 @@ from the page itself. If a server does not advertise the extension, fall back to
 * **Capability fingerprint** (`CapabilityFingerprint`): allowed tools, MCP servers, required
   gates, on-deny, tool gates, and scripts as (path, sha256).
 
-**Update rules per trust mode** (default `guarded`):
+**Update rules per trust mode** (default `strict`, SEP-2640; the other three are opt-in
+deviations, see `docs/mcp-skills.md` "Deviations"):
 
-| Mode | Fingerprint unchanged (text-only) | Fingerprint changed |
-|---|---|---|
-| `trusted` | apply automatically | apply automatically, audited |
-| `guarded` | apply automatically | **hold**: keep serving the last approved version, open a review |
-| `instructions` | apply automatically | scripts never run; other changes follow `guarded` |
+| Mode | First sight | Text-only change | Capability change |
+|---|---|---|---|
+| `strict` | **hold** | **hold** | **hold** |
+| `guarded` | text only: apply; else hold | apply | **hold** |
+| `trusted` | apply, unless it grants `allowed-tools` or servers | apply | apply, unless it widens the grant |
+| `instructions` | as `guarded`, after stripping scripts, `allowed-tools` and servers | apply | as `guarded` |
 
-* In `guarded` mode, removing a gate, widening `allowed-tools`, adding a server, and adding or
-  **changing** a script are all fingerprint changes.
+* **`strict` revokes.** SEP-2640: a different file set or digest "MUST" make the host "treat the
+  prior approval as revoked and re-prompt before loading or executing". So when a changed version
+  is held, the previously approved version becomes `revoked` and **the skill is not served at all**
+  until a reviewer approves the new version. A revoked version offered again is held again
+  (a new review). A rejected one is never offered again.
+* The other modes keep **stale-while-review** (`guarded`, `trusted`, `instructions`): the last
+  approved version keeps serving while a held one waits. In `guarded` mode, removing a gate,
+  widening `allowed-tools`, adding a server, and adding or **changing** a script are all
+  fingerprint changes.
 * **Stale-while-review.** Every version seen is cached by content in `SkillVersionStore`
-  (`store/skill_versions.py`, memory and Postgres, migration `0006`). The routing listing and
-  `fetch()` serve the current *approved* version. The first version ever seen is approved under
-  the same rule: a text-only first version is approved automatically in every mode. In `guarded`
-  mode, a first version that has scripts or tools is **held** until a reviewer approves it.
+  (`store/skill_versions.py`, memory and Postgres, migrations `0006` and `0010`). The routing
+  listing and `fetch()` serve the current *approved* version. Under `strict` the first version ever
+  seen is held too; under `guarded` a text-only first version is approved automatically and one
+  that has scripts or tools is **held** until a reviewer approves it.
 * **A review is an approval** with `kind="skill_update"`,
   `session_id = SKILL_UPDATE_SESSION_PREFIX + source`, `skill`, `gate="skill-update"`,
   `skill_digest = <new digest>`, `approvers = SourceConfig.reviewers.to_policy()` (**admin
@@ -125,8 +134,8 @@ from the page itself. If a server does not advertise the extension, fall back to
 * A new or changed skill's files are fetched and verified at refresh time (needed for the bundle
   digest and the fingerprint) and cached; `fetch()` serves the cached approved bundle after the load
   gates and makes no request.
-* `guarded`/`instructions` hold on any fingerprint difference, including removing a tool or script.
-  A first version is "text only" when it has no scripts, allowed tools, servers or per-tool gates.
+* `guarded`/`instructions` hold on any fingerprint difference, including removing a tool or script;
+  `strict` holds on any difference of the file set at all. A first version is "text only" when it has no scripts, allowed tools, servers or per-tool gates.
 * A decision on a review is applied by `hollow.host.stores.decide_and_enqueue` (no outbox row);
   the source also reconciles decided reviews from the approval store on every refresh.
 * `SkillVersionStore` gained `list_versions(source, skill=None)`.

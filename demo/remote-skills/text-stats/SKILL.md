@@ -10,5 +10,5 @@ metadata:
 
 Call the typed tool `mcp__skills__text_stats__word_stats` with `text`. It returns JSON with the
 word, sentence and character counts. The tool is a script shipped inside this remote skill, so
-a `guarded` source holds the skill until a reviewer approves it, and again whenever the script
-changes.
+a `strict` source (the default) holds the skill until a reviewer approves it, and again whenever
+any of its files change.
