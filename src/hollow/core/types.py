@@ -214,6 +214,9 @@ class GateResult:
     # DENY only: may an approval open for this denial? False = a plain refusal even when the gate
     # runs in ASK mode (e.g. a policy server said the denial cannot be requested).
     approvable: bool = True
+    # DENY, approvable only: who may approve THIS denial (e.g. from a policy annotation). None =
+    # the gate's own `approvers`, else the engine default.
+    approvers: ApproverPolicy | None = None
 
     @classmethod
     def allow(cls) -> GateResult:
@@ -228,6 +231,7 @@ class GateResult:
         extensions: Mapping[str, Any] | None = None,
         suggest: Sequence[str] = (),
         approvable: bool = True,
+        approvers: ApproverPolicy | None = None,
     ) -> GateResult:
         return cls(
             Verdict.DENY,
@@ -237,6 +241,7 @@ class GateResult:
             dict(extensions or {}),
             (suggest,) if isinstance(suggest, str) else tuple(suggest),
             approvable,
+            approvers,
         )
 
     @classmethod

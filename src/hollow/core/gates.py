@@ -416,6 +416,7 @@ class GateEngine:
             if grant is not None:
                 gctx = replace(gctx, approval=grant)
         result, failure = await self._call(spec, gctx)
+        asked = result.approvers  # who the denial itself names (policy annotation), if anyone
         if failure:
             mode = _no_ask(mode)  # a broken gate must not be bypassable by approval
         elif result.verdict is Verdict.DENY and mode is OnDeny.ASK and result.approvable:
@@ -426,7 +427,7 @@ class GateEngine:
             GateOutcome(name, result, mode),
             gctx,
             category=failure,
-            approvers=(spec.approvers or self.default_approvers)
+            approvers=(asked or spec.approvers or self.default_approvers)
             if result.verdict is Verdict.PENDING
             else None,
         )
@@ -594,7 +595,7 @@ class GateEngine:
             args=dict(gctx.tool.args) if gctx.tool is not None and spec.scope == "call" else None,
             reason=reason,
             requested_by=req.principal.subject,
-            approvers=spec.approvers or self.default_approvers,
+            approvers=failed.approvers or spec.approvers or self.default_approvers,
             skill_digest=digest,
             expires_at=now + self.approval_ttl_s,
             decision_deadline=now + cfg.decision_deadline_s,

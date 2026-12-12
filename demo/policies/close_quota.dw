@@ -1,0 +1,36 @@
+// close_quota: at most 3 close_stale_tickets per principal per 24 hours, then a manager decides.
+//
+// Gate: dogwood_gates.close_quota (scope: principal, on_deny: ask). See docs/policy-dogwood.md.
+// Request events are recorded when a policy lets them through, so the count below is the number of
+// calls this policy has allowed (running or finished), INCLUDING the one being decided now. That is
+// what makes it safe under concurrency: ten parallel calls cannot all see "2 so far".
+
+@id("allow_by_default")
+permit (principal, action, resource);
+
+// The 4th call in 24 hours is denied, but a denial hollow can remedy: the annotations make it an
+// approval request for a manager. The grant is only an event ("approval") in the history; the
+// `unless` below decides whether it is enough, and only until the next close runs.
+@id("close_quota")
+@hollow_remediation("approval")
+@hollow_approvers("manager")
+@hollow_reason("Three ticket closes were already allowed in the last 24 hours; a manager must approve another.")
+forbid (principal, action == Hollow::Action::"mcp__tickets__close_stale_tickets", resource)
+when temporal {
+    exists (n: Long). (
+        (count for (t: Timepoint). where (
+            formerly within 24h (
+                Hollow::Action::"mcp__tickets__close_stale_tickets"::request{} && tp(t)
+            )
+        )) == n && n >= 4
+    )
+}
+unless temporal {
+    // An approval for exactly this call (same arguments), and no close has completed since.
+    !Hollow::Action::"mcp__tickets__close_stale_tickets"::response{}
+    since within 1h
+    Hollow::Action::"approval"::response{
+        input.call_key: context.input.call_key,
+        input.gate: "close_quota"
+    }
+};

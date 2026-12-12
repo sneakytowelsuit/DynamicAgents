@@ -1,0 +1,17 @@
+// no_exfil: once a secret has been read in this session, nothing may leave through a tool that
+// sends data out. A hard forbid: there is no @hollow_remediation, so no approval lifts it.
+//
+// Gate: dogwood_gates.no_exfil (scope: session, on_deny: halt). The tags come from hollow.yaml
+// `history.tags`: `secret` marks a successful Read of a .env or secrets/ path, `egress` marks the
+// web tools. Hollow stamps them; a policy cannot match globs itself.
+
+@id("allow_by_default")
+permit (principal, action, resource);
+
+@id("no_exfil_after_secret")
+@hollow_reason("A secret was read earlier in this session, so tools that send data out are blocked.")
+forbid (principal, action, resource)
+when { context has input && context.input.tag_egress }
+when temporal {
+    formerly within 24h Hollow::Action::"tag"::response{ input.tag: "secret" }
+};

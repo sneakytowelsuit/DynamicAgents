@@ -1,0 +1,18 @@
+// release_after_tests: release notes are published only after a passing test run in this session
+// within the last hour, and a later failing run takes that back.
+//
+// Gate: dogwood_gates.release_after_tests (scope: session, on_deny: deny). A test run that exits
+// non-zero is an `error` event, a passing one a `response` with output.status 0. (A *denied* run
+// is also replayed as an `error`; run_tests is not gated, so that cannot happen here.)
+
+@id("allow_by_default")
+permit (principal, action, resource);
+
+@id("publish_needs_passing_tests")
+@hollow_reason("Run the tests first (run_tests): publishing needs a passing run in this session within the last hour.")
+forbid (principal, action == Hollow::Action::"mcp__skills__release_notes__publish_notes", resource)
+unless temporal {
+    !Hollow::Action::"mcp__skills__release_notes__run_tests"::error{}
+    since within 1h
+    Hollow::Action::"mcp__skills__release_notes__run_tests"::response{ output.status: 0 }
+};
