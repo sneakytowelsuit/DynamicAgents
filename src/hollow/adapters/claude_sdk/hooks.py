@@ -117,7 +117,7 @@ class HookLogic:
         skill = toolgate.skill_for_tool(st.ledger, st.visible, name)
         d = await self.engine.evaluate_tool(ctx, skill, call)
         if d.allowed:
-            denied = await self.engine.consume(d, ctx) if d.consume else None
+            denied = await self.engine.consume(d, ctx, call) if d.consume else None
             if denied is None:
                 return pre_decision(True)
             d = denied

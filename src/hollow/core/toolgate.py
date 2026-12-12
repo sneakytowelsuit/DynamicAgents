@@ -6,10 +6,12 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from fnmatch import fnmatchcase
 from typing import Any
 
 from hollow.core import problems as P
+from hollow.core.jcs import canonical
 from hollow.core.types import (
     CapabilityLedger,
     Decision,
@@ -23,9 +25,21 @@ MAX_TOOL_ARGS_CHARS = 4000
 
 
 def args_digest(args: Mapping[str, Any] | None) -> str:
-    """sha256 of the canonical JSON args (the key a `call`-scope approval is pinned to)."""
-    canon = json.dumps(args or {}, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(canon.encode()).hexdigest()
+    """sha256 of the RFC 8785 (JCS) canonical JSON args: an INDEX for the approval a `call`-scope
+    grant is pinned to. The grant itself stores the full arguments and consume compares those
+    (`GateEngine.consume`), so a digest collision cannot authorize a different call."""
+    return hashlib.sha256(canonical(_jsonable(args or {})).encode()).hexdigest()
+
+
+def _jsonable(v: Any) -> Any:
+    """Make tool args JSON-like for canonicalization (unknown objects become their str)."""
+    if isinstance(v, Mapping):
+        return {str(k): _jsonable(x) for k, x in v.items()}
+    if isinstance(v, list | tuple):
+        return [_jsonable(x) for x in v]
+    if v is None or isinstance(v, str | int | float | bool | Decimal):
+        return v
+    return str(v)
 
 
 MAX_DETAIL_VALUE_CHARS = 500

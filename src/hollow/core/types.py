@@ -435,6 +435,10 @@ class Approval:
     # TOOL-stage: the operator-declared argument fields (`approver_fields`) of the call that
     # opened this request, verbatim (truncated). Approvers see this; undeclared args never.
     call_details: Mapping[str, Any] | None = None
+    # scope "call": the FULL arguments the grant is bound to (SEP-2848 call binding). Server-side
+    # only: approvers see `call_details`, never this. `args_digest` is just the lookup index;
+    # consume compares these (as JSON values, RFC 8785) against the call being made.
+    args: Mapping[str, Any] | None = field(default=None, repr=False)  # never logged
 
 
 @runtime_checkable
@@ -462,6 +466,7 @@ class ApprovalStore(Protocol):
         tool: str | None = None,
         args_digest: str | None = None,
         call_details: Mapping[str, Any] | None = None,
+        args: Mapping[str, Any] | None = None,
     ) -> Approval:
         """Idempotent while a REQUESTED approval exists for the key
         (session, skill, gate, tool, args_digest). `kind` is stored, not part of the key."""

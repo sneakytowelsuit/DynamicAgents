@@ -44,6 +44,7 @@ class InMemoryApprovalStore:
         tool: str | None = None,
         args_digest: str | None = None,
         call_details: Mapping[str, Any] | None = None,
+        args: Mapping[str, Any] | None = None,
     ) -> Approval:
         async with self._lock:
             existing = self._find(session_id, skill, gate, tool, args_digest)
@@ -70,6 +71,7 @@ class InMemoryApprovalStore:
                 tool=tool,
                 args_digest=args_digest,
                 call_details=dict(call_details) if call_details is not None else None,
+                args=dict(args) if args is not None else None,
             )
             self._approvals[approval.id] = approval
             self._events[approval.id] = asyncio.Event()

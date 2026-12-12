@@ -492,10 +492,10 @@ class Gateway:
         """Use up the call-scope grants right before the downstream call. None = go ahead."""
         if decision is None or not decision.consume or self.engine is None:
             return None
-        denied = await self.engine.consume(decision, handle.request)
+        call = ToolCall(full, args, args_digest(args), name, tool)
+        denied = await self.engine.consume(decision, handle.request, call)
         if denied is None:
             return None
-        call = ToolCall(full, args, args_digest(args), name, tool)
         return await self._tool_refused(
             handle, cap, name, tool, full, args, skill, denied, call, ids, approvers, t0
         )

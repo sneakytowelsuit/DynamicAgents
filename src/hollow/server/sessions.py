@@ -748,6 +748,7 @@ class ControlPlane:
             tool=a.tool,
             args_digest=a.args_digest,
             call_details=a.call_details,
+            args=a.args,
         )
         await self.stores.notifications.resolve(approval_id=a.id, at=now)  # superseded
         await self._summarize(created)
