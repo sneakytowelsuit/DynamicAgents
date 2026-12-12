@@ -34,7 +34,7 @@ The pieces that implement the spec, under `src/hollow/`:
 | `adapters/` | Harness adapters: `claude_sdk/` (Claude Agent SDK, with a pre-tool hook) and `codex/` (OpenAI Codex app-server) |
 | `store/`, `host/` | Stores (memory and Postgres) for sessions, ledgers, approvals, tasks, history, skill versions, and the wiring that builds a host |
 | `policy/` | Policy backends: native Python gates, AuthZEN PDP client, Dogwood runtime and event history |
-| `sources/` | Skill sources: local, git, S3, database, and MCP (SEP-2640) with the update policy |
+| `sources/` | Skill sources: local and MCP (SEP-2640, with the update policy). Git, S3 and database sources are stubs |
 
 Related docs: [`DESIGN.md`](DESIGN.md), [`docs/mcp-compliance.md`](docs/mcp-compliance.md),
 [`docs/policy-authzen.md`](docs/policy-authzen.md), [`docs/policy-dogwood.md`](docs/policy-dogwood.md),
@@ -68,6 +68,46 @@ React chat (OIDC/PKCE) ─▶ control plane (FastAPI, SSE, approvals, audit) ─
                                    │  outbox ─▶ (optional) Temporal workflows                     ├─▶ harness (Claude Agent SDK or Codex)
 Keycloak (users, roles, token exchange)                                                       └─▶ MCP gateway ─▶ tickets (demo)
 ```
+
+## Features, by layer
+
+The earlier feature list, now labelled. "Spec" items are in `spec/`; the others are not.
+
+**Spec**
+
+* **Gates per skill**, declared in `SKILL.md` `metadata`, so files stay valid Agent Skills. A
+  failed gate denies the skill, halts the request, or asks for approval. Gates fail closed.
+* **Per-tool gates**, declared by the operator (`hollow.yaml`) or added by a skill. An approval
+  covers one exact call (used once) or, as a hollow extension, the tool for the rest of the
+  session. Approvers see a summary of the call and any argument fields the operator declared
+  (`approver_fields`), never the other arguments.
+* **Operator overlay** (`skill_gates`): adds gates to any skill, and a skill cannot remove them.
+* **Skills over MCP** (SEP-2640). The default (`strict`) holds first sight and every change for
+  review and makes the skill unavailable until approved. `guarded` is an opt-in profile: text-only
+  updates apply automatically, and an update that changes what a skill can do (tools, servers,
+  gates, scripts) is held while the last approved version keeps serving.
+
+**Reference implementation**
+
+* Errors are RFC 9457 problem details. Resumable sessions. A resume always returns to the
+  platform's own session ID.
+* Role-based access per gate: job levels and functional roles, a separate approver policy per gate,
+  self-approval off by default.
+* Identity mode per MCP tool: `user` (on-behalf-of token exchange), `agent_for_user` (the agent's
+  token plus a hollow-signed actor attestation), `agent` (the agent's own identity). Every call is
+  audited.
+* Policy gates through AuthZEN and Dogwood.
+
+**Demonstration**
+
+* Approvals that survive restarts, can be requested again with a cooldown and a cap, can take
+  effect later, can be snoozed, and can be given in advance for a set time.
+* Privacy: approvers see an agent-written summary that the requester reviews first, never the
+  prompt itself.
+* Durable notifications: reminders, "session needs you" notes and skill-update reviews, stored in
+  Postgres, pushed live and addressable to a role.
+* Routing that predicts which skills a request needs before the main model runs, with Jev first
+  and Haiku as a fallback. Bad backend configuration shows up on `/healthz`.
 
 ## Run it
 
