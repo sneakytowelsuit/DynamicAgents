@@ -1,0 +1,14 @@
+{
+  "description": "Run the project's tests (demo: simulated). Needed before publish_notes.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "suite": {"type": "string", "description": "Suite name, e.g. unit"},
+      "failures": {"type": "integer", "description": "Demo only: how many tests to report as failing"}
+    },
+    "required": ["suite"],
+    "additionalProperties": false
+  },
+  "argv": ["{suite}", "{failures}"],
+  "timeout_s": 15
+}

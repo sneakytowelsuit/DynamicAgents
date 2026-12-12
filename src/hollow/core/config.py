@@ -248,7 +248,7 @@ class DogwoodGateConfig(BaseModel):
     preconditions)."""
 
     model_config = ConfigDict(extra="forbid")
-    policy: str  # path to the .dw policy (relative paths: from the hollow.yaml directory)
+    policy: str  # path to the .dw policy (relative paths: from the working directory, like skills)
     # Whose history the policy sees: principal = every session of the caller, session = this one.
     scope: Literal["principal", "session"] = "principal"
     on_deny: OnDeny = OnDeny.DENY  # ask: a denial the policy marks remediable opens an approval
@@ -403,16 +403,6 @@ def load_config(path: str | Path) -> HollowConfig:
     if not isinstance(data, dict):
         raise ValueError(f"{p}: top level must be a mapping")
     data = apply_env_overrides(data)
-    gates = data.get("dogwood_gates")
-    if isinstance(gates, dict):  # policy paths are relative to the config file, like skills
-        data["dogwood_gates"] = {
-            k: {**g, "policy": str(p.resolve().parent / g["policy"])}
-            if isinstance(g, dict)
-            and isinstance(g.get("policy"), str)
-            and not Path(g["policy"]).is_absolute()
-            else g
-            for k, g in gates.items()
-        }
     return HollowConfig.model_validate(data)
 
 

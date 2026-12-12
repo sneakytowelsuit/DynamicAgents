@@ -495,6 +495,7 @@ demo = [
     { name = "mcp" },
 ]
 dogwood = [
+    { name = "cedarpy" },
     { name = "dogwood-aws" },
 ]
 jev = [
@@ -533,6 +534,7 @@ requires-dist = [
     { name = "anthropic", marker = "extra == 'anthropic'" },
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.32.0" },
     { name = "cedarpy", marker = "extra == 'cedar'", specifier = ">=4.12.2" },
+    { name = "cedarpy", marker = "extra == 'dogwood'", specifier = ">=4.12.2" },
     { name = "cel-python", marker = "extra == 'policy'", specifier = ">=0.5.0" },
     { name = "claude-agent-sdk", marker = "extra == 'claude'" },
     { name = "dogwood-aws", marker = "extra == 'dogwood'", specifier = "==1.2.0" },
