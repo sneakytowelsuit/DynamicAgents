@@ -112,11 +112,13 @@ script_sandbox_network: false   # bwrap only
   gateway's `/proc/<pid>/environ` and everything else the gateway can. The scrubbed env and
   workspace cwd only hide secrets from the environment, not from the filesystem. In that mode
   prefer `HOLLOW_ACTOR_KEY` from a secret store over the dev key file, and keep scripts reviewed.
-* Containers: the image installs bubblewrap, but it needs unprivileged user namespaces. Under the
-  default seccomp profile of docker/rootless podman they are usually blocked, in which case
-  `auto` falls back with the warning above (and `bwrap` would refuse to start). Run the runtime
-  with a profile that allows `clone(CLONE_NEWUSER)` (or `--security-opt seccomp=unconfined`
-  plus `--cap-add SYS_ADMIN` where you accept that) to get the sandbox there.
+* Containers: the image installs bubblewrap, which needs unprivileged user namespaces. In the
+  demo's rootless podman stack they work, but mounting a fresh `/proc` is refused (the
+  container's masked `/proc`). hollow probes the mounts it uses: when only `/proc` fails it runs
+  scripts sandboxed **without** `/proc` (never the gateway's) and logs a warning. Where user
+  namespaces are blocked entirely (some docker/seccomp profiles), `auto` falls back with the
+  warning above and `bwrap` refuses to start; run the runtime with a profile that allows
+  `clone(CLONE_NEWUSER)` to get the sandbox there.
 * The dev key file is created `0600` atomically (its directory `0700`), a looser existing file
   is tightened on load with a warning, and the key is read once at startup into the signer. Scripts
   never receive it in their environment.

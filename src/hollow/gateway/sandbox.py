@@ -68,9 +68,12 @@ def _under(path: Path, roots: Sequence[Path]) -> bool:
 class BwrapSandbox:
     name = "bwrap"
 
-    def __init__(self, bwrap: str, *, network: bool = False):
+    def __init__(self, bwrap: str, *, network: bool = False, proc: bool = True):
         self.bwrap = bwrap
         self.network = network
+        # A fresh /proc needs a mount that rootless containers (podman/docker default masks)
+        # refuse; then the sandbox has no /proc at all, never the gateway's.
+        self.proc = proc
 
     def wrap(
         self, cmd: Sequence[str], *, skill_dir: Path, env: Mapping[str, str], workspace: Path
@@ -94,17 +97,19 @@ class BwrapSandbox:
         for k, v in inner_env.items():
             a += ["--setenv", k, v]
         # /tmp first: a skill directory that lives under it is bound on top afterwards.
-        a += ["--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev"]
+        a += ["--tmpfs", "/tmp", *(["--proc", "/proc"] if self.proc else []), "--dev", "/dev"]
         for p in ro:
             a += ["--ro-bind", str(p), str(p)]
         a += ["--ro-bind", str(skill_dir), str(skill_dir), "--chdir", "/tmp", "--"]
         return Launch([*a, str(real if exe.is_absolute() else exe), *cmd[1:]], inner_env, workspace)
 
 
-def _probe(bwrap: str) -> str | None:
-    """None when bwrap can create the namespaces we need here, else why not."""
+def _probe(bwrap: str, *, proc: bool = True) -> str | None:
+    """None when bwrap can create the namespaces and mounts we need here, else why not.
+    Probes the same mount kinds `wrap` uses (tmpfs, dev and, with `proc`, a fresh /proc)."""
     true = shutil.which("true") or "/bin/true"
-    args = [bwrap, "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/", "--", true]
+    mounts = ["--tmpfs", "/tmp", *(["--proc", "/proc"] if proc else []), "--dev", "/dev"]
+    args = [bwrap, "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/", *mounts, "--", true]
     try:
         r = subprocess.run(args, capture_output=True, timeout=10, check=False)  # noqa: S603
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -124,6 +129,13 @@ def resolve_sandbox(mode: SandboxMode = "auto", *, network: bool = False) -> Scr
     why = "bwrap is not on PATH" if exe is None else _probe(exe)
     if exe is not None and why is None:
         return BwrapSandbox(exe, network=network)
+    if exe is not None and _probe(exe, proc=False) is None:
+        log.warning(
+            "script_sandbox: bwrap cannot mount a fresh /proc here (%s); skill scripts run "
+            "sandboxed without /proc.",
+            why,
+        )
+        return BwrapSandbox(exe, network=network, proc=False)
     if mode == "bwrap":
         raise SandboxUnavailable(f"script_sandbox: bwrap requested but unusable: {why}")
     log.warning(

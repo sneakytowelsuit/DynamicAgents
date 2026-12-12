@@ -141,10 +141,34 @@ def test_auto_falls_back_loudly_when_bwrap_is_missing(monkeypatch, caplog):
 
 def test_auto_falls_back_when_bwrap_cannot_run(monkeypatch, caplog):
     monkeypatch.setattr(sb.shutil, "which", lambda *a, **k: "/bin/bwrap")
-    monkeypatch.setattr(sb, "_probe", lambda exe: "setting up uid map: Permission denied")
+    monkeypatch.setattr(sb, "_probe", lambda exe, **k: "setting up uid map: Permission denied")
     with caplog.at_level(logging.WARNING, logger=sb.log.name):
         assert isinstance(sb.resolve_sandbox("auto"), sb.NoSandbox)
     assert "Permission denied" in caplog.text
+
+
+def test_falls_back_to_no_proc_when_a_fresh_proc_cannot_be_mounted(monkeypatch, caplog):
+    # Rootless podman/docker: user namespaces work but mounting a new /proc is refused.
+    monkeypatch.setattr(sb.shutil, "which", lambda *a, **k: "/bin/bwrap")
+    monkeypatch.setattr(
+        sb, "_probe", lambda exe, proc=True: "Can't mount proc on /proc" if proc else None
+    )
+    for mode in ("auto", "bwrap"):
+        with caplog.at_level(logging.WARNING, logger=sb.log.name):
+            s = sb.resolve_sandbox(mode)
+        assert isinstance(s, sb.BwrapSandbox) and s.proc is False
+    assert "without /proc" in caplog.text
+    launch = s.wrap(["/bin/true"], skill_dir=Path("/"), env={}, workspace=Path("/tmp"))
+    assert "--proc" not in launch.argv
+
+
+@needs_bwrap
+async def test_bwrap_without_proc_still_hides_the_key_and_gateway(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOLLOW_ACTOR_KEY", "PEM-IN-GATEWAY-ENV")
+    out = await run_probe(tmp_path, sb.BwrapSandbox(shutil.which("bwrap"), proc=False))
+    assert "secret DENIED" in out and "PRIVATE-KEY-MATERIAL" not in out
+    assert "own READ skill-data" in out and "ppid-environ hidden" in out
+    assert "PEM-IN-GATEWAY-ENV" not in out
 
 
 def test_explicit_bwrap_refuses_to_start_without_it(monkeypatch):
