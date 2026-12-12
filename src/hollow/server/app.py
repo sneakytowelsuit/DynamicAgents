@@ -53,6 +53,7 @@ from hollow.server.sessions import (
     public,
 )
 from hollow.sources.factory import mcp_source_names, review_source_names
+from hollow.sources.origin import origin_of
 from hollow.summarize import build_summarizer
 
 log = logging.getLogger(__name__)
@@ -339,6 +340,8 @@ def create_app(
                 {
                     "name": m.name,
                     "description": m.description,
+                    "source": m.source,
+                    "origin": origin_of(m),  # the MCP server label; None for a local skill
                     "requires": list(requires),
                     "on_deny": mode.value if mode else None,
                 }

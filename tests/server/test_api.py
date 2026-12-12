@@ -35,6 +35,8 @@ def test_health_and_auth(server: Server):
         {
             "name": "deploy-prod",
             "description": "Deploy to production.",
+            "source": "local",
+            "origin": None,
             "requires": ["release_ok"],
             "on_deny": "ask",
         }

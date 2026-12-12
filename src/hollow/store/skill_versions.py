@@ -4,7 +4,8 @@ the review state of each version. Memory and Postgres implementations behave ide
 
 `record` is an upsert that never changes `state`: a version already known keeps its state (an
 approved version cannot be reset to held by being offered again, a rejected one stays rejected)
-and only its `fetched_at` (and `approval_id`, when given) move. `current_approved` is the
+and only its `fetched_at` (and `approval_id`, when given) move. States: approved, held, rejected
+and revoked (an approved version a changed one superseded under `strict`). `current_approved` is the
 approved version most recently offered by the source, so a source that reverts to an older
 approved version serves it again.
 """
@@ -15,13 +16,13 @@ import base64
 import time
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any, Literal
+from typing import Any
 
 import asyncpg
 
-from hollow.core.types import CapabilityFingerprint, SkillBundle, SkillVersion
+from hollow.core.types import CapabilityFingerprint, SkillBundle, SkillVersion, SkillVersionState
 
-State = Literal["approved", "held", "rejected"]
+State = SkillVersionState
 
 
 def fingerprint_to_json(fp: CapabilityFingerprint) -> dict[str, Any]:

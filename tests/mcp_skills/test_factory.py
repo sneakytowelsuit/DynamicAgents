@@ -20,7 +20,7 @@ def config(remote: Remote, **src) -> HollowConfig:
     return HollowConfig(
         skills=[
             SourceConfig(type="local", path="skills"),
-            SourceConfig(type="mcp", server="skill-registry", **src),
+            SourceConfig(type="mcp", server="skill-registry", **{"trust": "guarded", **src}),
         ],
         mcp_servers=[McpServerConfig(name="skill-registry", url=remote.url, identity="agent")],
     )

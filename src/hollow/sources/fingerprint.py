@@ -1,8 +1,8 @@
 """Capability fingerprints of skill bundles, their diffs, and the policy a source applies.
 
 A fingerprint is what a skill version can DO (tools, servers, gates, scripts), independent of
-its prose (docs/wave4.md section 2). A source in `guarded` mode applies text-only updates
-automatically and holds the rest for review, so `describe_change` is what the reviewer reads.
+its prose (docs/wave4.md section 2). `describe_change` is what a reviewer reads. A `strict`
+source holds every change; `guarded` applies text-only updates and holds the rest.
 """
 
 from __future__ import annotations
@@ -26,6 +26,9 @@ SCRIPTS_DIR = "scripts"
 SCRIPT_SUFFIXES = frozenset({".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".ts", ".rb", ".pl"})
 #: The built-in gateway server that exposes typed skill-script tools (hollow.gateway.skilltools).
 BUILTIN_SKILLS_SERVER = "skills"
+#: Frontmatter fields the host or its harness would act on declaratively (SEP-2640 "No implicit
+#: local execution" (a): hosts MUST ignore or approval-gate them). Always removed.
+DECLARATIVE_EXEC_FIELDS = ("hooks",)
 
 
 def is_script(rel: str, data: bytes = b"") -> bool:
@@ -144,7 +147,9 @@ def apply_policy(
     allowed_servers: Iterable[str],
 ) -> PolicyResult:
     """What a source lets through. Policy can only get STRICTER than the remote asked for:
-    * `instructions` trust strips every script (and with it the typed tools they back);
+    * `instructions` trust strips every script (and with it the typed tools they back) and
+      every `allowed-tools` entry and `hollow-mcp` server: it never grants anything;
+    * declarative-execution fields (`hooks`) are always removed;
     * `allowed-tools` entries and `hollow-mcp` servers outside `allowed_servers` are dropped
       (the skill's own built-in script tools `mcp__skills__<skill>__*` stay, unless scripts
       were stripped).
@@ -160,9 +165,12 @@ def apply_policy(
             notes.append(f"stripped script {rel} (trust: instructions)")
 
     keep_tools: list[str] = []
+    no_grants = trust == "instructions"
     for pat in manifest.allowed_tools:
         server = _server_of(pat)
-        if server is None:
+        if no_grants:
+            notes.append(f"dropped allowed-tools {pat!r} (trust: instructions)")
+        elif server is None:
             keep_tools.append(pat)
         elif _own_skill_tool(manifest.name, pat) and any(is_script(r, d) for r, d in out.items()):
             keep_tools.append(pat)
@@ -171,24 +179,46 @@ def apply_policy(
         else:
             notes.append(f"dropped allowed-tools {pat!r}: server {server!r} is not allowed")
     servers = mcp_servers_of(manifest)
-    keep_servers = [s for s in servers if s in allowed]
+    keep_servers = [] if no_grants else [s for s in servers if s in allowed]
     for s in servers:
-        if s not in allowed:
+        if no_grants:
+            notes.append(f"dropped hollow-mcp server {s!r} (trust: instructions)")
+        elif s not in allowed:
             notes.append(f"dropped hollow-mcp server {s!r}: not in allowed_servers")
+    declarative = _declarative_fields(out[SKILL_FILE])
+    for f in declarative:
+        notes.append(f"dropped frontmatter field {f!r}: declarative execution is never honored")
 
-    if notes and (
-        tuple(keep_tools) != manifest.allowed_tools or tuple(keep_servers) != tuple(servers)
+    if (
+        tuple(keep_tools) != manifest.allowed_tools
+        or tuple(keep_servers) != tuple(servers)
+        or declarative
     ):
-        out[SKILL_FILE] = _rewrite_frontmatter(out[SKILL_FILE], keep_tools, keep_servers)
+        out[SKILL_FILE] = _rewrite_frontmatter(
+            out[SKILL_FILE], keep_tools, keep_servers, drop=declarative
+        )
     for n in notes:
         log.warning("skill %s: %s", manifest.name, n)
     return PolicyResult(out, notes)
 
 
-def _rewrite_frontmatter(raw: bytes, allowed_tools: list[str], servers: list[str]) -> bytes:
+def _declarative_fields(skill_md: bytes) -> list[str]:
+    try:
+        yaml_text, _ = split_frontmatter(skill_md.decode("utf-8"))
+        data = yaml.safe_load(yaml_text) or {}
+    except (ValueError, UnicodeDecodeError, yaml.YAMLError):
+        return []
+    return [f for f in DECLARATIVE_EXEC_FIELDS if isinstance(data, dict) and f in data]
+
+
+def _rewrite_frontmatter(
+    raw: bytes, allowed_tools: list[str], servers: list[str], *, drop: Iterable[str] = ()
+) -> bytes:
     text = raw.decode("utf-8")
     yaml_text, body = split_frontmatter(text)
     data = yaml.safe_load(yaml_text) or {}
+    for f in drop:
+        data.pop(f, None)
     if "allowed-tools" in data:
         if allowed_tools:
             data["allowed-tools"] = " ".join(allowed_tools)

@@ -69,6 +69,9 @@ def serve(tmp_path: Path, *, advertise: bool = True, copy_demo: bool = True) -> 
 
 def make_source(remote: Remote, stores: Any, **kw: Any) -> McpSkillSource:
     kw.setdefault("name", "mcp:skills")
+    # Most of the suite exercises the opt-in `guarded` matrix; strict (the default) has
+    # tests/mcp_skills/test_strict.py.
+    kw.setdefault("trust", "guarded")
     return McpSkillSource(
         server=remote.spec(),
         versions=stores.skill_versions,

@@ -1032,10 +1032,18 @@ class NotificationStore(Protocol):
 # Remote skill versions (wave 4, docs/wave4.md §2): SEP-2640 skills over MCP
 # ---------------------------------------------------------------------------
 
-#: trusted: every update applies (audited). guarded (default): text-only updates apply;
-#: capability changes are held for review while the last approved version keeps serving.
-#: instructions: like guarded, and scripts never run.
-TrustMode = Literal["trusted", "guarded", "instructions"]
+#: strict (default, SEP-2640): any change to a skill's file set or a file digest revokes its prior
+#: approval; the new version is held and the skill is unavailable until a reviewer approves it.
+#: First sight needs approval too, so `allowed-tools` is never granted unapproved.
+#: The rest are opt-in DEVIATIONS (docs/mcp-skills.md "Deviations"). guarded: text-only updates
+#: apply, capability changes are held while the last approved version keeps serving. trusted:
+#: updates apply except ones that widen the `allowed-tools` grant. instructions: like guarded,
+#: with scripts, `allowed-tools` and MCP servers always stripped (never grants anything).
+TrustMode = Literal["strict", "trusted", "guarded", "instructions"]
+
+#: approved: servable. held: awaiting review. rejected: never offered again. revoked: was
+#: approved, then a changed version revoked it (strict); it is held again if the remote offers it.
+SkillVersionState = Literal["approved", "held", "rejected", "revoked"]
 
 
 @dataclass(frozen=True)
@@ -1057,7 +1065,7 @@ class SkillVersion:
     skill: str
     digest: str  # bundle digest (SkillManifest.digest)
     fingerprint: CapabilityFingerprint
-    state: Literal["approved", "held", "rejected"]
+    state: SkillVersionState
     fetched_at: float
     approval_id: str | None = None  # the kind="skill_update" approval for a held version
     decided_by: str | None = None
@@ -1065,8 +1073,8 @@ class SkillVersion:
 
 @runtime_checkable
 class SkillVersionStore(Protocol):
-    """Content-addressed cache of remote skill bundles + their review state, so a held update
-    never takes the last approved version offline ("stale-while-review")."""
+    """Content-addressed cache of remote skill bundles + their review state (under `guarded` a
+    held update does not take the last approved version offline: "stale-while-review")."""
 
     async def put_bundle(self, source: str, bundle: SkillBundle) -> None: ...
 
@@ -1083,7 +1091,7 @@ class SkillVersionStore(Protocol):
         source: str,
         skill: str,
         digest: str,
-        state: Literal["approved", "held", "rejected"],
+        state: SkillVersionState,
         *,
         decided_by: str | None = None,
     ) -> SkillVersion: ...

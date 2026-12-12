@@ -4,15 +4,17 @@ skills:
     path: skills
   # Skills delivered over MCP (SEP-2640), docs/mcp-skills.md. The demo server serves
   # demo/remote-skills; editing a file there publishes a new version.
-  #   trust: guarded      text-only updates apply; scripts/tools/gates changes are held for review
-  #                       while the last approved version keeps serving.
+  #   trust: strict       (default, SEP-2640) first sight and ANY change is held for review; a changed
+  #                       file set revokes the prior approval, so the skill is unavailable until
+  #                       re-approved. Opt-in deviations: guarded | trusted | instructions
+  #                       (docs/mcp-skills.md "Deviations").
   #   reviewers:          admin only (the default). To delegate, e.g.:
   #                         reviewers: { roles: [skill-reviewer], min_level: null }
   #   allowed_servers:    mcp_servers a remote skill may reference; anything else is dropped.
   - type: mcp
     server: skill-registry
     name: demo-skills
-    trust: guarded
+    trust: strict
     refresh_s: 60
     allowed_servers: [tickets]
 

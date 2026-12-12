@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 
 from hollow.core.skills import SKILL_FILE, SkillParseError, parse_skill_md, validate_skill_name
 from hollow.core.types import SkillBundle, SkillManifest
+from hollow.sources.origin import origin_of, tag_skill_md
 
 log = logging.getLogger(__name__)
 
@@ -110,7 +111,10 @@ def materialize(
             raise SkillSourceError(f"refusing to write through symlink {skill_dir}")
         if skill_dir.exists():
             shutil.rmtree(skill_dir)
+        origin = origin_of(bundle.manifest)
         for rel, data in bundle.files.items():
+            if origin is not None and rel == SKILL_FILE:
+                data = tag_skill_md(data, origin)  # the model must see where it came from
             target = skill_dir.joinpath(*check_relpath(rel).parts)
             target.parent.mkdir(parents=True, exist_ok=True)
             if not is_within(target.parent, skill_dir):  # defence in depth; check_relpath

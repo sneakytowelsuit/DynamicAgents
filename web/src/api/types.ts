@@ -11,6 +11,10 @@ export interface Me {
 export interface SkillInfo {
   name: string
   description: string
+  /** the skill source's name */
+  source?: string
+  /** the MCP server a remote (SEP-2640) skill came from; null for a local skill */
+  origin?: string | null
   requires: string[]
   on_deny: string | null
 }

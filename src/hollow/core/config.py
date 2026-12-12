@@ -45,7 +45,7 @@ class SourceConfig(BaseModel):
     # --- type: mcp ---
     server: str | None = None
     name: str | None = None  # SkillSource.name; defaults to "mcp:<server>"
-    trust: TrustMode = "guarded"
+    trust: TrustMode = "strict"  # SEP-2640; guarded/trusted/instructions are opt-in deviations
     # Who reviews held updates. Admin-only today; set roles/min_level per source to delegate.
     reviewers: ApproverConfig = Field(default_factory=ApproverConfig)
     refresh_s: float = Field(default=300.0, gt=0)  # how often skills/list is re-read

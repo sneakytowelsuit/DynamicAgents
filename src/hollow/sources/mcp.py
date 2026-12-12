@@ -11,11 +11,16 @@ How it works
   identified by `compute_digest` of its files, the same algorithm local skills use, so user
   approvals pin the exact files. Versions and their bundles are cached by content in the
   `SkillVersionStore`.
-* **Trust modes** decide whether a new version is served at once (`trusted`, or text-only under
-  `guarded`/`instructions`) or HELD for review (a capability change). While a version is held
-  the last approved one keeps being served (stale-while-review). A review is an approval with
+* **Trust modes** decide whether a new version is served at once or HELD for review. `strict`
+  (the default, SEP-2640) holds EVERY new version, first sight included, and revokes the prior
+  approval of the skill: it is not served until a reviewer approves the new version. The opt-in
+  deviations: `guarded` and `instructions` apply text-only updates and hold capability changes
+  while the last approved version keeps being served (stale-while-review); `trusted` applies
+  everything except a widened `allowed-tools`/server grant. A review is an approval with
   `kind="skill_update"`; deciding it flips the version's state (`hollow.host.stores`), and this
   source picks the new state up from the store on its next `list_skills()`.
+* **Origin.** Served manifests and materialized SKILL.md carry the server label
+  (`hollow.sources.origin`), so a model and the UI can tell them from local skills.
 * **Routing vs loading.** `list_skills()` returns level-1 manifests (they feed routing).
   `fetch()` is called by the runtime only after the load gates passed; it serves the cached,
   digest-checked bundle of the approved version.
@@ -67,6 +72,7 @@ from hollow.sources.base import (
     compute_digest,
 )
 from hollow.sources.fingerprint import apply_policy, describe_change, fingerprint, is_text_only
+from hollow.sources.origin import tag_manifest
 from hollow.sources.skills_sep import (
     RemoteSkill,
     SkillsClient,
@@ -91,7 +97,7 @@ class McpSkillSource:
         approvals: ApprovalStore,
         broker: CredentialBroker,
         reviewers: ApproverPolicy | None = None,
-        trust: TrustMode = "guarded",
+        trust: TrustMode = "strict",
         allowed_servers: Sequence[str] = (),
         refresh_s: float = 300.0,
         connector: Connector = http_connector,
@@ -143,7 +149,8 @@ class McpSkillSource:
         if compute_digest(bundle.files) != cur.digest:
             raise SkillVerificationError(f"skill {name!r}: cached bundle does not match its digest")
         await self._audit("skill/fetch", {"skill": name, "digest": cur.digest}, "allowed")
-        return bundle
+        # files stay byte-exact (digest); the manifest carries the origin tag for `materialize`
+        return dataclasses.replace(bundle, manifest=tag_manifest(bundle.manifest, self.server.name))
 
     # -- refresh -----------------------------------------------------------------------------
 
@@ -190,6 +197,17 @@ class McpSkillSource:
             for e in errors:
                 log.warning("skill source %s: ignoring invalid entry: %s", self.name, e)
             listed = names_unique(entries)
+            if len(listed) < len(entries):
+                dupes = sorted({e.name for e in entries} - {e.name for e in listed})
+                # SEP: names are labels; hollow keys skills by name, so the first entry per name
+                # is kept. Not silent: logged and audited.
+                log.warning(
+                    "skill source %s: several entries share a name; kept the first of each: %s",
+                    self.name, ", ".join(dupes),
+                )  # fmt: skip
+                await self._audit(
+                    "skills/list", {}, "allowed", note=f"name collision, first kept: {dupes}"
+                )
             for entry in listed:
                 try:
                     await self._observe(sc, entry)
@@ -245,32 +263,92 @@ class McpSkillSource:
             if known.state == "rejected":
                 log.info("skill %s@%s was rejected; not offered again", entry.name, digest[:12])
                 return
-            await self.versions.record(dataclasses.replace(known, fetched_at=now))
-            if known.state == "held":
-                await self._ensure_review(known, await self._baseline(entry.name))
+            known = await self.versions.record(dataclasses.replace(known, fetched_at=now))
+            if known.state == "revoked":  # offered again after a newer version superseded it
+                await self._settle(known, fp, await self._baseline(entry.name), fresh=True)
+            elif known.state == "held":
+                await self._hold(known, await self._baseline(entry.name))
             return
 
         await self.versions.put_bundle(self.name, bundle)
         baseline = await self._baseline(entry.name)
-        state, why = self._decide(baseline, fp)
+        state, _ = self._decide(baseline, fp)
         version = await self.versions.record(
             SkillVersion(self.name, entry.name, digest, fp, state, now)
         )
+        await self._settle(version, fp, baseline)
+
+    async def _settle(
+        self,
+        version: SkillVersion,
+        fp: CapabilityFingerprint,
+        baseline: SkillVersion | None,
+        *,
+        fresh: bool = False,
+    ) -> None:
+        """Apply the trust decision to `version` (just recorded, or a revoked one offered again;
+        `fresh`: its earlier, now void approval must not be reused, so a new review opens)."""
+        state, why = self._decide(baseline, fp)
+        if version.state != state:
+            version = await self.versions.set_state(self.name, version.skill, version.digest, state)
         if state == "approved":
             await self._audit(
                 "skill/apply",
-                {"skill": entry.name, "digest": digest},
+                {"skill": version.skill, "digest": version.digest},
                 "allowed",
                 note=f"{why}; {describe_change(baseline.fingerprint if baseline else None, fp)}",
             )
-            log.info("skill %s@%s applied (%s)", entry.name, digest[:12], why)
+            log.info("skill %s@%s applied (%s)", version.skill, version.digest[:12], why)
         else:
-            log.warning("skill %s@%s held for review: %s", entry.name, digest[:12], why)
-            await self._ensure_review(version, baseline)
+            log.warning("skill %s@%s held for review: %s", version.skill, version.digest[:12], why)
+            await self._hold(version, baseline, fresh=fresh)
+
+    async def _hold(
+        self, version: SkillVersion, baseline: SkillVersion | None, *, fresh: bool = False
+    ) -> None:
+        """A held version: open its review and, under `strict`, revoke what it supersedes."""
+        if self.trust == "strict":
+            await self._revoke_approved(version.skill, keep=version.digest)
+        await self._ensure_review(version, baseline or await self._diff_base(version), fresh=fresh)
+
+    async def _revoke_approved(self, skill: str, *, keep: str) -> None:
+        """SEP-2640 content-bound approval: a different file set or digest revokes the prior
+        approval, so nothing of the skill is served until the new version is approved."""
+        for v in await self.versions.list_versions(self.name, skill):
+            if v.state == "approved" and v.digest != keep:
+                await self.versions.set_state(self.name, skill, v.digest, "revoked")
+                await self._audit(
+                    "skill/revoke",
+                    {"skill": skill, "digest": v.digest},
+                    "allowed",
+                    note=f"superseded by {keep[:12]}, which awaits review",
+                )
+                log.warning("skill %s@%s: approval revoked (strict)", skill, v.digest[:12])
+
+    async def _diff_base(self, version: SkillVersion) -> SkillVersion | None:
+        """What a reviewer's diff compares against: the approved version, or, once strict
+        revoked it, the most recent version that was."""
+        cur = await self._baseline(version.skill)
+        if cur is not None and cur.digest != version.digest:
+            return cur
+        older = [
+            v
+            for v in await self.versions.list_versions(self.name, version.skill)
+            if v.state == "revoked" and v.digest != version.digest
+        ]
+        return older[-1] if older else None
 
     def _decide(self, baseline: SkillVersion | None, fp: CapabilityFingerprint) -> tuple[str, str]:
-        """(state, why) for a version never seen before, per the table in docs/wave4.md."""
+        """(state, why) for a version being decided, per the table in docs/mcp-skills.md."""
+        if self.trust == "strict":
+            if baseline is None:
+                return "held", "first sight: approval required before any grant applies"
+            return "held", "file set or digest changed: the prior approval is revoked"
         if self.trust == "trusted":
+            old_tools = baseline.fingerprint.allowed_tools if baseline else frozenset()
+            old_servers = baseline.fingerprint.mcp_servers if baseline else frozenset()
+            if fp.allowed_tools - old_tools or fp.mcp_servers - old_servers:
+                return "held", "grants new allowed-tools or servers: approval required"
             return "approved", "trusted source"
         if baseline is None:
             if is_text_only(fp):
@@ -309,15 +387,27 @@ class McpSkillSource:
 
     # -- reviews ------------------------------------------------------------------------------
 
-    async def _ensure_review(self, version: SkillVersion, baseline: SkillVersion | None) -> None:
-        """Make sure a held version has an open `skill_update` approval."""
-        if version.approval_id:
+    async def _ensure_review(
+        self, version: SkillVersion, baseline: SkillVersion | None, *, fresh: bool = False
+    ) -> None:
+        """Make sure a held version has an open `skill_update` approval. `fresh` ignores the
+        version's earlier approval (a revoked version offered again needs a new decision)."""
+        if version.approval_id and not fresh:
             existing = await self.approvals.get(version.approval_id)
             if existing is not None and existing.state is ApprovalState.REQUESTED:
                 return
             if existing is not None and existing.state is not ApprovalState.EXPIRED:
                 return  # decided: _reconcile_reviews applies it
         summary = describe_change(baseline.fingerprint if baseline else None, version.fingerprint)
+        grant = sorted(version.fingerprint.allowed_tools)
+        if self.trust == "strict":
+            meanwhile = (
+                "Its previous approval is revoked: the skill is not served until this is decided."
+            )
+            if grant:
+                meanwhile += f" Approving also grants allowed-tools: {', '.join(grant)}."
+        else:
+            meanwhile = "The last approved version stays in use until this is decided."
         shown = f"{self.name}/{version.skill}: {summary}"
         approval = await self.approvals.request(
             session_id=self._session_id,
@@ -326,7 +416,7 @@ class McpSkillSource:
             reason=(
                 f"Remote skill {version.skill!r} from {self.name} changed "
                 f"({(baseline.digest[:8] if baseline else 'none')} -> {version.digest[:8]}): "
-                f"{summary}. The last approved version stays in use until this is decided."
+                f"{summary}. {meanwhile}"
             ),
             requested_by=self._session_id,
             approvers=self.reviewers,
@@ -397,7 +487,9 @@ class McpSkillSource:
                     self.name, v.skill, v.digest, "rejected", decided_by=a.decided_by
                 )
             elif a.state is ApprovalState.EXPIRED:
-                await self._ensure_review(v, await self._baseline(v.skill))
+                await self._ensure_review(
+                    v, await self._baseline(v.skill) or await self._diff_base(v)
+                )
 
     # -- serving ------------------------------------------------------------------------------
 
@@ -412,8 +504,9 @@ class McpSkillSource:
         if bundle is None:
             log.error("skill %s@%s: approved bundle missing from the cache", name, cur.digest[:12])
             return None
-        self._served[name] = (cur.digest, bundle.manifest)
-        return bundle.manifest
+        tagged = tag_manifest(bundle.manifest, self.server.name)
+        self._served[name] = (cur.digest, tagged)
+        return tagged
 
     # -- audit --------------------------------------------------------------------------------
 

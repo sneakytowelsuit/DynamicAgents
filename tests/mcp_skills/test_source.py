@@ -31,6 +31,11 @@ async def names(src) -> dict[str, str]:
     return {m.name: m.digest for m in await src.list_skills()}
 
 
+async def approve_pending(stores: Stores) -> None:
+    for a in await reviews(stores, ApprovalState.REQUESTED):
+        await grant(stores, a)
+
+
 async def grant(stores: Stores, a, granted=True):
     from hollow.core.types import Principal, RoleHierarchy
     from hollow.host.stores import decide_and_enqueue
@@ -59,10 +64,14 @@ async def test_guarded_first_sight_text_only_applies_and_script_is_held(remote, 
         await src.fetch("text-stats")
 
 
-async def test_trusted_applies_everything_and_audits_it(remote, stores) -> None:
+async def test_trusted_applies_updates_audited_but_holds_a_grant_for_approval(
+    remote, stores
+) -> None:
     src = make_source(remote, stores, trust="trusted", allowed_servers=["skills"])
-    assert set(await names(src)) == {"style-guide", "text-stats"}
-    assert await reviews(stores) == []
+    # text-stats' allowed-tools grants its script tool: SEP-2640 needs approval for that grant
+    assert set(await names(src)) == {"style-guide"}
+    (review,) = await reviews(stores, ApprovalState.REQUESTED)
+    assert review.skill == "text-stats" and "adds tool" in review.summary
     audit = await stores.audit.query(session_id=f"skill-source:{SRC}")
     assert {r.tool for r in audit} >= {"skills/list", "resources/read", "skill/apply"}
     assert all(r.requester == "hollow-agent" for r in audit)
@@ -71,11 +80,11 @@ async def test_trusted_applies_everything_and_audits_it(remote, stores) -> None:
 async def test_listing_digest_equals_the_bundle_digest_local_skills_use(remote, stores) -> None:
     src = make_source(remote, stores, trust="trusted")
     listed = {m.name: m for m in await src.list_skills()}
-    bundle = await src.fetch("text-stats")
-    assert bundle.manifest.digest == listed["text-stats"].digest == compute_digest(bundle.files)
+    bundle = await src.fetch("style-guide")
+    assert bundle.manifest.digest == listed["style-guide"].digest == compute_digest(bundle.files)
     on_disk = {
-        p.relative_to(remote.root / "text-stats").as_posix(): p.read_bytes()
-        for p in (remote.root / "text-stats").rglob("*")
+        p.relative_to(remote.root / "style-guide").as_posix(): p.read_bytes()
+        for p in (remote.root / "style-guide").rglob("*")
         if p.is_file()
     }
     assert bundle.files == on_disk  # byte-exact, nothing rewritten without a policy drop
@@ -172,17 +181,26 @@ async def test_removing_a_gate_is_a_capability_change(remote, stores) -> None:
 
 
 async def test_trusted_applies_capability_changes_automatically(remote, stores) -> None:
-    src = make_source(remote, stores, trust="trusted")
+    src = make_source(remote, stores, trust="trusted", allowed_servers=["tickets"])
+    await src.list_skills()
+    await approve_pending(stores)  # the grant of text-stats' script tool, once
     before = (await names(src))["text-stats"]
-    remote.write(TS_SCRIPT, TEXT_STATS_V2_SCRIPT)
+    remote.write(TS_SCRIPT, TEXT_STATS_V2_SCRIPT)  # same grant: applies without a review
     await src.refresh()
     assert (await names(src))["text-stats"] != before
-    assert await reviews(stores) == []
+    assert await reviews(stores, ApprovalState.REQUESTED) == []
     audit = await stores.audit.query(session_id=f"skill-source:{SRC}")
-    assert sum(1 for r in audit if r.tool == "skill/apply") >= 3  # 2 first versions + the update
+    assert sum(1 for r in audit if r.tool == "skill/apply") >= 2  # style-guide + the update
+    # widening the grant is held, and the previous version keeps serving
+    remote.write(
+        TS_MD, remote.read(TS_MD).replace("allowed-tools: ", "allowed-tools: mcp__tickets__whoami ")
+    )
+    await src.refresh()
+    (rev,) = await reviews(stores, ApprovalState.REQUESTED)
+    assert "adds tool mcp__tickets__whoami" in rev.summary
 
 
-async def test_instructions_mode_strips_scripts_and_follows_guarded_otherwise(
+async def test_instructions_mode_never_grants_tools_and_follows_guarded_otherwise(
     remote, stores
 ) -> None:
     src = make_source(remote, stores, trust="instructions", allowed_servers=["tickets"])
@@ -192,18 +210,27 @@ async def test_instructions_mode_strips_scripts_and_follows_guarded_otherwise(
     assert not [r for r, d in b.files.items() if is_script(r, d)]
     assert "scripts/word_stats.py" not in b.files
     assert b.manifest.allowed_tools == ()  # its own script tool died with the script
-    # a script change is invisible (stripped); a capability change is held
+    # a script change is invisible (stripped); a gate change is held
     remote.write(TS_SCRIPT, TEXT_STATS_V2_SCRIPT)
     await src.refresh()
     assert await reviews(stores) == []
     remote.write(
-        TS_MD, remote.read(TS_MD).replace("allowed-tools: mcp__skills__text_stats__word_stats",
-                                          "allowed-tools: mcp__tickets__whoami")
-    )  # fmt: skip
+        TS_MD, remote.read(TS_MD).replace("metadata:", 'metadata:\n  hollow-requires: "on_vpn"')
+    )
     await src.refresh()
     (rev,) = await reviews(stores, ApprovalState.REQUESTED)
-    assert "adds tool mcp__tickets__whoami" in rev.summary
-    assert (await src.fetch("text-stats")).manifest.allowed_tools == ()  # stale-while-review
+    assert "adds gate on_vpn" in rev.summary
+    # a remote that adds allowed-tools / servers gets nothing, even from an allowed server
+    remote.write(
+        SG,
+        "---\nname: style-guide\ndescription: d\nallowed-tools: mcp__tickets__whoami Read\n"
+        'metadata:\n  hollow-mcp: "tickets"\n---\nbody\n',
+    )
+    await src.refresh()
+    (m,) = [m for m in await src.list_skills() if m.name == "style-guide"]
+    assert m.allowed_tools == () and "hollow-mcp" not in m.metadata
+    assert await src.fetch("style-guide") is not None
+    assert b"whoami" not in (await src.fetch("style-guide")).files["SKILL.md"]
 
 
 async def test_remote_reverting_to_an_approved_version_serves_it_again(remote, stores) -> None:
@@ -274,6 +301,8 @@ async def test_allowed_servers_drop_tools_and_servers_and_are_logged(
     )
     src = make_source(remote, stores, trust="trusted", allowed_servers=["tickets"])
     with caplog.at_level(logging.WARNING):
+        await src.list_skills()
+        await approve_pending(stores)  # a trusted source still needs the allowed-tools grant OK'd
         (m,) = [m for m in await src.list_skills() if m.name == "style-guide"]
     assert m.allowed_tools == ("mcp__tickets__whoami", "Read")
     assert m.metadata["hollow-mcp"] == "tickets"
@@ -304,6 +333,8 @@ async def test_own_script_tool_is_kept_but_another_skills_script_tool_is_not(
         ),
     )
     src = make_source(remote, stores, trust="trusted")
+    await src.list_skills()
+    await approve_pending(stores)
     (m,) = [m for m in await src.list_skills() if m.name == "text-stats"]
     assert m.allowed_tools == ("mcp__skills__text_stats__word_stats",)
 
