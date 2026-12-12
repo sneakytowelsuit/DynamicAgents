@@ -16,6 +16,36 @@ This repository has three layers. Only the first is the proposal.
 
 Status of the spec: draft, personal proposal, not affiliated with the MCP or Agent Skills projects.
 
+## Status and outstanding work
+
+As of 2026-12-12. Verified: about 900 Python tests and 50 web tests pass, and the container stack
+(Podman, Postgres, Keycloak, Temporal, Claude model) passes these end-to-end runs:
+per-tool gating, strict remote skills, AuthZEN/Cedar rules, durable notifications, and the
+client-attribute bypass fix.
+
+Outstanding:
+
+- **Codex adapter is not yet run against a live model.** It is unit-tested, and it has been run
+  against the real `codex app-server` 0.167.1 binary with no model attached. A live run needs a
+  login to hollow's own Codex home (see [`docs/harness-codex.md`](docs/harness-codex.md)). Known
+  gaps versus the Claude adapter are listed there. The main ones: there is no `defer`, so after
+  an approval the model has to retry the call; and the shell should stay `off`.
+- **The Dogwood deny path is shown by tests only.** Live, the model followed the skill and ran
+  the tests before publishing, so only the allow path has been exercised end to end.
+- **mise support is in progress.** It is not on `main` yet. Until it lands, use Nix or the
+  containers below.
+- **The implementation still differs from the spec in places**, all listed in the spec's
+  conformance section ([`spec/hollow-skill-gating.md`](spec/hollow-skill-gating.md)):
+  - A malformed `hollow-tool-requires` entry is skipped, rather than the skill failing to load.
+  - Plain Python `ask` gates accept a granted approval without re-evaluating. AuthZEN and Dogwood
+    gates re-evaluate.
+  - Remote skill files are fetched at listing time, not on load.
+- **Remote demo skills start out held for review.** That is the `strict` default. Log in as an
+  admin (`erin`) and approve `text-stats` and `style-guide` before using them
+  ([`docs/mcp-skills.md`](docs/mcp-skills.md)).
+- **`tests/router/test_live.py::test_live_jev` needs a valid `TYPESAFE_API_KEY`.** It fails
+  without one; deselect it.
+
 ## Spec
 
 [`spec/hollow-skill-gating.md`](spec/hollow-skill-gating.md) is the specification.
