@@ -97,10 +97,8 @@ class MappingTable:
     def entry_for(self, call: ToolCall) -> AuthzenMappingConfig | None:
         """First matching entry in config order (list the most specific pattern first)."""
         if call.server and call.server in self.servers:
-            prefix = f"mcp__{call.server}__"
-            bare = call.name[len(prefix) :] if call.name.startswith(prefix) else call.name
             table: Mapping[str, AuthzenMappingConfig] = self.servers[call.server]
-            subject = bare
+            subject = call.tool if call.tool is not None else call.name
         else:
             table, subject = self.top, call.name
         for pat, entry in table.items():

@@ -232,7 +232,7 @@ async def test_requestable_by_default_config_when_pdp_says_nothing():
 async def test_mapping_error_denies_without_asking_the_pdp():
     pdp = FakePdp(lambda b: {"decision": True})
     c = call()
-    c = type(c)(c.name, {}, c.args_digest, c.server)  # the model omitted the argument
+    c = type(c)(c.name, {}, c.args_digest, c.server, c.tool)  # the model omitted the argument
     _, _, d = await run(pdp, tool=c)
     assert d.verdict is Verdict.DENY and pdp.requests == []
     assert "older_than_days" in d.problem().detail

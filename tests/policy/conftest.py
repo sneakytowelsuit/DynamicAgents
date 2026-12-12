@@ -109,7 +109,7 @@ def ctx(principal: Principal | None = None, hints: dict | None = None, session="
 
 def call(days: Any = 7, **extra: Any) -> ToolCall:
     args = {"older_than_days": days, **extra}
-    return ToolCall(f"mcp__{SERVER}__{TOOL}", args, args_digest(args), SERVER)
+    return ToolCall(f"mcp__{SERVER}__{TOOL}", args, args_digest(args), SERVER, TOOL)
 
 
 SK = SkillManifest("ticket-admin", "d", "local", digest="abc")

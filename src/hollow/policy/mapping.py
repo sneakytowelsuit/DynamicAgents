@@ -30,7 +30,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from hollow.core.types import GateContext, RequestContext, Stage
+from hollow.core.types import GateContext, RequestContext, Stage, ToolCall
 
 #: context members hollow owns; a mapping cannot set them.
 RESERVED_CONTEXT = frozenset({"session_id", "stage", "agent", "approval", "client_hints"})
@@ -345,9 +345,9 @@ def trusted_subject(ctx: RequestContext, attributes: Sequence[str] = ()) -> dict
     }
 
 
-def _bare_tool(name: str, server: str | None) -> str:
-    prefix = f"mcp__{server}__" if server else ""
-    return name[len(prefix) :] if prefix and name.startswith(prefix) else name
+def _bare_tool(call: ToolCall) -> str:
+    """The tool's name on its server (the harness's full name is adapter-specific)."""
+    return call.tool if call.tool is not None else call.name
 
 
 def _default_action(gctx: GateContext) -> dict[str, Any]:
@@ -380,7 +380,7 @@ def _default_resource(gctx: GateContext) -> dict[str, Any]:
         call = gctx.tool
         return {
             "type": "tool",
-            "id": _bare_tool(call.name, call.server),  # COAZ default: resource.id = params.name
+            "id": _bare_tool(call),  # COAZ default: resource.id = params.name
             "properties": {
                 "full_name": call.name,
                 **({"server": call.server} if call.server else {}),
@@ -404,7 +404,7 @@ def _env(gctx: GateContext, subject: Mapping[str, Any]) -> dict[str, Any]:
     params: dict[str, Any] = {"name": None, "arguments": {}}
     if call is not None:
         params = {
-            "name": _bare_tool(call.name, call.server),
+            "name": _bare_tool(call),
             "full_name": call.name,
             "server": call.server,
             "arguments": _json_safe(dict(call.args), 10 * MAX_VALUE_CHARS),
