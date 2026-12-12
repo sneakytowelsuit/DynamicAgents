@@ -16,7 +16,7 @@ import logging
 import os
 import shlex
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,7 @@ from hollow.core.gates import GateEngine
 from hollow.core.runtime import decision_summary
 from hollow.core.toolgate import args_digest
 from hollow.core.types import CapabilityLedger, RequestContext, SkillManifest, ToolCall, Verdict
+from hollow.policy.history import HistoryRecorder, has_dogwood_gate
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +49,8 @@ def unwrap_shell(command: str) -> str:
 class Verdicted:
     allow: bool
     reason: str = ""
+    #: the calls the gates let through (the history's `response` / `error` rows are theirs)
+    calls: list[ToolCall] = field(default_factory=list)
 
 
 Emit = Callable[..., None]
@@ -66,6 +69,7 @@ class BuiltinGuard:
         workspace: Path,
         *,
         shell_enabled: bool,
+        history: HistoryRecorder | None = None,
     ):
         self.engine = engine
         self.ctx = ctx
@@ -74,13 +78,15 @@ class BuiltinGuard:
         self.emit = emit
         self.workspace = workspace.resolve()
         self.shell_enabled = shell_enabled
+        self.history = history  # writes the event history (docs/policy-dogwood.md)
 
     async def command(self, command: str | None) -> Verdicted:
         if not self.shell_enabled:
             return Verdicted(False, "the shell is not available in hollow sessions")
         if not command:
             return Verdicted(False, "no command given")
-        return await self._judge(SHELL_TOOL, {"command": unwrap_shell(command)})
+        verdict, call, needs_row = await self._judge(SHELL_TOOL, {"command": unwrap_shell(command)})
+        return await self._accept([(call, needs_row)]) if verdict.allow else verdict
 
     async def patch(self, paths: list[str]) -> Verdicted:
         if not paths:
@@ -89,28 +95,48 @@ class BuiltinGuard:
             real = (self.workspace / p).resolve()  # an absolute p replaces the workspace
             if real != self.workspace and self.workspace not in real.parents:
                 return Verdicted(False, f"{p} is outside the session workspace")
-        verdict = Verdicted(True)
+        accepted: list[tuple[ToolCall, bool]] = []
         for p in paths:
-            verdict = await self._judge(PATCH_TOOL, {"file_path": p})
+            verdict, call, needs_row = await self._judge(PATCH_TOOL, {"file_path": p})
             if not verdict.allow:
                 return verdict
-        return verdict
+            accepted.append((call, needs_row))
+        return await self._accept(accepted)
 
-    async def _judge(self, name: str, tool_input: dict[str, Any]) -> Verdicted:
+    async def _accept(self, accepted: list[tuple[ToolCall, bool]]) -> Verdicted:
+        """Every call of the request was allowed: write the history `request` rows (the whole
+        request is judged first, so a refused file change leaves no row of an attempt that went
+        ahead) and hand the calls back for their result rows."""
+        if self.history is not None:
+            for call, needs_row in accepted:
+                if needs_row:
+                    await self.history.record_request(self.ctx, call)
+        return Verdicted(True, calls=[c for c, _ in accepted])
+
+    async def _judge(
+        self, name: str, tool_input: dict[str, Any]
+    ) -> tuple[Verdicted, ToolCall, bool]:
+        """(verdict, the call, whether hollow must write its `request` row: no Dogwood gate
+        judged it, so none wrote one)."""
+        call = ToolCall(name, dict(tool_input), args_digest(tool_input))
         if not self.ledger.permits(name, tool_input):
             self.emit("gate", tool=name, kind="tool", verdict="deny", stage="tool", skill=None)
-            return Verdicted(False, f"'{name}' is not permitted for this input by any loaded skill")
-        call = ToolCall(name, dict(tool_input), args_digest(tool_input))
+            return (
+                Verdicted(False, f"'{name}' is not permitted for this input by any loaded skill"),
+                call,
+                False,
+            )
         skill = toolgate.skill_for_tool(self.ledger, self.visible, name)
         d = await self.engine.evaluate_tool(self.ctx, skill, call)
         if d.allowed:
             denied = await self.engine.consume(d, self.ctx, call) if d.consume else None
             if denied is None:
-                return Verdicted(True)
+                own = not has_dogwood_gate(self.engine.registry, d.outcomes)
+                return Verdicted(True), call, own
             d = denied
         self.emit("gate", **decision_summary(d), tool=name, kind="tool")
         if d.verdict is Verdict.PENDING:
             for data in toolgate.approval_events(d, call):
                 self.emit("approval_requested", **data)
         text, _ = toolgate.refusal(name, d)
-        return Verdicted(False, text)
+        return Verdicted(False, text), call, False

@@ -45,9 +45,11 @@ from hollow.core.types import (
     Plan,
     SessionStore,
     SkillManifest,
+    ToolCall,
 )
 from hollow.gateway import SKILLS as SKILLS_SERVER
 from hollow.gateway import LiveTurn
+from hollow.policy.history import HistoryRecorder
 
 log = logging.getLogger(__name__)
 
@@ -77,6 +79,7 @@ class _Turn:
         self.turn_id: str | None = None
         self.items: dict[str, Mapping[str, Any]] = {}  # itemId -> started item (file changes)
         self.announced: set[str] = set()  # tool_use already emitted
+        self.accepted: dict[str, list[ToolCall]] = {}  # itemId -> built-in calls hollow accepted
         self.halted: list[str] | None = None
         self.usage: Any = None
         self.peer: proto.AppServerPeer | None = None
@@ -125,6 +128,7 @@ class CodexAdapter:
         self._threads: dict[str, str] = {}  # hollow session -> Codex thread id
         self._turns: dict[str, _Turn] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self.history: HistoryRecorder | None = None  # bind_history
 
     @classmethod
     def from_config(cls, config: Any, engine: GateEngine, **overrides: Any) -> CodexAdapter:
@@ -156,6 +160,10 @@ class CodexAdapter:
     def bind_stores(self, stores: Any) -> None:
         self.sessions = stores.sessions
         self.ledgers = stores.ledgers
+
+    def bind_history(self, recorder: Any) -> None:
+        """Let the built-in guard write the event history (docs/policy-dogwood.md); None is off."""
+        self.history = recorder
 
     def factory(self, plan: Plan) -> CodexAdapter:
         return self
@@ -385,6 +393,7 @@ class CodexAdapter:
                 async for e in self._answer(turn, guard, item, ev):
                     yield e
             elif kind == "notification":
+                await self._record_result(turn, item["method"], item["params"])
                 for e in self._map(turn, item["method"], item["params"], ev):
                     done_sent = done_sent or e.type == "done"
                     yield e
@@ -399,6 +408,25 @@ class CodexAdapter:
             kind, item = turn.queue.get_nowait()
             if kind == "event":
                 yield item
+
+    async def _record_result(self, turn: _Turn, method: str, p: Mapping[str, Any]) -> None:
+        """A built-in hollow accepted has finished: a `response` (or an `error`) row per call.
+        MCP tool calls are the gateway's to record, and anything hollow did not accept (not in
+        `turn.accepted`) has no request row to close."""
+        if method != proto.N_ITEM_COMPLETED or self.history is None:
+            return
+        item = p.get("item") or {}
+        if item.get("type") not in ("commandExecution", "fileChange"):
+            return
+        calls = turn.accepted.pop(str(item.get("id", "")), None)
+        if not calls:
+            return
+        ok = not _result_of(item)["is_error"]
+        for call in calls:
+            try:
+                await self.history.record_result(turn.plan.request, call, ok=ok)
+            except Exception:
+                log.exception("could not record the result of %s", call.name)
 
     async def _interrupt(self, turn: _Turn) -> None:
         if turn.interrupted or turn.peer is None or not turn.thread_id or not turn.turn_id:
@@ -422,6 +450,7 @@ class CodexAdapter:
             turn.emit,
             turn.workspace,
             shell_enabled=self.settings.shell != "off",
+            history=self.history,
         )
 
     async def _ledger(self, sid: str, visible: Mapping[str, SkillManifest]) -> CapabilityLedger:
@@ -457,6 +486,8 @@ class CodexAdapter:
                     v = await guard.command(p.get("command"))
                 else:
                     v = await guard.patch(_changed_paths(turn.items.get(p.get("itemId", ""))))
+                if v.allow and v.calls and p.get("itemId"):
+                    turn.accepted[str(p["itemId"])] = v.calls
                 await peer.respond(rid, {"decision": "accept" if v.allow else "decline"})
                 for e in self._declined(v, ev):
                     yield e
