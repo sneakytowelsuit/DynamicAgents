@@ -267,6 +267,10 @@ Its known deviations from this spec:
 * Section 4.7 and 9: on the Codex harness there is no hook layer; with `shell: read-only` the
   model can read the text of an unloaded skill. Tool calls through the gateway are enforced
   identically.
+* Section 3.1: a malformed `hollow-tool-requires` entry is reported as a parse problem and skipped,
+  so that tool has no skill-added gates (the operator's still apply). An invalid `hollow-on-deny`
+  value is reported and treated as unset. The skill still parses and loads. The spec requires such
+  a skill to be refused or treated as gated; the implementation does not do that yet.
 * Section 4: a harness built-in tool is enforced by a pre-tool hook, where a harness has one
   (Claude Code), not by the gateway.
 * The implementation also offers `trusted` and `instructions` update modes. They are not part of
