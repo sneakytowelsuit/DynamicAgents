@@ -9,6 +9,7 @@ from hollow.core import rbac
 from hollow.core.types import (
     SKILL_UPDATE_SESSION_PREFIX,
     Approval,
+    ApprovalState,
     Principal,
     RoleHierarchy,
 )
@@ -53,7 +54,7 @@ async def decide_and_enqueue(
         "decided_by_name": principal.name or principal.subject,
     }
     if enqueue:
-        return await stores.decide_and_enqueue(
+        decided = await stores.decide_and_enqueue(
             approval_id,
             granted=granted,
             decided_by=principal.subject,
@@ -66,14 +67,36 @@ async def decide_and_enqueue(
             expires_at=expires_at,
             not_before=effective_at if granted and effective_at else None,
         )
-    return await stores.approvals.decide(
-        approval_id,
-        granted=granted,
-        decided_by=principal.subject,
-        note=note,
-        effective_at=effective_at,
-        expires_at=expires_at,
+    else:
+        decided = await stores.approvals.decide(
+            approval_id,
+            granted=granted,
+            decided_by=principal.subject,
+            note=note,
+            effective_at=effective_at,
+            expires_at=expires_at,
+        )
+    if granted and decided.state is ApprovalState.GRANTED:
+        await _record_grant(stores, decided, principal, hierarchy)
+    return decided
+
+
+async def _record_grant(
+    stores: Stores, approval: Approval, principal: Principal, hierarchy: RoleHierarchy
+) -> None:
+    """A grant that is in effect becomes a fact in the event history (docs/policy-dogwood.md),
+    stamped with the server clock and the DECIDING principal's level from the RBAC hierarchy.
+    A grant that takes effect later is recorded when a Dogwood gate first presents it (that
+    gate's own `approval` event: same approval id, so never twice)."""
+    if approval.effective_at is not None and approval.effective_at > time.time():
+        return
+    from hollow.core.config import HistoryConfig
+    from hollow.policy.history import HistoryRecorder
+
+    rec = HistoryRecorder(
+        stores.history, HistoryConfig(), harness="hollow", clock=lambda: time.time()
     )
+    await rec.record_approval(approval, decided_by_roles=principal.roles, hierarchy=hierarchy)
 
 
 async def _decide_skill_update(

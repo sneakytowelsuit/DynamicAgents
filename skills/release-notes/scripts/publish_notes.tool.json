@@ -1,0 +1,15 @@
+{
+  "description": "Publish the formatted release notes for a version (demo: prints only). Only allowed after a passing run_tests in this session.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "version": {"type": "string", "description": "Version label, e.g. 1.2.0"},
+      "notes": {"type": "string", "description": "The markdown from format_notes"}
+    },
+    "required": ["version", "notes"],
+    "additionalProperties": false
+  },
+  "argv": ["{version}"],
+  "stdin": "{notes}",
+  "timeout_s": 15
+}

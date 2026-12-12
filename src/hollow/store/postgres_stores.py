@@ -8,6 +8,7 @@ from typing import Any
 import asyncpg
 
 from hollow.core.types import Approval
+from hollow.store.history import PostgresHistoryStore
 from hollow.store.ledger import PostgresLedgerStore
 from hollow.store.migrate import migrate
 from hollow.store.notifications import PostgresNotificationStore
@@ -78,6 +79,7 @@ async def open_postgres(dsn: str, *, run_migrations: bool = True) -> Stores:
         skill_versions=PostgresSkillVersionStore(pool),
         ledgers=PostgresLedgerStore(pool),
         tasks=PostgresTaskStore(pool),
+        history=PostgresHistoryStore(pool),
         _decide_and_enqueue=decide_and_enqueue,
         _closer=close,
     )

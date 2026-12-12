@@ -88,6 +88,7 @@ from hollow.gateway.sandbox import NoSandbox, ScriptSandbox
 from hollow.gateway.session import SessionHandle, SessionRefused, SessionResolver
 from hollow.gateway.tasks import TaskService
 from hollow.gateway.tokens import Capability, CapabilityTokens, TokenError
+from hollow.policy.history import HistoryRecorder, has_dogwood_gate
 
 log = logging.getLogger(__name__)
 
@@ -133,6 +134,7 @@ class Gateway:
         task_ttl_s: float = 7 * 24 * 3600.0,
         task_poll_s: float = 5.0,
         task_exec_deadline_s: float = 600.0,
+        history: HistoryRecorder | None = None,
     ):
         self.sandbox: ScriptSandbox = sandbox or NoSandbox()
         self.servers: dict[str, McpServerSpec] = {s.name: s for s in servers}
@@ -150,6 +152,8 @@ class Gateway:
         # TOOL-stage gates (docs/wave4.md section 3). None = no per-tool gating (tests, tools-only
         # embedders); the host always passes its engine.
         self.engine = engine
+        # Event history for Dogwood gates (docs/policy-dogwood.md); None = not recorded.
+        self.history = history
         self.sources = sources  # `load_skill` reads SKILL.md and the file list from here
         self.ledgers = ledgers  # `load_skill` records its unlock here
         self.tasks = TaskService(
@@ -546,6 +550,8 @@ class Gateway:
                 log.exception("could not emit %s", type_)
         if res.allowed:
             h.loaded.add(manifest.name)
+            if self.history is not None:
+                await self.history.record_skill_load(h.request, manifest.name)
         return res
 
     async def load_result(self, h: SessionHandle, manifest: Any) -> types.CallToolResult:
@@ -624,10 +630,12 @@ class Gateway:
         ids = c.ids
         if decision is not None:
             ids = tuple(sorted({*ids, *decision.consume}))
+        await self._history_request(c, decision)
         try:
             async with self.connector(spec, cred) as client:
                 result = await client.call_tool(c.tool, c.args or None)
         except Exception as e:
+            await self._history_result(c, ok=False)
             prob = problem(
                 PROBLEM_DOWNSTREAM_ERROR,
                 f"'{c.server}' did not complete the call ({_why(e)}).",
@@ -655,6 +663,7 @@ class Gateway:
             await self._audit(
                 h, c.cap, c.server, c.tool, c.args, "allowed", None, cred, ids, c.approvers, c.t0
             )
+        await self._history_result(c, ok=not result.is_error)
         return Outcome(result, "yes", claimed=claimed)
 
     async def _run_skill_tool(
@@ -698,7 +707,9 @@ class Gateway:
         ids = c.ids
         if decision is not None:
             ids = tuple(sorted({*ids, *decision.consume}))
+        await self._history_request(c, decision)
         run = await skilltools.run(st, c.args, h.workspace, self.sandbox)
+        await self._history_result(c, ok=run.ok)
         if run.ok:
             await self._audit(
                 h, c.cap, SKILLS, c.tool, c.args, "allowed", None, None, ids, c.approvers, c.t0
@@ -718,6 +729,23 @@ class Gateway:
             h, c.cap, SKILLS, c.tool, c.args, "error", prob, None, ids, c.approvers, c.t0
         )
         return Outcome(self._error(prob, remediation=None), "yes", claimed=claimed)
+
+    async def _history_request(self, c: Call, decision: Decision | None) -> None:
+        """The call is about to run: write its `request` row unless a Dogwood gate judged it (that
+        gate wrote the row, with its verdict, in the same locked section as the decision)."""
+        if self.history is None:
+            return
+        if (
+            decision is not None
+            and self.engine is not None
+            and has_dogwood_gate(self.engine.registry, decision.outcomes)
+        ):
+            return
+        await self.history.record_request(c.handle.request, c.tool_call)
+
+    async def _history_result(self, c: Call, *, ok: bool) -> None:
+        if self.history is not None:
+            await self.history.record_result(c.handle.request, c.tool_call, ok=ok)
 
     async def _credential_failed(
         self, c: Call, spec: McpServerSpec, e: CredentialUnavailable

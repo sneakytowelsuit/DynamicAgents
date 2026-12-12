@@ -34,9 +34,18 @@ def test_name_mapping():
 def test_real_release_notes_skill_is_typed_tool_only(tmp_path):
     shutil.copytree(REPO / "skills", tmp_path / "skills")
     tools = discover(tmp_path / "skills")
-    assert set(tools) == {"release_notes__format_notes"}
+    assert set(tools) == {
+        "release_notes__format_notes",
+        "release_notes__run_tests",  # demo tools for the Dogwood release gate
+        "release_notes__publish_notes",
+    }
     manifest = parse_skill_md((REPO / "skills/release-notes/SKILL.md").read_text()).manifest
-    assert manifest.allowed_tools == ("mcp__skills__release_notes__format_notes", "Read")
+    assert manifest.allowed_tools == (
+        "mcp__skills__release_notes__format_notes",
+        "mcp__skills__release_notes__run_tests",
+        "mcp__skills__release_notes__publish_notes",
+        "Read",
+    )
     assert not any(t.startswith("Bash") for t in manifest.allowed_tools)
 
 

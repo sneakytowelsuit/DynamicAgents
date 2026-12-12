@@ -153,6 +153,50 @@ authzen_gates:
     approvers: { min_level: manager }
     scope: call
 
+# Dogwood policy gates (docs/policy-dogwood.md): Cedar-superset policies with temporal rules over
+# an append-only event history that hollow writes at both enforcement points. Policies are checked
+# at start-up (a bad .dw file, or a window over history.max_window, refuses to start). Needs
+# `pip install 'hollow[dogwood]'` (in the dev group).
+#   scope:    principal = everything the caller did in any session | session = this session only
+#   on_deny:  ask lets a denial the policy marks @hollow_remediation("approval") open an approval;
+#             the grant is recorded as an `approval` event and the policy is evaluated again.
+history:
+  # Argument fields kept on events (globs over full tool names; `name:long|bool` types a field).
+  # Nothing else about a call's arguments is ever stored.
+  record_fields:
+    mcp__tickets__close_stale_tickets: [older_than_days:long]
+    mcp__skills__release_notes__run_tests: [suite]
+    mcp__skills__release_notes__publish_notes: [version]
+  # Tags hollow derives and stamps on events; policies match the tag, not file names or URLs.
+  tags:
+    secret: { tool: Read, field: file_path, glob: ["**/.env", "**/.env.*", "**/secrets/**"] }
+    egress: { tools: [WebFetch, WebSearch, "mcp__web__*"] }
+  max_window: 24h
+dogwood_gates:
+  # At most 3 ticket closes per principal per 24h, then a manager approval. Declared (and checked
+  # at start-up) but NOT attached below: attaching it would change the close_stale_tickets path the
+  # demo flows use. To try it, add close_quota to mcp_servers[tickets].tool_gates.close_stale_tickets.
+  close_quota:
+    policy: demo/policies/close_quota.dw
+    scope: principal
+    on_deny: ask
+    approvers: { min_level: manager }
+  # A secret read blocks every egress tool for the rest of the session. Hard: no approval lifts it.
+  no_exfil:
+    policy: demo/policies/no_exfil.dw
+    scope: session
+    on_deny: halt
+  # Publishing release notes needs a passing run_tests in this session within the last hour.
+  release_after_tests:
+    policy: demo/policies/release_after_tests.dw
+    scope: session
+    on_deny: deny
+# Gates on harness built-ins and gateway-local (skill script) tools: globs over full names.
+tool_gates:
+  WebFetch: [no_exfil]
+  WebSearch: [no_exfil]
+  mcp__skills__release_notes__publish_notes: [release_after_tests]
+
 # Operator gates per skill (name or fnmatch glob), applied to local and remote skills alike.
 # UNION with what a skill declares itself: a skill can add gates but never remove or weaken
 # these. `on_deny` is a floor (strictest wins: halt > deny > ask). Gate names must be registered.

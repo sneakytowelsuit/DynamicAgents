@@ -32,6 +32,7 @@ from hollow.core.types import (
     ToolCall,
     Verdict,
 )
+from hollow.policy.history import HistoryRecorder, has_dogwood_gate
 
 log = logging.getLogger(__name__)
 
@@ -83,8 +84,10 @@ class HookLogic:
         extra_roots: Sequence[Path] = (),
         skills_subdir: str = ".claude/skills",
         defer_pending: bool = False,
+        history: HistoryRecorder | None = None,
     ):
         self.defer_pending = defer_pending
+        self.history = history  # writes the event history (docs/policy-dogwood.md)
         self.state = state
         self.engine = engine
         self.precondition_gates = tuple(precondition_gates)
@@ -158,6 +161,10 @@ class HookLogic:
         if d.allowed:
             denied = await self.engine.consume(d, ctx, call) if d.consume else None
             if denied is None:
+                if self.history is not None and not has_dogwood_gate(
+                    self.engine.registry, d.outcomes
+                ):  # a Dogwood gate wrote its own request row; otherwise this is the record
+                    await self.history.record_request(ctx, call)
                 return pre_decision(True)
             d = denied
         st.emit("gate", **decision_summary(d), tool=name, kind="tool")
@@ -178,6 +185,32 @@ class HookLogic:
             st.deferred_text = text
             return defer_decision(text)
         return pre_decision(False, text)
+
+    # -- PostToolUse (event history) ---------------------------------------------------
+
+    async def post_tool_use(self, input_data: Mapping[str, Any], *_: Any) -> dict[str, Any]:
+        await self._record_result(input_data, ok=True)
+        return {}
+
+    async def post_tool_failure(self, input_data: Mapping[str, Any], *_: Any) -> dict[str, Any]:
+        await self._record_result(input_data, ok=False)
+        return {}
+
+    async def _record_result(self, input_data: Mapping[str, Any], *, ok: bool) -> None:
+        """The built-in tool ran: a `response` (or, on failure, an `error`) event. MCP tools go
+        through the gateway, which records them; the Skill tool is recorded when it is loaded."""
+        name = input_data.get("tool_name", "")
+        st = self.state
+        if self.history is None or st.plan is None:
+            return
+        if name == SKILL_TOOL or CLAUDE_PROFILE.naming.is_mcp(name):
+            return
+        tool_input = input_data.get("tool_input") or {}
+        try:
+            call = ToolCall(name, dict(tool_input), args_digest(tool_input))
+            await self.history.record_result(st.plan.request, call, ok=ok)
+        except Exception:
+            log.exception("could not record the result of %s", name)
 
     def _tool_problem(self, slug: str, detail: str, **ext: Any) -> Any:
         req = self.state.plan.request if self.state.plan else None
@@ -214,6 +247,8 @@ class HookLogic:
             st.emit(type_, **data)
         if res.allowed:
             st.loaded.add(skill_name)
+            if self.history is not None:
+                await self.history.record_skill_load(st.plan.request, skill_name)
             return pre_decision(True)
         if res.halt:
             st.halt_reasons = res.halt_reasons

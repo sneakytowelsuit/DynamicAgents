@@ -146,6 +146,120 @@ class AuthzenMappingConfig(BaseModel):
         return v
 
 
+_DURATION = re.compile(r"^(\d+)([smhd])$")
+_UNIT_S = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def parse_duration_s(text: str) -> int:
+    """`24h`, `30m`, `7d`, `90s` (Dogwood's four units) -> seconds."""
+    m = _DURATION.match(text.strip())
+    if m is None or int(m.group(1)) <= 0:
+        raise ValueError(f"{text!r} is not a duration like 90s, 30m, 24h or 7d")
+    return int(m.group(1)) * _UNIT_S[m.group(2)]
+
+
+class TagConfig(BaseModel):
+    """A derived tag stamped on the history events of matching calls (docs/policy-dogwood.md).
+    `tools` are fnmatch globs over full tool names (as the harness spells them). With `field`
+    and `glob`, only calls whose argument `field` (a string) matches one of the path globs
+    (`**` crosses directories) get the tag; without them every call to those tools does."""
+
+    model_config = ConfigDict(extra="forbid")
+    tool: str | None = None  # shorthand for a single entry of `tools`
+    tools: list[str] = Field(default_factory=list)
+    field: str | None = None
+    glob: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _shape(self) -> TagConfig:
+        if self.tool is not None:
+            self.tools = [self.tool, *self.tools]
+            self.tool = None
+        if not self.tools:
+            raise ValueError("a tag needs `tool` or `tools`")
+        if bool(self.field) != bool(self.glob):
+            raise ValueError("`field` and `glob` go together")
+        return self
+
+
+class HistoryConfig(BaseModel):
+    """The event history Dogwood gates replay (docs/policy-dogwood.md). Only what is declared here
+    is recorded about arguments: nothing else from a call's arguments is ever stored."""
+
+    model_config = ConfigDict(extra="forbid")
+    # None: on when any `dogwood_gates` exist. True records even without a gate, False never.
+    enabled: bool | None = None
+    # fnmatch glob over full tool names -> argument names kept on the tool's events. An entry
+    # may carry a type: `days:long`, `dry_run:bool` (default string; a value that does not
+    # fit the type is left out of the event).
+    record_fields: dict[str, list[str]] = Field(default_factory=dict)
+    tags: dict[str, TagConfig] = Field(default_factory=dict)
+    # How far back a policy may look (Dogwood `max_window`; `max_horizon` caps nested windows
+    # and is also how long events are kept). A policy over the limit refuses to start.
+    max_window: str = "24h"
+    max_horizon: str | None = None  # default: max_window
+    # Hard stop for one replay: more events than this inside the horizon fails the gate closed.
+    max_replay_events: int = Field(default=5000, gt=0)
+
+    @field_validator("max_window", "max_horizon")
+    @classmethod
+    def _duration(cls, v: str | None) -> str | None:
+        if v is not None:
+            parse_duration_s(v)
+        return v
+
+    @field_validator("record_fields")
+    @classmethod
+    def _field_types(cls, v: dict[str, list[str]]) -> dict[str, list[str]]:
+        for pat, names in v.items():
+            for n in names:
+                name, _, typ = n.partition(":")
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or typ not in (
+                    "",
+                    "string",
+                    "long",
+                    "bool",
+                ):
+                    raise ValueError(
+                        f"record_fields[{pat!r}]: {n!r} is not `name` or `name:string|long|bool`"
+                    )
+        return v
+
+    @field_validator("tags")
+    @classmethod
+    def _tag_names(cls, v: dict[str, TagConfig]) -> dict[str, TagConfig]:
+        for n in v:
+            if not re.fullmatch(r"[a-z][a-z0-9_]*", n):
+                raise ValueError(f"tag name {n!r} must be lower-case letters, digits and _")
+        return v
+
+    @property
+    def window_s(self) -> int:
+        return parse_duration_s(self.max_window)
+
+    @property
+    def horizon_s(self) -> int:
+        return parse_duration_s(self.max_horizon or self.max_window)
+
+
+class DogwoodGateConfig(BaseModel):
+    """A named gate that evaluates a Dogwood policy over the event history. Usable anywhere a
+    Python gate name is (hollow-requires, hollow-tool-requires, tool_gates, skill_gates,
+    preconditions)."""
+
+    model_config = ConfigDict(extra="forbid")
+    policy: str  # path to the .dw policy (relative paths: from the working directory, like skills)
+    # Whose history the policy sees: principal = every session of the caller, session = this one.
+    scope: Literal["principal", "session"] = "principal"
+    on_deny: OnDeny = OnDeny.DENY  # ask: a denial the policy marks remediable opens an approval
+    approvers: ApproverConfig | None = None  # ask mode; a policy annotation can narrow it
+    approval_scope: Literal["call", "tool"] = "call"  # TOOL stage, ask mode (as authzen `scope`)
+    message: str | None = None
+    description: str | None = None
+    # A denial no forbid claims (no permit matched) is approvable only when this is true.
+    requestable_by_default: bool = False
+
+
 class McpServerConfig(BaseModel):
     """One downstream MCP server exposed through the hollow gateway (docs/phase3-*.md)."""
 
@@ -247,6 +361,9 @@ class HollowConfig(BaseModel):
     policy: PolicyConfig = Field(default_factory=PolicyConfig)
     authzen_gates: dict[str, AuthzenGateConfig] = Field(default_factory=dict)
     authzen_mappings: dict[str, AuthzenMappingConfig] = Field(default_factory=dict)
+    # Dogwood policy gates over an append-only event history (docs/policy-dogwood.md).
+    history: HistoryConfig = Field(default_factory=HistoryConfig)
+    dogwood_gates: dict[str, DogwoodGateConfig] = Field(default_factory=dict)
     # Operator-set values exposed to gates as `ctx.request.trusted` (never from a request).
     trusted_attributes: dict[str, Any] = Field(default_factory=dict)
     # Skill-script isolation (docs/identity.md): auto = bubblewrap when usable, else none with a
@@ -266,6 +383,9 @@ class HollowConfig(BaseModel):
                 raise ValueError(
                     f"authzen_gates[{name!r}] names unknown pdp {g.pdp!r} (policy.pdps: {known})"
                 )
+        clash = sorted(set(self.dogwood_gates) & set(self.authzen_gates))
+        if clash:
+            raise ValueError(f"gate name(s) declared as both authzen and dogwood gates: {clash}")
         return self
 
 
@@ -282,7 +402,8 @@ def load_config(path: str | Path) -> HollowConfig:
     data = yaml.safe_load(p.read_text()) or {}
     if not isinstance(data, dict):
         raise ValueError(f"{p}: top level must be a mapping")
-    return HollowConfig.model_validate(apply_env_overrides(data))
+    data = apply_env_overrides(data)
+    return HollowConfig.model_validate(data)
 
 
 def _env_key(name: str) -> str:
@@ -338,3 +459,8 @@ def import_gate_modules(config: HollowConfig) -> None:
         from hollow.policy.gate import register_authzen_gates
 
         register_authzen_gates(default_registry, config)
+    if config.dogwood_gates:
+        from hollow.core.gates import default_registry
+        from hollow.policy.dogwood import register_dogwood_gates
+
+        register_dogwood_gates(default_registry, config)

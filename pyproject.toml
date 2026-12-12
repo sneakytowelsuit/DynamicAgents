@@ -36,6 +36,10 @@ cedar = [
 policy = [
     "cel-python>=0.5.0",
 ]
+dogwood = [
+    "dogwood-aws==1.2.0",   # exact pin: the reference interpreter has no stability promise
+    "cedarpy>=4.12.2",      # reads each policy's annotations (hollow.policy.dogwood)
+]
 
 [project.scripts]
 hollow = "hollow.cli.repl:main"
@@ -50,7 +54,7 @@ hollow-pdp = "hollow_demo.pdp.server:main"
 # The dev group pulls in every extra so a plain `uv sync` / `uv add` never strips them from .venv
 # (uv syncs default groups, but not extras, unless told to).
 dev = [
-  "hollow[claude,jev,anthropic,repl,server,postgres,demo,temporal,cedar,policy]",
+  "hollow[claude,jev,anthropic,repl,server,postgres,demo,temporal,cedar,policy,dogwood]",
   "httpx>=0.29.0",
   "pytest>=8",
   "pytest-asyncio>=0.24",

@@ -57,3 +57,33 @@ async def test_skill_gates_overlay_known_gate_builds(tmp_path) -> None:
         assert host.runtime.engine.skill_gates["prod-*"].requires == ["manager_or_above"]
     finally:
         await host.aclose()
+
+
+async def test_repo_config_declares_valid_dogwood_gates() -> None:
+    """Every demo policy is validated when the host builds (a bad .dw refuses to start)."""
+    from hollow.host.factory import build_host
+    from hollow.policy.dogwood import DogwoodRuntime
+    from hollow.store.stores import _open_memory
+
+    stores = _open_memory()
+    host = build_host(ROOT / "hollow.yaml", stores, with_router=False)
+    try:
+        reg = host.runtime.engine.registry
+        rts = {
+            n: reg.get(n).predicate.runtime
+            for n in ("close_quota", "no_exfil", "release_after_tests")
+        }
+        assert all(
+            isinstance(r, DogwoodRuntime) and r.recorder is host.history for r in rts.values()
+        )
+        assert {r.id: r.remediation for r in rts["close_quota"].policy.rules} == {
+            "allow_by_default": None,
+            "close_quota": "approval",
+        }
+        engine = host.runtime.engine
+        assert engine.tool_gates["WebFetch"] == ("no_exfil",)
+        # close_quota is declared but not attached to the tickets path the demo flows use
+        tickets = next(s for s in engine.servers.values() if s.name == "tickets")
+        assert "close_quota" not in tickets.tool_gates["close_stale_tickets"]
+    finally:
+        await host.aclose()
