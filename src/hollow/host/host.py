@@ -117,6 +117,7 @@ class AgentHost:
         engine.configure_tools(
             config.tool_gates, [m.to_spec() for m in config.mcp_servers], config.approver_fields
         )
+        engine.configure_skill_gates(config.skill_gates)
         self.hierarchy = config.rbac.hierarchy()
         self._tasks: set[asyncio.Task[None]] = set()
         bind = getattr(adapter, "bind_stores", None)

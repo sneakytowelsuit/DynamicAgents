@@ -32,3 +32,28 @@ async def test_repo_hollow_yaml_builds_a_host() -> None:
         assert host.gateway is not None
     finally:
         await host.aclose()
+
+
+async def test_skill_gates_overlay_with_unknown_gate_fails_at_startup(tmp_path) -> None:
+    from hollow.host.factory import build_host
+    from hollow.store.stores import _open_memory
+
+    cfg = tmp_path / "hollow.yaml"
+    text = (ROOT / "hollow.yaml").read_text()
+    cfg.write_text(text + "\nskill_gates:\n  'ticket-*': { requires: [no_such_gate] }\n")
+    with pytest.raises(ValueError, match="no_such_gate"):
+        build_host(cfg, _open_memory(), with_router=False)
+
+
+async def test_skill_gates_overlay_known_gate_builds(tmp_path) -> None:
+    from hollow.host.factory import build_host
+    from hollow.store.stores import _open_memory
+
+    cfg = tmp_path / "hollow.yaml"
+    text = (ROOT / "hollow.yaml").read_text()
+    cfg.write_text(text + "\nskill_gates:\n  'prod-*': { requires: [manager_or_above] }\n")
+    host = build_host(cfg, _open_memory(), with_router=False)
+    try:
+        assert host.runtime.engine.skill_gates["prod-*"].requires == ["manager_or_above"]
+    finally:
+        await host.aclose()

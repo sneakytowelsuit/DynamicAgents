@@ -11,12 +11,12 @@ import inspect
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from typing import Any
 
 from hollow.core.approvals import rerequest_status
-from hollow.core.config import ApprovalsConfig
+from hollow.core.config import ApprovalsConfig, SkillGateRule
 from hollow.core.problems import (
     DEFAULT_BASE_URI,
     PROBLEM_APPROVAL_SCHEDULED,
@@ -109,6 +109,43 @@ class GateRegistry:
         return decorate
 
 
+#: Strictness of an on-deny mode, for merging an operator floor with a skill's override.
+_STRICT = {OnDeny.ASK: 0, OnDeny.DENY: 1, OnDeny.HALT: 2}
+
+
+def stricter(a: OnDeny | None, b: OnDeny | None) -> OnDeny | None:
+    """halt > deny > ask; None (unset) loses to any mode."""
+    if a is None or b is None:
+        return a or b
+    return a if _STRICT[a] >= _STRICT[b] else b
+
+
+@dataclass(frozen=True)
+class SkillOverlay:
+    """The merged operator rules that apply to one skill."""
+
+    requires: tuple[str, ...] = ()
+    on_deny: OnDeny | None = None
+    tool_requires: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+def overlay_for(rules: Mapping[str, SkillGateRule], skill_name: str) -> SkillOverlay:
+    """Union of every `skill_gates` entry whose key (name or glob) matches `skill_name`."""
+    req: list[str] = []
+    mode: OnDeny | None = None
+    tools: dict[str, list[str]] = {}
+    for pat, rule in rules.items():
+        if not fnmatchcase(skill_name, pat):
+            continue
+        req += rule.requires
+        mode = stricter(mode, rule.on_deny)
+        for t, gs in rule.tool_requires.items():
+            tools.setdefault(t, []).extend(gs)
+    return SkillOverlay(
+        tuple(dict.fromkeys(req)), mode, {t: tuple(dict.fromkeys(g)) for t, g in tools.items()}
+    )
+
+
 default_registry = GateRegistry()
 gate = default_registry.gate
 
@@ -155,6 +192,23 @@ class GateEngine:
         self.tool_gates = {k: tuple(v) for k, v in (tool_gates or {}).items()}
         self.approver_fields: dict[str, tuple[str, ...]] = {}
         self.servers = {s.name: s for s in servers}
+        self.skill_gates: dict[str, SkillGateRule] = {}
+
+    def configure_skill_gates(self, rules: Mapping[str, SkillGateRule]) -> None:
+        """Operator overlay (hollow.yaml `skill_gates`). Every gate it names must be registered:
+        a typo here would otherwise silently fail closed at runtime, so refuse to start."""
+        for pat, rule in rules.items():
+            names = [*rule.requires, *(g for gs in rule.tool_requires.values() for g in gs)]
+            unknown = sorted({n for n in names if self.registry.get(n) is None})
+            if unknown:
+                raise ValueError(f"skill_gates[{pat!r}] names unregistered gate(s): {unknown}")
+        self.skill_gates = dict(rules)
+
+    def effective_requires(self, skill: SkillManifest) -> tuple[tuple[str, ...], OnDeny | None]:
+        """LOAD-stage gate names (operator first) and the skill-level on-deny override."""
+        ov = overlay_for(self.skill_gates, skill.name)
+        names = tuple(dict.fromkeys([*ov.requires, *skill.requires]))
+        return names, stricter(skill.on_deny, ov.on_deny)
 
     async def preconditions(self, ctx: RequestContext, names: Sequence[str]) -> Decision:
         return await self._decide(Stage.PRECONDITION, ctx, None, names, override=None)
@@ -168,7 +222,15 @@ class GateEngine:
                 category="policy",
             )
             return _aggregate(stage, skill.name, [outcome])
-        return await self._decide(stage, ctx, skill, skill.requires, override=skill.on_deny)
+        # Operator overlay (union). Operator gates are never run under the skill's own on-deny
+        # override (a skill must not weaken them); the operator's own on_deny is their floor.
+        ov = overlay_for(self.skill_gates, skill.name)
+        skill_mode = stricter(skill.on_deny, ov.on_deny)
+        pairs = [(n, ov.on_deny) for n in ov.requires]
+        pairs += [(n, skill_mode) for n in skill.requires if n not in ov.requires]
+        gctx = GateContext(stage=stage, request=ctx, skill=skill)
+        outcomes = await asyncio.gather(*(self._run(n, gctx, m) for n, m in pairs))
+        return _aggregate(stage, skill.name, list(outcomes))
 
     # -- TOOL stage (docs/wave4.md section 3) ---------------------------------------------
 
@@ -219,7 +281,8 @@ class GateEngine:
                 if fnmatchcase(call.name, pat):
                     names.extend(gates)
         if skill is not None:
-            for pat, gates in skill.tool_requires.items():
+            merged = [*overlay_for(self.skill_gates, skill.name).tool_requires.items()]
+            for pat, gates in [*merged, *skill.tool_requires.items()]:
                 if pat == call.name or fnmatchcase(call.name, pat):
                     names.extend(gates)
         return tuple(dict.fromkeys(names))

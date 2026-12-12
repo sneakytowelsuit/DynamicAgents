@@ -14,9 +14,9 @@ import json
 import logging
 import os
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -26,8 +26,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from hollow.core import problems as P
-from hollow.core.config import HollowConfig, import_gate_modules, load_config
-from hollow.core.gates import GateRegistry, default_registry
+from hollow.core.config import HollowConfig, SkillGateRule, import_gate_modules, load_config
+from hollow.core.gates import GateRegistry, default_registry, overlay_for, stricter
 from hollow.core.rbac import ApprovalForbidden
 from hollow.core.types import ApproverPolicy, OnDeny, Policy, Principal, RuntimeClient, SkillSource
 from hollow.host import AgentHost, HttpRuntimeClient, LocalRuntimeClient
@@ -93,6 +93,7 @@ class Catalog:
 
     sources: SkillSource
     registry: GateRegistry
+    skill_gates: Mapping[str, SkillGateRule] = field(default_factory=dict)
 
 
 def bearer_token(request: Request) -> str | None:
@@ -136,14 +137,18 @@ def create_app(
 
     def make_catalog(h: AgentHost | None) -> Catalog:
         if h is not None:
-            return Catalog(h.runtime.sources, h.runtime.engine.registry)
+            return Catalog(h.runtime.sources, h.runtime.engine.registry, cfg.skill_gates)
         from hollow.sources import CompositeSkillSource, LocalSkillSource
 
         if str(cfg_path.parent) not in sys.path:
             sys.path.insert(0, str(cfg_path.parent))
         import_gate_modules(cfg)
         local = [LocalSkillSource(x.path) for x in cfg.skills if x.type == "local"]
-        return Catalog(CompositeSkillSource(local, on_conflict=cfg.on_conflict), default_registry)
+        return Catalog(
+            CompositeSkillSource(local, on_conflict=cfg.on_conflict),
+            default_registry,
+            cfg.skill_gates,
+        )
 
     def make_cp(st: Stores, cl: RuntimeClient) -> ControlPlane:
         default_approvers = cfg.rbac.default_approvers.to_policy()
@@ -320,11 +325,13 @@ def create_app(
     async def skills(_: Me) -> list[dict[str, Any]]:
         out = []
         for m in await holder["catalog"].sources.list_skills():
-            mode = m.on_deny
+            ov = overlay_for(holder["catalog"].skill_gates, m.name)
+            requires = tuple(dict.fromkeys([*ov.requires, *m.requires]))
+            mode = stricter(m.on_deny, ov.on_deny)
             if mode is None:  # strictest declared mode among the skill's gates
                 modes = {
                     g.on_deny
-                    for n in m.requires
+                    for n in requires
                     if (g := holder["catalog"].registry.get(n)) is not None
                 }
                 mode = next((x for x in (OnDeny.HALT, OnDeny.ASK, OnDeny.DENY) if x in modes), None)
@@ -332,7 +339,7 @@ def create_app(
                 {
                     "name": m.name,
                     "description": m.description,
-                    "requires": list(m.requires),
+                    "requires": list(requires),
                     "on_deny": mode.value if mode else None,
                 }
             )

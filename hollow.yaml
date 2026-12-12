@@ -105,6 +105,17 @@ mcp_servers:
     identity: agent
     description: Demo remote skills (SEP-2640)
 
+# Operator gates per skill (name or fnmatch glob), applied to local and remote skills alike.
+# UNION with what a skill declares itself: a skill can add gates but never remove or weaken
+# these. `on_deny` is a floor (strictest wins: halt > deny > ask). Gate names must be registered.
+# Example (not enabled in the demo, so alice..erin flows are unchanged):
+#   skill_gates:
+#     "prod-*":
+#       requires: [manager_or_above]
+#       on_deny: deny
+#     ticket-admin:
+#       tool_requires: { "mcp__tickets__*": [ticket_writer] }
+
 # Credential broker (hollow.identity). Secrets are env var NAMES; dev defaults apply unless
 # allow_dev_secrets is false. See docs/identity.md. Containers reach Keycloak internally via
 # HOLLOW_IDENTITY_TOKEN_ENDPOINT (the issuer stays the browser-facing URL).

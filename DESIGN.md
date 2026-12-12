@@ -306,6 +306,34 @@ A gate sees two kinds of data, and the type says which:
   gate. `client_hints` was called `attributes` before; the old name is gone from the code (the
   HTTP body and stored sessions still accept it and map it to `client_hints`).
 
+### Operator skill gates (`skill_gates`)
+
+A skill's own `hollow-requires` / `hollow-on-deny` / `hollow-tool-requires` are authored by the
+skill, so on their own they are a request, not a policy. hollow.yaml can add gates per skill:
+
+```yaml
+skill_gates:                      # key: skill name or fnmatch glob (all matching entries apply)
+  "prod-*":
+    requires: [manager_or_above]  # LOAD-stage gates
+    on_deny: deny                 # floor for the on-deny mode
+  ticket-admin:
+    tool_requires: { "mcp__tickets__*": [ticket_writer] }   # full tool name or glob -> gates
+```
+
+* **Union.** Operator gates are always added to what the skill declares; a skill can add but
+  never remove one. A gate named by both is run once, as an operator gate.
+* **on_deny.** Strictest wins, ordered `halt > deny > ask` (an unset mode loses to any mode). The
+  operator's `on_deny` applies to the skill's gates too. A skill's own `hollow-on-deny`
+  override never applies to operator gates (so a skill cannot turn an operator `halt` gate into
+  `ask`); they keep the gate's own mode, or the operator's `on_deny` if given.
+* **Where.** Applied inside `GateEngine` (`evaluate`, `gates_for_tool`), which every load and tool
+  check goes through, so local, MCP/SEP-2640 and any other source behave the same. `/api/skills`
+  lists the effective `requires`.
+* **Validation.** Every gate named must be registered: `GateEngine.configure_skill_gates`
+  raises `ValueError` at host start-up (existing skill references still fail closed at run time).
+* **Fingerprint.** The overlay is operator config; sources never see it, so changing it does not
+  alter a remote skill's capability fingerprint or trigger a skill-update review.
+
 ### Writing gates that return problems
 
 ```python

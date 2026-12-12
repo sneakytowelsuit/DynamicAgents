@@ -16,6 +16,7 @@ from hollow.core.types import (
     ApproverPolicy,
     IdentityMode,
     McpServerSpec,
+    OnDeny,
     RoleHierarchy,
     TrustMode,
 )
@@ -117,6 +118,19 @@ class McpServerConfig(BaseModel):
         )
 
 
+class SkillGateRule(BaseModel):
+    """Operator gates added to every skill whose name matches the `skill_gates` key (docs: DESIGN.md
+    "Operator skill gates"). UNION semantics: a skill's own `hollow-requires`,
+    `hollow-on-deny` and `hollow-tool-requires` can add to these but never remove or weaken them."""
+
+    model_config = ConfigDict(extra="forbid")
+    requires: list[str] = Field(default_factory=list)  # LOAD-stage gates
+    # Floor for the skill's on-deny mode (strictest wins: halt > deny > ask). Applies to LOAD.
+    on_deny: OnDeny | None = None
+    # tool name or glob (full harness name) -> gate names, merged into the skill's own
+    tool_requires: dict[str, list[str]] = Field(default_factory=dict)
+
+
 class ApprovalsConfig(BaseModel):
     """Approvals v2 knobs (docs/approvals-v2.md)."""
 
@@ -150,6 +164,9 @@ class HollowConfig(BaseModel):
     # Operator gates on harness built-in tools (fnmatch glob -> gate names), e.g.
     # {"Bash": ["shell_ok"]}. MCP tools are gated per server (mcp_servers[].tool_gates).
     tool_gates: dict[str, list[str]] = Field(default_factory=dict)
+    # Operator gate overlay per skill (name or fnmatch glob), applied to local and remote skills
+    # alike inside the GateEngine. Union with whatever the skill declares; never weakened by it.
+    skill_gates: dict[str, SkillGateRule] = Field(default_factory=dict)
     # Same shape, for harness built-ins and gateway-local tools (globs over full names): the
     # top-level argument names approvers see verbatim. MCP tools: mcp_servers[].approver_fields.
     approver_fields: dict[str, list[str]] = Field(default_factory=dict)
