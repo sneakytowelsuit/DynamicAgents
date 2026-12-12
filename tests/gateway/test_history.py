@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from hollow.core.approvals import InMemoryApprovalStore
 from hollow.core.config import ApprovalsConfig, HistoryConfig, HollowConfig
 from hollow.core.gates import GateEngine, GateRegistry
@@ -14,6 +16,7 @@ from .conftest import skill
 from .test_gateway import text_of
 from .test_stateless import FakeSource
 
+REPO = Path(__file__).resolve().parents[2]
 ECHO = skill("echoer", "mcp__fake__echo", "mcp__fake__whoami", "mcp__fake__boom")
 HISTORY = {
     "record_fields": {"mcp__fake__echo": ["text"]},
@@ -131,9 +134,8 @@ async def test_release_gate_end_to_end_with_the_real_demo_skill(make_rig, tmp_pa
     """The repo's release-notes skill: publish is refused until run_tests passed, and a failing
     run (the script exits 1) is an error event that does not unlock it."""
     import shutil
-    from pathlib import Path
 
-    repo = Path(__file__).resolve().parents[2]
+    repo = REPO
     cfg = HollowConfig.model_validate(
         {
             "history": {"record_fields": {"mcp__skills__release_notes__run_tests": ["suite"]}},
