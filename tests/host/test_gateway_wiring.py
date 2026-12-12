@@ -19,7 +19,7 @@ async def test_turn_gets_capability_token_and_gateway_info(env):
     gw = adapter.runs[0]["extra"]["gateway"]
     assert gw["base_url"] == "http://127.0.0.1:9999" and gw["servers"] == []
     cap = host.tokens.verify(gw["token"])
-    assert (cap.session_id, cap.request_id) == ("s1", "r1")
+    assert (cap.session_id, cap.request_id, cap.subject) == ("s1", "r1", "alice")
     assert adapter.runs[0]["extra"]["approval_ids"] == []
 
 

@@ -157,7 +157,7 @@ def create_app(
             spec = holder["catalog"].registry.get(name)
             return None if spec is None else (spec.approvers or default_approvers)
 
-        return ControlPlane(
+        cp = ControlPlane(
             st,
             cl,
             hierarchy,
@@ -171,6 +171,10 @@ def create_app(
                 review_source_names(host.runtime.sources) if host else mcp_source_names(cfg)
             ),
         )
+        if host is not None:  # an in-process gateway drives MCP tasks the moment a decision lands
+            cp.task_hook = host.gateway.tasks.on_decided
+            cp.task_sweep = host.gateway.tasks.sweep
+        return cp
 
     async def setup() -> None:
         """Late wiring for env-built apps (store pools need the running loop)."""

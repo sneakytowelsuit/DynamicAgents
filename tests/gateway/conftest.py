@@ -35,6 +35,7 @@ from hollow.gateway.problems import problem
 from hollow.gateway.tokens import Capability
 from hollow.identity import StaticCredentialBroker
 from hollow.store.memory import MemoryAuditLog
+from hollow.store.tasks import MemoryTaskStore
 
 SECRET = "test-runtime-secret"
 
@@ -99,11 +100,13 @@ def asgi_client(app: Any, headers: dict[str, str]) -> httpx2.AsyncClient:
 
 
 @asynccontextmanager
-async def mcp_client(app: Any, path: str, headers: dict[str, str]) -> AsyncIterator[Client]:
+async def mcp_client(
+    app: Any, path: str, headers: dict[str, str], **client_kw: Any
+) -> AsyncIterator[Client]:
     http = asgi_client(app, headers)
     async with http:
         t = streamable_http_client(f"http://test{path}", http_client=http, terminate_on_close=False)
-        async with Client(t, cache=None) as c:
+        async with Client(t, cache=None, **client_kw) as c:
             yield c
 
 
@@ -193,9 +196,11 @@ class Rig:
     def token(self, session_id: str = "s1", request_id: str = "r1") -> str:
         return self.tokens.issue(session_id, request_id, "bob")
 
-    def client(self, path: str = "/mcp/fake", token: str | None = None):  # type: ignore[no-untyped-def]
+    def client(self, path: str = "/mcp/fake", token: str | None = None, **client_kw: Any):  # type: ignore[no-untyped-def]
+        """An MCP client. Default: auto-negotiated (2026-07-28 against this gateway); pass
+        `mode="legacy"` for a 2025-11-25 handshake client, `extensions=[...]` for capabilities."""
         t = token if token is not None else self.token()
-        return mcp_client(self.gateway.asgi, path, {"Authorization": f"Bearer {t}"})
+        return mcp_client(self.gateway.asgi, path, {"Authorization": f"Bearer {t}"}, **client_kw)
 
 
 RigFactory = Callable[..., Rig]
@@ -211,6 +216,7 @@ async def make_rig(downstream: Downstream, tmp_path: Path):  # type: ignore[no-u
         tool_identity: dict[str, IdentityMode] | None = None,
         engine: Any = None,  # a GateEngine: enables TOOL-stage gating
         tool_gates: dict[str, tuple[str, ...]] | None = None,  # operator gates on server "fake"
+        gateway_kw: dict[str, Any] | None = None,  # extra Gateway kwargs (sources, ledgers, ...)
         **handle_kw: Any,
     ) -> Rig:
         events: list[tuple[str, dict[str, Any]]] = []
@@ -246,6 +252,7 @@ async def make_rig(downstream: Downstream, tmp_path: Path):  # type: ignore[no-u
             connector=connector,
             on_wait_for_user=lambda s, srv, t, p: waits.append((s, srv, t)),
             engine=engine,
+            **{"task_store": MemoryTaskStore(), "task_ttl_s": 3600.0, **(gateway_kw or {})},
         )
         gateways.append(gw)
         return Rig(gw, audit, sessions, tokens, downstream, broker, waits)
