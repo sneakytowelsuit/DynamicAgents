@@ -1,8 +1,8 @@
-"""Production wiring for the agent host: Claude SDK adapter, local skill sources, router."""
+"""Production wiring for the agent host: the selected harness adapter (Claude SDK by default,
+Codex), local skill sources, router."""
 
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -21,7 +21,7 @@ def build_host(
     with_router: bool = True,
     **adapter_overrides: Any,
 ) -> AgentHost:
-    from hollow.adapters.claude_sdk import ClaudeSDKAdapter
+    from hollow.adapters.select import build_adapter
     from hollow.router import build_router
 
     cfg_path = Path(config_path).resolve()
@@ -39,10 +39,7 @@ def build_host(
         standing=stores.standing,  # approvals v2: standing approvals auto-grant
         approvals_config=config.approvals,  # deadlines, summary review, re-request limits
     )
-    overrides: dict[str, Any] = dict(adapter_overrides)
-    if os.environ.get("HOLLOW_MODEL") and "model" not in overrides:
-        overrides["model"] = os.environ["HOLLOW_MODEL"]
-    adapter = ClaudeSDKAdapter.from_config(config, engine, **overrides)
+    adapter = build_adapter(config, engine, **adapter_overrides)
     router = build_router(config.router) if with_router else None
     broker, signer = build_identity(config)
     return AgentHost(config, stores, engine, router, adapter, broker=broker, signer=signer)
