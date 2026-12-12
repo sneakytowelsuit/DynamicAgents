@@ -131,6 +131,12 @@ def coerce(value: Any, typ: str) -> Any | None:
     return None
 
 
+def history_enabled(config: Any) -> bool:
+    """History is on when `history.enabled` says so, else whenever a dogwood gate exists."""
+    on = config.history.enabled
+    return bool(config.dogwood_gates) if on is None else on
+
+
 def principal_of(ctx: RequestContext) -> str:
     """The authenticated subject (operator-set `trusted.subject` first, as the AuthZEN gate)."""
     return str(ctx.trusted.get("subject") or ctx.principal.subject)
@@ -382,5 +388,6 @@ __all__ = [
     "coerce",
     "glob_to_regex",
     "has_dogwood_gate",
+    "history_enabled",
     "principal_of",
 ]

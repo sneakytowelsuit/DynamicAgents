@@ -58,6 +58,8 @@ from hollow.gateway import CapabilityTokens, Gateway, StoreSessionResolver, reso
 from hollow.gateway.sandbox import resolve_sandbox
 from hollow.host.errors import BadRequest, Busy, NotOwner, SessionNotFound
 from hollow.host.stores import Stores
+from hollow.policy.dogwood import bind_history
+from hollow.policy.history import HistoryRecorder, history_enabled
 from hollow.sources.factory import build_sources
 
 log = logging.getLogger(__name__)
@@ -149,6 +151,15 @@ class AgentHost:
                 "HarnessProfile): the gateway needs its tool naming"
             )
         self.profile = profile
+        # Event history (docs/policy-dogwood.md): the recorder the enforcement points and the
+        # Dogwood gates share. None when history is off (no dogwood_gates, not enabled).
+        self.history: HistoryRecorder | None = None
+        if history_enabled(config):
+            self.history = HistoryRecorder(stores.history, config.history, harness=profile.name)
+        bind_history(engine.registry, self.history)
+        bind_adapter = getattr(adapter, "bind_history", None)
+        if bind_adapter is not None:
+            bind_adapter(self.history)
         # The gateway reads sessions from the stores (cold sessions work; it could run in its own
         # process). A warm adapter only lends its live turn (user token, event stream).
         resolver = StoreSessionResolver(
@@ -179,6 +190,7 @@ class AgentHost:
             sources=self.runtime.sources,
             ledgers=stores.ledgers,
             task_store=stores.tasks,
+            history=self.history,
             sandbox=resolve_sandbox(config.script_sandbox, network=config.script_sandbox_network),
             **gw_kw,
         )

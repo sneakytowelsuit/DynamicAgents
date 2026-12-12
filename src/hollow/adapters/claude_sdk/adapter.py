@@ -144,6 +144,7 @@ class ClaudeSDKAdapter:
         self.transcripts = transcripts
         self.sessions = sessions
         self.ledgers = ledgers
+        self.history: Any = None  # hollow.policy.history.HistoryRecorder (bind_history)
         self.idle_ttl_s = idle_ttl_s
         self.defer_pending = defer_pending
         self._persisted: dict[str, str] = {}  # hollow session -> sdk id already stored
@@ -175,6 +176,10 @@ class ClaudeSDKAdapter:
         self.transcripts = stores.transcripts
         self.sessions = stores.sessions
         self.ledgers = stores.ledgers
+
+    def bind_history(self, recorder: Any) -> None:
+        """Let the hooks write the event history (docs/policy-dogwood.md); None turns it off."""
+        self.history = recorder
 
     def has_session(self, session_id: str) -> bool:
         """Warm: this process holds state for the session (False means a cold rebuild)."""
@@ -311,6 +316,13 @@ class ClaudeSDKAdapter:
             # turn on some versions) must end as a DENY, never an allow.
             can_use_tool=_deny_fallthrough,
         )
+        if self.history is not None:
+            # Event history for Dogwood gates: what a built-in tool did (MCP tools are recorded
+            # by the gateway). Not registered at all when history is off.
+            kw["hooks"]["PostToolUse"] = [HookMatcher(matcher=None, hooks=[hooks.post_tool_use])]
+            kw["hooks"]["PostToolUseFailure"] = [
+                HookMatcher(matcher=None, hooks=[hooks.post_tool_failure])
+            ]
         mcp = self.mcp_config(plan)
         if mcp:
             kw["mcp_servers"] = mcp
@@ -341,6 +353,7 @@ class ClaudeSDKAdapter:
             extra_roots=self.extra_read_roots,
             skills_subdir=self.skills_subdir,
             defer_pending=self.defer_pending,
+            history=self.history,
         )
 
     async def _ensure_client(self, st: SessionState, plan: Plan) -> ClaudeSDKClient:
