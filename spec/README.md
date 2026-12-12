@@ -52,7 +52,7 @@ formal conformance suite.
 | 6 Approver view | Operator-declared fields only | `tests/server/test_tool_approvals.py`, `tests/policy/test_authzen_gate.py` (mapping tests) |
 | 6 Tasks | Task for pending calls, claim, cancel, owner-only | `tests/gateway/test_tasks.py` |
 | 7 Remote skills, `strict` | Default, hold on first sight, revoke on any change | `tests/mcp_skills/test_strict.py`, `tests/mcp_skills/test_source.py`, `tests/mcp_skills/test_sep_client.py` |
-| 7 Remote skills, `guarded` | Text-only applies, capability change held, stale serving | `tests/mcp_skills/test_strict.py` (`test_opt_in_guarded_keeps_the_old_behaviour`), `tests/mcp_skills/test_source.py`, `tests/mcp_skills/test_guards.py` |
+| 7 Remote skills, `guarded` | Text-only applies, capability change held, stale serving | `tests/mcp_skills/test_strict.py` (`test_opt_in_guarded_keeps_the_old_behaviour`), `tests/mcp_skills/test_source.py`, `tests/mcp_skills/test_review_api.py` |
 | 8 Denial text | Wording, sanitising, envelope never names approvers, same text from hook and gateway | `tests/core/test_gate_text.py`, `tests/core/test_problems.py`, `tests/gateway/test_stateless.py`, `tests/adapters/test_hook_problems.py` |
 | 9 Security | Fail closed, untrusted client hints | `tests/server/test_client_hints.py`, `tests/policy/test_authzen_gate.py`, `tests/gateway/test_sandbox.py` |
 
