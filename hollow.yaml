@@ -64,6 +64,8 @@ harness:
   model: claude-opus-5-5
   confine_files: true
   permission_mode: default
+  # defer_pending: true   # a pending built-in tool gate ends the turn as tool_deferred (resumes on
+  #                        # decision) instead of denying; false = deny and tell the model
 
 workspace_root: .state/sessions
 

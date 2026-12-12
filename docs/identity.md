@@ -48,6 +48,18 @@ owner returns with a fresh token. `agent_for_user` and `agent` keep working: the
 the authority, and it is recorded in the attestation and audit log. The runtime passes
 `request.extra["user_token"]` (fresh access token) and `request.extra["approval_ids"]`.
 
+## Gateway authentication and cold sessions
+The gateway authenticates every request with the per-turn capability token
+(`hollow.gateway.tokens`): `v1.<payload>.<HMAC>` over `{sid, sub, rid, exp}`. `sub` is the session
+owner's subject. The gateway loads the session from the stores and refuses the call, with the same
+"session does not exist" answer as an unknown id, when the token's `sub` is not the owner (a token
+for another user's session id is useless). There is no `Mcp-Session-Id`. Without a running turn
+there is no `user_token`, so `user` mode waits for the user exactly as in "Resume by an approver"
+above; `agent` and `agent_for_user` work. An MCP task (docs/mcp-compliance.md) that runs after an
+out-of-band approval is such a case: it runs as the originating session owner with the approvals
+recorded in the audit log, and a `user`-mode tool leaves the task `working` ("waiting for the
+user to be present") until the owner returns.
+
 ## Config
 ```yaml
 identity:                      # parsed by hollow.identity.load_identity_config

@@ -8,27 +8,37 @@ These are the decisions agreed with the user on 2026-12-09, recorded in DESIGN.m
 ## Shape
 
 ```
-harness (Claude CLI, ...)  ──MCP/HTTP──▶  hollow gateway (in the runtime process)  ──MCP/HTTP + token──▶ downstream MCP
-   tools: mcp__tickets__create_ticket       /mcp/<server>   per-session capability       tickets-mcp (validates Keycloak JWT)
+harness (Claude CLI, Codex, ...) ──MCP/HTTP──▶  hollow gateway (stateless; in the runtime process or its own)  ──MCP/HTTP + token──▶ downstream MCP
+   tools: mcp__tickets__create_ticket       /mcp/<server>   capability token → session from the stores   tickets-mcp (validates Keycloak JWT)
           mcp__skills__release_notes__...   /mcp/skills     ledger re-check → broker → audit
+          mcp__skills__load_skill
 ```
 
 * **Placement.** The gateway is an ASGI app mounted in the **runtime** (`hollow.host.http`), at
-  `/mcp/<server>`. Turns run in the runtime, so the gateway shares the warm session state (the
-  ledger, `user_token`, approvals) and needs no network hop. The harness reaches it over
-  localhost HTTP. This keeps it harness-agnostic: anything that speaks MCP can use it.
+  `/mcp/<server>`. It keeps no per-connection state: every request is resolved from the stores
+  (`StoreSessionResolver`: session record, `LedgerStore`, approvals, skill sources), so it serves
+  cold sessions and could run as a separate process over the same Postgres. A warm adapter may
+  lend its live turn (`LiveTurns`: the turn's request context with the user token, and its event
+  stream), but nothing depends on it. The harness reaches the gateway over HTTP. This keeps it
+  harness-agnostic: anything that speaks MCP can use it.
 * **Session binding.** For each turn the runtime issues a short-lived **capability token**: an
-  HMAC over (session_id, request_id, expiry) using the runtime secret. The adapter puts it in
+  HMAC over (session_id, subject, request_id, expiry) using the runtime secret. The adapter puts it in
   each MCP server entry as `Authorization: Bearer …`. The gateway rejects calls with a missing,
-  expired or other-session token, so one session can never use another session's tools or
-  identity.
+  expired or other-session token, and refuses (as "session does not exist") a token whose
+  `sub` is not the owner of the session it names, so one session can never use another
+  session's tools or identity. The token replaces `Mcp-Session-Id`, which the 2026-07-28 wire
+  removes (SEP-2567).
 * **Names.** Each downstream server is registered with the harness under its **own name**,
   pointing at `/mcp/<name>`. Tool names therefore stay `mcp__<server>__<tool>`, and skill
   authors write exactly that in `allowed-tools`. The harness doesn't know a gateway exists.
-* **Visibility.** `tools/list` for a server returns only the tools the session's ledger
-  currently permits. When a skill loads, the ledger changes and the gateway sends
-  `notifications/tools/list_changed`. Every call re-checks the ledger, because the list alone
-  is not enforcement.
+* **Visibility.** `tools/list` returns every tool a skill the session owner may see
+  (policy) names in `allowed-tools`, plus the built-in `load_skill` tool on `/mcp/skills`. It
+  depends on identity and configuration only, never on the ledger, so it is the same before and
+  after a skill loads and the gateway never sends `list_changed` (SEP-2567). Every call
+  re-checks the ledger (from the durable store): a call to a tool whose skill is not loaded fails
+  with "Load skill X first (load_skill)", and `load_skill` runs the skill's LOAD gates, records
+  the unlock and returns SKILL.md and the file list. 2025-11-25 clients get the same list (the
+  old gateway could not send `list_changed` over its stateless transport either).
 * **Skill scripts as typed tools.** A built-in `skills` server exposes the scripts of loaded
   skills that declare a schema: `scripts/<name>.py` plus `scripts/<name>.tool.json`, holding
   `{description, input_schema, argv?, stdin?}`. A skill may contain extra files, so this stays
@@ -55,7 +65,7 @@ harmless tool (`whoami`) and a dangerous one (`close_stale_tickets`).
   A skill can only add gates. An unknown gate name fails closed (`gate-error`).
 * **Enforcement points, one engine method** (`GateEngine.evaluate_tool`, returning an ordinary
   `Decision` with `stage="tool"`):
-  1. `Gateway._on_call_tool`, after `ledger.permits` and **before** the credential broker: MCP
+  1. `Gateway._on_call_tool` (`_tool_gate`), after `ledger.permits` and **before** the credential broker: MCP
      tools and `skills` script tools;
   2. the Claude SDK `PreToolUse` hook, for harness built-ins (`Bash`, `Read`, ...). Tools named
      `mcp__*` are not judged by the hook, so a grant is never consumed twice.
