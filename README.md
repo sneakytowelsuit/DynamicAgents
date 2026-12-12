@@ -32,8 +32,10 @@ Outstanding:
   an approval the model has to retry the call; and the shell should stay `off`.
 - **The Dogwood deny path is shown by tests only.** Live, the model followed the skill and ran
   the tests before publishing, so only the allow path has been exercised end to end.
-- **mise support is in progress.** It is not on `main` yet. Until it lands, use Nix or the
-  containers below.
+- **mise support is verified on Linux only.** It was tested in a Debian container: all tools
+  install, the tests and lint pass, and the full dev stack starts. It has not been tested on
+  macOS. bubblewrap and Docker/Podman are system packages that mise cannot provide (see
+  [`docs/dev-environment-mise.md`](docs/dev-environment-mise.md)).
 - **The implementation still differs from the spec in places**, all listed in the spec's
   conformance section ([`spec/hollow-skill-gating.md`](spec/hollow-skill-gating.md)):
   - A malformed `hollow-tool-requires` entry is skipped, rather than the skill failing to load.
