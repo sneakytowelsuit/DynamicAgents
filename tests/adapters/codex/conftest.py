@@ -40,7 +40,7 @@ Use echo.
 SHELL_SKILL = """---
 name: shell-skill
 description: Runs echo and edits files.
-allowed-tools: Bash(echo:*) Edit
+allowed-tools: Bash(echo:*) Bash(cat:*) Bash(curl:*) Edit
 ---
 Use the shell.
 """

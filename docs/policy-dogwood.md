@@ -322,6 +322,10 @@ A harness adapter records through `hollow.policy.history.HistoryRecorder`
 ok=...)` when it finished, and `record_skill_load(ctx, skill)` when a skill loads. Build `ToolCall`
 with the harness' full tool name; set `HarnessProfile.name` (it becomes `harness`).
 
+The Codex adapter (`BuiltinGuard`) is the reference for a harness that has an approval callback
+instead of hooks: it records the `request` when it answers `accept` and the `response` / `error`
+on `item/completed` (see docs/harness-codex.md, "Event history").
+
 ## Not done
 
 * A `request` row is not written in the audit transaction (separate, existing write path).
