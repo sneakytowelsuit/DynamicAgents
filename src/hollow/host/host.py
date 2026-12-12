@@ -136,11 +136,19 @@ class AgentHost:
         gw_kw: dict[str, Any] = {}
         if gateway_connector is not None:
             gw_kw["connector"] = gateway_connector
+        profile = getattr(adapter, "profile", None)
+        if profile is None:
+            raise ValueError(
+                f"adapter {type(adapter).__name__} has no `profile` (hollow.core.profile."
+                "HarnessProfile): the gateway needs its tool naming"
+            )
+        self.profile = profile
         self.gateway = Gateway(
             [m.to_spec() for m in config.mcp_servers],
             self.broker,
             _AdapterSessions(adapter),  # the adapter's warm per-session state
             self.tokens,
+            naming=profile.naming,
             audit=stores.audit,
             base_uri=config.problems.base_uri,
             on_wait_for_user=self._on_wait_for_user,
@@ -217,7 +225,7 @@ class AgentHost:
         carries a user token reads (and resolves) it to add the retry hint, and the owner sees
         "session X needs you" in the bell. The gateway callback is sync, so the write is a task."""
         task = asyncio.get_running_loop().create_task(
-            self._note_wait(session_id, f"mcp__{server}__{tool}")
+            self._note_wait(session_id, self.profile.naming.full(server, tool))
         )
         self._bg.add(task)
         task.add_done_callback(self._bg.discard)

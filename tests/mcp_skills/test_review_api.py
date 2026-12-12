@@ -15,6 +15,7 @@ import httpx
 import pytest
 import uvicorn
 
+from hollow.adapters.claude_sdk.profile import CLAUDE_PROFILE
 from hollow.core.config import HollowConfig
 from hollow.core.gates import GateEngine, GateRegistry
 from hollow.core.types import ApproverPolicy
@@ -31,6 +32,7 @@ async def _open() -> Stores:
 
 class _Idle:
     name = "idle"
+    profile = CLAUDE_PROFILE
 
     def __init__(self) -> None:
         self.turns = 0

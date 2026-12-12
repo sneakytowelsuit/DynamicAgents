@@ -85,7 +85,7 @@ async def test_skill_stricter_wins_over_operator(eng):
 
 async def test_overlay_tool_requires_union(eng):
     eng.configure_skill_gates(rules(sk={"tool_requires": {"mcp__t__*": ["op_gate"]}}))
-    call = ToolCall("mcp__t__x", {}, "d", "t")
+    call = ToolCall("mcp__t__x", {}, "d", "t", "x")
     own = skill("sk", tool_requires={"mcp__t__x": ("skill_gate",)})
     assert eng.gates_for_tool(call, own) == ("op_gate", "skill_gate")
     assert eng.gates_for_tool(call, skill("other")) == ()

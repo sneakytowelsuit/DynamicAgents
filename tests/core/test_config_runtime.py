@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from hollow.adapters.claude_sdk.profile import CLAUDE_PROFILE
 from hollow.core.approvals import InMemoryApprovalStore
 from hollow.core.config import HollowConfig, default_config, load_config
 from hollow.core.gates import GateEngine, GateRegistry
@@ -54,6 +55,7 @@ class FakeRouter:
 
 class FakeAdapter:
     name = "fake"
+    profile = CLAUDE_PROFILE
 
     def __init__(self, plan):
         self.plan = plan

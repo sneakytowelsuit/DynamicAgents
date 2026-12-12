@@ -9,6 +9,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from hollow.adapters.claude_sdk.profile import CLAUDE_PROFILE
 from hollow.core.config import HollowConfig
 from hollow.core.gates import GateEngine, GateRegistry
 from hollow.core.types import RoleHierarchy
@@ -101,12 +102,17 @@ async def test_wrong_signature_rejected():
         await auth(Jwks(jwk)).validate_token(token(other))
 
 
+class _Adapter:
+    name = "stub"
+    profile = CLAUDE_PROFILE
+
+
 def test_me_endpoint_with_bearer(tmp_path):
     priv, jwk = make_key("k1")
     config = HollowConfig(workspace_root=tmp_path)
     stores = make_stores()
     engine = GateEngine(GateRegistry(), stores.approvals)
-    host = AgentHost(config, stores, engine, None, object(), sources=[])  # type: ignore[arg-type]
+    host = AgentHost(config, stores, engine, None, _Adapter(), sources=[])  # type: ignore[arg-type]
     app = create_app(host=host, authenticator=auth(Jwks(jwk)))
     c = TestClient(app)
     assert c.get("/api/me").status_code == 401

@@ -31,6 +31,7 @@ from claude_agent_sdk import (
 )
 
 from hollow.adapters.claude_sdk.hooks import HookLogic
+from hollow.adapters.claude_sdk.profile import CLAUDE_PROFILE
 from hollow.adapters.claude_sdk.session import SessionState
 from hollow.adapters.claude_sdk.transcripts import ClaudeTranscriptBridge
 from hollow.core.gates import GateEngine
@@ -50,7 +51,7 @@ from hollow.gateway import SessionHandle, peek_expiry
 log = logging.getLogger(__name__)
 
 DEFAULT_BASE_PROMPT = Path(__file__).resolve().parent.parent / "prompts" / "base.md"
-DEFAULT_BASE_TOOLS = ("Skill", "Read", "Glob", "Grep")
+DEFAULT_BASE_TOOLS = CLAUDE_PROFILE.base_tools
 _TOOL_NAME = re.compile(r"^([A-Za-z0-9_*.\-]+)")
 _END = object()
 HARNESS_KEY = "claude_sdk_session"  # SessionRecord.harness key: hollow session -> SDK session id
@@ -65,27 +66,33 @@ def tool_names(patterns: Sequence[str]) -> list[str]:
         if (
             m
             and "*" not in m.group(1)
-            and not m.group(1).startswith("mcp__")
+            and not CLAUDE_PROFILE.naming.is_mcp(m.group(1))
             and m.group(1) not in out
         ):
             out.append(m.group(1))
     return out
 
 
+def default_ledger(base_tools: Sequence[str]) -> SessionLedger:
+    return SessionLedger(base_tools, extractors=CLAUDE_PROFILE.extractors)
+
+
 class ClaudeSDKAdapter:
     name = "claude_sdk"
+    #: naming/tool conventions core and the gateway use for this harness
+    profile = CLAUDE_PROFILE
 
     def __init__(
         self,
         engine: GateEngine,
         *,
-        base_tools: Sequence[str] = DEFAULT_BASE_TOOLS,
+        base_tools: Sequence[str] | None = None,
         base_prompt: str | Path | None = None,
         model: str | None = None,
         cli_path: str | Path | None = None,
         precondition_gates: Sequence[str] = (),
         skills_subdir: str = ".claude/skills",
-        ledger_factory: Callable[[Sequence[str]], CapabilityLedger] = SessionLedger,
+        ledger_factory: Callable[[Sequence[str]], CapabilityLedger] = default_ledger,
         confine_files: bool = True,
         extra_read_roots: Sequence[Path] = (),
         permission_mode: str = "default",
@@ -97,7 +104,10 @@ class ClaudeSDKAdapter:
         idle_ttl_s: float = 1800.0,
     ):
         self.engine = engine
-        self.base_tools = tuple(dict.fromkeys(("Skill", *base_tools)))
+        skill_tool = CLAUDE_PROFILE.skill_tool or "Skill"
+        self.base_tools = tuple(
+            dict.fromkeys((skill_tool, *(DEFAULT_BASE_TOOLS if base_tools is None else base_tools)))
+        )
         if base_prompt is None:
             base_prompt = DEFAULT_BASE_PROMPT
         self.base_prompt = (

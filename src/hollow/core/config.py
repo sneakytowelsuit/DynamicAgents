@@ -150,7 +150,8 @@ class HollowConfig(BaseModel):
     on_conflict: Literal["error", "first"] = "error"  # skill name collisions across sources
     gate_modules: list[str] = Field(default_factory=list)  # dotted paths, imported at startup
     preconditions: list[str] = Field(default_factory=list)  # global gate names
-    base_tools: list[str] = Field(default_factory=lambda: ["Skill", "Read", "Glob", "Grep"])
+    # None: the harness adapter's own default (its HarnessProfile.base_tools)
+    base_tools: list[str] | None = None
     router: dict[str, Any] = Field(default_factory=dict)  # opaque; router factory reads it
     harness: dict[str, Any] = Field(default_factory=dict)  # opaque; adapter reads it
     workspace_root: Path = Path(".state/sessions")

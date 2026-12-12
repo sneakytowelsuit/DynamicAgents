@@ -252,8 +252,7 @@ class GateEngine:
         names: list[str] = []
         spec = self.servers.get(call.server) if call.server else None
         if spec is not None:
-            prefix = f"mcp__{spec.name}__"
-            bare = call.name[len(prefix) :] if call.name.startswith(prefix) else call.name
+            bare = call.tool if call.tool is not None else call.name
             for pat, fields in spec.approver_fields.items():
                 if fnmatchcase(bare, pat):
                     names.extend(fields)
@@ -270,8 +269,7 @@ class GateEngine:
         names: list[str] = []
         spec = self.servers.get(call.server) if call.server else None
         if spec is not None:
-            prefix = f"mcp__{spec.name}__"
-            bare = call.name[len(prefix) :] if call.name.startswith(prefix) else call.name
+            bare = call.tool if call.tool is not None else call.name
             for pat, gates in spec.tool_gates.items():
                 if fnmatchcase(bare, pat):
                     names.extend(gates)

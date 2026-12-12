@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from hollow.adapters.claude_sdk.adapter import default_ledger as SessionLedger
 from hollow.adapters.claude_sdk.hooks import HookLogic
 from hollow.adapters.claude_sdk.session import SessionState
 from hollow.core.approvals import InMemoryApprovalStore
 from hollow.core.config import ApprovalsConfig
 from hollow.core.gates import GateEngine, GateRegistry
-from hollow.core.ledger import SessionLedger
 from hollow.core.types import ApproverPolicy, OnDeny, Plan, Principal, RequestContext, SkillManifest
 
 MARKER = "SECRET-CMD-MARKER-31337"

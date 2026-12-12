@@ -1,6 +1,6 @@
 """hollow MCP gateway (docs/phase3-gateway-identity.md)."""
 
-from hollow.gateway.app import SKILLS, Gateway, args_digest, tool_full_name
+from hollow.gateway.app import SKILLS, Gateway, args_digest
 from hollow.gateway.session import SessionHandle, SessionProvider
 from hollow.gateway.skilltools import SkillTool, discover, tool_name
 from hollow.gateway.tokens import (
@@ -24,6 +24,5 @@ __all__ = [
     "discover",
     "peek_expiry",
     "resolve_secret",
-    "tool_full_name",
     "tool_name",
 ]

@@ -1,7 +1,12 @@
 import pytest
 
-from hollow.core.ledger import SessionLedger
+from hollow.adapters.claude_sdk.profile import CLAUDE_EXTRACTORS
+from hollow.core.ledger import SessionLedger as _Ledger
 from hollow.core.types import SkillManifest
+
+
+def SessionLedger(base=(), extractors=None):  # noqa: N802  (Claude's extractors, as before)
+    return _Ledger(base, extractors={**CLAUDE_EXTRACTORS, **(extractors or {})})
 
 
 def skill(*tools, name="s"):
@@ -69,7 +74,6 @@ def test_pluggable_extractor():
 
 
 def test_prefix_dir_pattern_rejects_parent_traversal():
-    from hollow.core.ledger import SessionLedger
     from hollow.core.types import SkillManifest
 
     led = SessionLedger(["Skill"])

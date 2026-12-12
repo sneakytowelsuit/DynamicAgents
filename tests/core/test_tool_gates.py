@@ -101,7 +101,7 @@ def ctx(session="s1"):
 def tc(tool="close_stale", args=None, server="tix"):
     args = args if args is not None else {"days": 30}
     name = f"mcp__{server}__{tool}" if server else tool
-    return ToolCall(name, args, args_digest(args), server)
+    return ToolCall(name, args, args_digest(args), server, tool if server else None)
 
 
 SK = SkillManifest("admin", "d", "t", digest="d1")

@@ -45,7 +45,7 @@ def test_demo_config_gates_only_the_dangerous_tool() -> None:
     eng.configure_tools(cfg.tool_gates, [m.to_spec() for m in cfg.mcp_servers])
 
     def gates(tool: str) -> tuple[str, ...]:
-        return eng.gates_for_tool(ToolCall(f"mcp__tickets__{tool}", {}, "", "tickets"), None)
+        return eng.gates_for_tool(ToolCall(f"mcp__tickets__{tool}", {}, "", "tickets", tool), None)
 
     assert gates("close_stale_tickets") == ("bulk_close_approved",)
     assert gates("whoami") == () and gates("list_tickets") == ()

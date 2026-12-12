@@ -37,6 +37,7 @@ from starlette.types import Receive, Scope, Send
 from hollow.core import problems as P
 from hollow.core import toolgate
 from hollow.core.gates import GateEngine
+from hollow.core.profile import ToolNaming
 from hollow.core.runtime import decision_summary
 from hollow.core.toolgate import args_digest
 from hollow.core.types import (
@@ -82,10 +83,6 @@ _SCOPE_KEY = "hollow.gateway"
 WaitHook = Callable[[str, str, str, Problem], None]
 
 
-def tool_full_name(server: str, tool: str) -> str:
-    return f"mcp__{server}__{tool}"
-
-
 class Gateway:
     def __init__(
         self,
@@ -94,6 +91,7 @@ class Gateway:
         sessions: SessionProvider,
         tokens: CapabilityTokens,
         *,
+        naming: ToolNaming,
         audit: AuditLog | None = None,
         base_uri: str = P.DEFAULT_BASE_URI,
         connector: Connector = http_connector,
@@ -106,6 +104,7 @@ class Gateway:
         self.servers: dict[str, McpServerSpec] = {s.name: s for s in servers}
         if SKILLS in self.servers:
             raise ValueError(f"'{SKILLS}' is reserved for the built-in skill-tools server")
+        self.naming = naming  # how the harness spells `<server>`/`<tool>` (adapter profile)
         self.broker = broker
         self.sessions = sessions
         self.tokens = tokens
@@ -225,7 +224,7 @@ class Gateway:
             except Exception as e:
                 log.warning("tools/list for '%s' failed (%s); listing nothing", name, _why(e))
                 tools = []
-        listed = [t for t in tools if self._listed(handle, tool_full_name(name, t.name))]
+        listed = [t for t in tools if self._listed(handle, self.naming.full(name, t.name))]
         return types.ListToolsResult(tools=listed)
 
     def _listed(self, handle: SessionHandle, full: str) -> bool:
@@ -262,7 +261,7 @@ class Gateway:
             prob = self._inactive(cap)
             await self._audit(None, cap, name, tool, args, "denied", prob, None, (), (), t0)
             return self._error(prob)
-        full = tool_full_name(name, tool)
+        full = self.naming.full(name, tool)
         skill = self._skill_for(handle, full)
         ids, approvers = await self._approvals(handle, skill)
         if not handle.ledger.permits(full, args):
@@ -453,7 +452,7 @@ class Gateway:
         `hollow-tool-requires`). (decision, None) to go on; (None, error result) when refused.
         Nothing is consumed here, see `_consume`."""
         assert self.engine is not None
-        call = ToolCall(full, args, args_digest(args), name)
+        call = ToolCall(full, args, args_digest(args), name, tool)
         manifest = toolgate.skill_for_tool(handle.ledger, handle.visible, full)
         skill = manifest.name if manifest else skill
         try:
@@ -496,7 +495,7 @@ class Gateway:
         denied = await self.engine.consume(decision, handle.request)
         if denied is None:
             return None
-        call = ToolCall(full, args, args_digest(args), name)
+        call = ToolCall(full, args, args_digest(args), name, tool)
         return await self._tool_refused(
             handle, cap, name, tool, full, args, skill, denied, call, ids, approvers, t0
         )
@@ -630,7 +629,7 @@ class Gateway:
         mode: IdentityMode | None = cred.mode if cred else None
         if mode is None and spec is not None:
             mode = spec.identity_for(tool)
-        full = tool_full_name(server, tool)
+        full = self.naming.full(server, tool)
         skill = self._skill_for(handle, full) if handle else None
         rec = AuditRecord(
             id=uuid.uuid4().hex,

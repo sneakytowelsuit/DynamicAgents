@@ -19,7 +19,8 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
-from hollow.core.ledger import SessionLedger
+from hollow.adapters.claude_sdk.adapter import default_ledger as SessionLedger
+from hollow.adapters.claude_sdk.profile import CLAUDE_PROFILE
 from hollow.core.types import (
     Credential,
     IdentityMode,
@@ -231,6 +232,7 @@ async def make_rig(downstream: Downstream, tmp_path: Path):  # type: ignore[no-u
             broker,
             sessions,
             tokens,
+            naming=CLAUDE_PROFILE.naming,
             audit=audit,
             connector=connector,
             on_wait_for_user=lambda s, srv, t, p: waits.append((s, srv, t)),

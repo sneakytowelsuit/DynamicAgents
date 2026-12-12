@@ -19,6 +19,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from hollow.adapters.claude_sdk.profile import CLAUDE_PROFILE
 from hollow.adapters.claude_sdk.session import SessionState
 from hollow.core import problems as P
 from hollow.core import toolgate
@@ -36,7 +37,7 @@ from hollow.core.types import (
 
 log = logging.getLogger(__name__)
 
-SKILL_TOOL = "Skill"
+SKILL_TOOL = CLAUDE_PROFILE.skill_tool or "Skill"
 FILE_TOOLS = frozenset({"Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS"})
 _PATH_KEYS = ("file_path", "path", "notebook_path")
 _NO_BYPASS = (
@@ -91,7 +92,7 @@ class HookLogic:
             if name == SKILL_TOOL:
                 return await self._on_skill(tool_input)
             result = self._on_tool(name, tool_input)
-            if _is_allow(result) and not name.startswith("mcp__"):
+            if _is_allow(result) and not CLAUDE_PROFILE.naming.is_mcp(name):
                 # Harness built-ins: TOOL-stage gates. MCP tools are gated at the gateway
                 # (their call does not reach it twice), so they are not judged here.
                 return await self._tool_gates(name, tool_input)
