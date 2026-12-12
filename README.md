@@ -78,6 +78,7 @@ Open http://localhost:5173. The demo users are listed in
 |---|---|
 | [`DESIGN.md`](DESIGN.md) | Architecture, request lifecycle, contracts, RBAC, RFC 9457, resumability |
 | [`docs/phase3-gateway-identity.md`](docs/phase3-gateway-identity.md) | MCP gateway, identity modes, audit |
+| [`docs/harness-codex.md`](docs/harness-codex.md) | The OpenAI Codex harness (`HOLLOW_HARNESS=codex`): setup, login, what is enforced where, gaps vs Claude |
 | [`docs/mcp-compliance.md`](docs/mcp-compliance.md) | Which MCP SEPs hollow implements (sessionless, tasks, approvals, actionable denials), and the deviations |
 | [`docs/identity.md`](docs/identity.md) | Token exchange, delegation findings, inspecting tokens |
 | [`docs/wave4.md`](docs/wave4.md) | Per-tool gating, skills over MCP, durable notifications (spec + as-built notes) |

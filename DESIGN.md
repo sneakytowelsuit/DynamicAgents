@@ -67,6 +67,7 @@ src/hollow/
   sources/    base.py, local.py (default), s3.py / db.py / git.py (stubs, same interface)
   router/     triggers.py, jev.py (TypeSafe Jev, `choice`), llm.py (Haiku), layered.py
   adapters/   claude_sdk/ (hooks, workspace materialization, runner)
+              codex/ (codex app-server over stdio; enforcement via the gateway), select.py
   cli/        repl.py (interactive, multi-turn)
 skills/       repo-reviewed skills (the default LocalSkillSource root)
 gates/        user gate predicates (imported by config)
@@ -392,3 +393,14 @@ def network_available(ctx):
   `skill-not-loaded`, `skill-unavailable`; HTTP errors use `not-found`, `conflict`, `forbidden`,
   `unauthorized`, `validation-error` (with an `errors` list), `session-busy`
   (`retryable`, `Retry-After`), `bad-request`, `internal-error`; other statuses use `about:blank`.
+
+
+## Harness portability: Codex (docs/harness-codex.md)
+
+Hollow's enforcement is the MCP gateway, so a harness only has to speak MCP and carry the
+per-turn capability token. The Codex adapter (`HOLLOW_HARNESS=codex` or `harness.kind: codex`)
+drives `codex app-server`, one process per turn, with the gateway's endpoints as its only MCP
+servers, native skills disabled, built-ins off by default (approvals answered by the same gate
+engine when on), and the Codex thread id stored in `SessionRecord.harness`. A pending approval ends
+the turn and the host's existing resume path continues it on the same thread. `HarnessProfile`
+(`adapters/codex/profile.py`) supplies the naming; the rest of hollow.yaml is shared.

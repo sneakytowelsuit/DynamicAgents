@@ -1,7 +1,7 @@
 # MCP compliance (spec 2026-07-28)
 
 Hollow's MCP gateway (`hollow.gateway`) is the portable enforcement point for any MCP-capable
-harness: the Claude adapter uses it today and a Codex adapter will. This page lists which SEPs it
+harness: the Claude adapter and the Codex adapter (docs/harness-codex.md) both use it. This page lists which SEPs it
 implements, how, and where it deviates. Primary sources are linked at the end.
 
 ## At a glance
@@ -195,7 +195,6 @@ this NixOS host (exit 127), so only the nix-provided CLI was exercised.
 * A launcher for the gateway as its own process (the code has no dependency on a warm harness,
   `StoreSessionResolver` takes plain stores, but there is no entry point or deployment doc).
 * `notifications/tasks`, `subscriptions/listen`, MRTR `inputRequests` on tasks.
-* A distinct Codex tool-naming profile (`HarnessProfile`/`ToolNaming` is the seam).
 * `skills` script tools still run in the gateway process, in the session workspace (sandbox
   unchanged); a separate gateway therefore needs the same workspace volume or re-materializes
   skills on demand (it does: `ensure_files`).

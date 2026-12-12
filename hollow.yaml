@@ -61,8 +61,12 @@ router:
     timeout: 30.0            # the CLI path is slower (~seconds of startup)
     probe_on_start: false    # billable; key/binary checks always run
 
-# Claude SDK adapter settings (see ClaudeSDKAdapter.from_config).
+# Harness settings. `kind` (or env HOLLOW_HARNESS) picks the adapter: claude (default) | codex.
+# The keys below are the Claude SDK adapter's (ClaudeSDKAdapter.from_config); Codex reads the
+# `codex:` sub-table (docs/harness-codex.md), e.g.
+#   codex: { home: /abs/path/.state/codex, shell: off }     # model: HOLLOW_CODEX_MODEL
 harness:
+  kind: claude
   model: claude-opus-5-5
   confine_files: true
   permission_mode: default
