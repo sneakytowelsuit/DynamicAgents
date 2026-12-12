@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# postgres-dev: a dev Postgres whose data lives in ./.state/postgres (no containers).
+#
+# The single source of truth for the dev Postgres, shared by:
+#   * Nix:  nix/postgres-dev.nix wraps this file and puts postgresql_17 on PATH.
+#   * mise: `mise run postgres` / process-compose.yaml find it via [env] _.path = scripts/dev,
+#           with the Postgres binaries from mise.toml's [tools].
+# Needs on PATH: initdb, postgres, pg_isready, psql, createdb.
+#
+# Environment overrides:
+#   HOLLOW_STATE_DIR  state root (default $PWD/.state); data goes in $HOLLOW_STATE_DIR/postgres
+#   HOLLOW_PG_PORT    TCP port on 127.0.0.1 (default 5433, never 5432, so no clash with a system Postgres)
+set -euo pipefail
+
+state="${HOLLOW_STATE_DIR:-$PWD/.state}"
+data="$state/postgres"
+sockdir="$state/postgres-sock"   # unix socket directory (must be short: <=107 chars total)
+port="${HOLLOW_PG_PORT:-5433}"
+mkdir -p "$state" "$sockdir"
+
+# First run only: create the cluster. `trust` auth is fine because we listen on
+# loopback + a socket inside our own directory only. Idempotent via the PG_VERSION marker.
+if [ ! -f "$data/PG_VERSION" ]; then
+  echo "postgres-dev: initialising cluster in $data"
+  initdb --pgdata="$data" --username="${USER:-$(id -un)}" --auth=trust --encoding=UTF8 --no-instructions
+fi
+
+# Run `postgres` itself in the background of this script (so process-compose supervises the
+# script and the trap forwards signals), make sure the `hollow` database exists, then wait.
+postgres -D "$data" -c listen_addresses=127.0.0.1 -c port="$port" \
+  -c unix_socket_directories="$sockdir" -c fsync=off -c synchronous_commit=off &
+pg_pid=$!
+trap 'kill -TERM "$pg_pid" 2>/dev/null; wait "$pg_pid"' TERM INT
+
+# Wait for readiness, then create the database if missing (idempotent).
+until pg_isready -q -h 127.0.0.1 -p "$port" -d postgres; do
+  kill -0 "$pg_pid" 2>/dev/null || { echo "postgres-dev: server exited early" >&2; exit 1; }
+  sleep 0.2
+done
+if ! psql -h 127.0.0.1 -p "$port" -d postgres -Atqc \
+    "SELECT 1 FROM pg_database WHERE datname = 'hollow'" | grep -q 1; then
+  createdb -h 127.0.0.1 -p "$port" hollow
+  echo "postgres-dev: created database hollow"
+fi
+echo "postgres-dev: ready on 127.0.0.1:$port (socket dir $sockdir)"
+wait "$pg_pid"

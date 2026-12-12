@@ -33,3 +33,4 @@ Every file here starts with a `Layer:` line. The layers are:
 | [`temporal.md`](temporal.md) | Optional Temporal orchestration behind the outbox |
 | [`dev-stack.md`](dev-stack.md) | Running the stack with Nix: users, realm, gate matrix |
 | [`docker.md`](docker.md) | Running the stack with containers |
+| [`dev-environment-mise.md`](dev-environment-mise.md) | The dev environment without Nix: `mise.toml`, tool table, tasks, what mise cannot provide |

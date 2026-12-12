@@ -1,0 +1,106 @@
+# mise (https://mise.jdx.dev): the non-Nix way to get the same toolchain, env and tasks as
+# flake.nix + .envrc. Nix + direnv stays the primary setup; see docs/dev-environment-mise.md.
+#
+#   mise install      # tools below (prebuilt binaries only; nothing compiles from source)
+#   mise run setup    # uv sync + pnpm install
+#   mise run dev      # the same process-compose stack as `nix run .#dev`
+#
+# tests/core/test_toolchain_parity.py fails if python / node / postgres here drift from flake.nix.
+
+min_version = "2026.1.0"
+
+[tools]
+# Same major.minor as the Nix devShell (python313, nodejs_22, postgresql_17). Exact patch
+# versions are mise's to resolve; `mise.lock` (if you create one) pins them.
+python = "3.13"                  # core: python-build-standalone prebuilt
+node = "22"                      # core
+uv = "0.13.7"                    # aqua
+ruff = "0.17.4"                  # aqua
+pnpm = "12.9.0"                  # aqua
+process-compose = "1.122.0"      # aqua
+temporal = "1.9.1"               # aqua: temporalio/cli
+gitleaks = "8.30.1"              # aqua
+claude = "2.1.322"               # aqua: anthropics/claude-code (the `claude` CLI; for `claude setup-token`)
+"npm:pyright" = "1.1.414"        # npm
+# Optional: the Codex harness CLI (docs/harness-codex.md). `mise use npm:@openai/codex`.
+
+# Postgres 17: portable prebuilt server + client binaries (initdb, pg_ctl, postgres, psql,
+# pg_isready, createdb). Used by scripts/dev/postgres-dev and tests/store's throwaway servers.
+"github:theseus-rs/postgresql-binaries" = "17.12.0"
+
+# Keycloak: upstream release tarball (kc.sh) + Java 21 (Keycloak 26 requires 21+).
+# scripts/dev/keycloak-dev finds kc.sh on PATH and runs from a writable copy under .state/.
+java = "temurin-21"              # core
+"http:keycloak" = { version = "26.8.2", url = "https://github.com/keycloak/keycloak/releases/download/{{ version }}/keycloak-{{ version }}.tar.gz" }
+
+[env]
+# uv owns .venv (created by `mise run setup` / `uv sync`), like the Nix shellHook. Never let uv
+# download a foreign interpreter: mise's python is used.
+UV_PYTHON_DOWNLOADS = "never"
+UV_PROJECT_ENVIRONMENT = ".venv"
+VIRTUAL_ENV = "{{config_root}}/.venv"
+# .venv/bin: hollow, hollow-server, pytest, ...; scripts/dev: postgres-dev, keycloak-dev, which
+# process-compose.yaml calls by bare name.
+_.path = ["{{config_root}}/.venv/bin", "{{config_root}}/scripts/dev"]
+# Local, uncommitted secrets (ANTHROPIC_API_KEY, TYPESAFE_API_KEY, ...); optional, like
+# `dotenv_if_exists .env` in .envrc.
+_.file = { path = ".env", redact = true }
+# HOLLOW_CLAUDE_CLI is deliberately unset (the Nix shell sets it only because the SDK wheel's
+# bundled `claude` cannot run on NixOS): off NixOS hollow falls back to that bundled binary.
+
+# ---------------------------------------------------------------------------------------------
+[tasks.setup]
+description = "uv sync (dev group + all extras) and pnpm install in web/"
+run = ["uv sync", "pnpm -C web install"]
+
+[tasks.dev]
+description = "Postgres + Keycloak + tickets + API + web via process-compose (like `nix run .#dev`)"
+run = "mkdir -p .state/logs && process-compose up -f process-compose.yaml"
+
+[tasks.postgres]
+description = "Postgres only (127.0.0.1:5433, state in .state/postgres; HOLLOW_PG_PORT overrides)"
+run = "postgres-dev"
+
+[tasks.keycloak]
+description = "Keycloak only (dev mode, http://localhost:8180, state in .state/keycloak)"
+run = "keycloak-dev"
+
+[tasks.test]
+description = "Python tests (extra args go to pytest)"
+run = "uv run pytest -q"
+
+[tasks.lint]
+description = "ruff check + format check"
+run = ["ruff check .", "ruff format --check src tests"]
+
+[tasks.fmt]
+description = "ruff format + autofix"
+run = ["ruff format src tests", "ruff check --fix ."]
+
+[tasks."web:test"]
+description = "Web unit tests (vitest)"
+run = "pnpm -C web test"
+
+[tasks."web:build"]
+description = "Type-check and build the web UI"
+run = "pnpm -C web build"
+
+[tasks.compose]
+description = "Container stack with docker compose or podman compose, e.g. `mise run compose up --build`"
+run = "bash scripts/dev/compose"
+
+[tasks.e2e]
+description = "One real end-to-end run against Claude (scripts/smoke.py). Spends subscription tokens"
+run = "uv run python scripts/smoke.py"
+
+[tasks."secrets:scan"]
+description = "gitleaks scan of the git history and working tree"
+run = "gitleaks git --redact --verbose ."
+
+[tasks."check:toolchain"]
+description = "Fail if mise.toml's python/node/postgres drift from flake.nix"
+run = "uv run pytest -q tests/core/test_toolchain_parity.py"
+
+[tasks."check:container"]
+description = "Build docker/mise-check.Dockerfile: install the tools, run setup, tests, lint in a clean Debian container"
+run = "bash scripts/dev/container-check"

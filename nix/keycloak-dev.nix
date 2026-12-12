@@ -17,6 +17,8 @@
 #   the wrapper re-copies. Only the bulky, rebuildable home is wiped; the database lives
 #   outside it (see KC_DB_URL_PATH), so users/sessions survive an upgrade.
 #
+# * The copy-and-run logic described above is in scripts/dev/keycloak-dev; this file wraps it.
+#
 # * `writeShellApplication` builds a bash script into the store, adds `set -euo pipefail`,
 #   runs shellcheck on it at build time, and puts `runtimeInputs` on PATH *for that script
 #   only* (it does not leak into your shell). Nix string interpolation `${pkg}` inserts the
@@ -43,57 +45,13 @@ writeShellApplication {
   # Everything the script calls, besides bash builtins. Becomes PATH for the script.
   runtimeInputs = [ coreutils curl jdk21_headless ];
 
+  # The logic lives in scripts/dev/keycloak-dev (shared with the mise setup, mise.toml); here
+  # we only point it at the Nix-built distribution, JDK and the store copy of the realm.
   text = ''
-    # --- configuration (override via environment) -------------------------------------
-    state_root="''${HOLLOW_STATE_DIR:-$PWD/.state}/keycloak"
-    port="''${KEYCLOAK_PORT:-8180}"
-    realm_file="''${HOLLOW_REALM_FILE:-${defaultRealmFile}}"
-    home="$state_root/home"    # writable copy of the Keycloak distribution
-    data="$state_root/data"    # H2 database; survives re-copies of $home
-
-    # `keycloak-dev reset` wipes everything (users, sessions, re-imports the realm next start).
-    if [ "''${1:-}" = "reset" ]; then
-      rm -rf "$state_root"
-      echo "keycloak-dev: removed $state_root"
-      exit 0
-    fi
-
-    # --- 1. writable copy of the immutable store tree ---------------------------------
-    stamp="$home/.copied-from"
-    if [ "$(cat "$stamp" 2>/dev/null || true)" != "${keycloak}" ]; then
-      echo "keycloak-dev: copying ${keycloak} -> $home (one-off, ~170MB)"
-      rm -rf "$home"
-      mkdir -p "$home"
-      # Plain cp keeps the exec bits; store files are r-xr-xr-x, so then add u+w to make
-      # the copy writable (Keycloak rewrites lib/quarkus/* during augmentation).
-      cp -r --no-preserve=ownership "${keycloak}/." "$home/"
-      chmod -R u+w "$home"
-      echo "${keycloak}" > "$stamp"
-    fi
-
-    # --- 2. realm import (only applied when the realm doesn't exist yet) --------------
-    mkdir -p "$home/data/import" "$data"
-    cp --no-preserve=mode "$realm_file" "$home/data/import/realm-hollow.json"
-
-    # --- 3. environment ---------------------------------------------------------------
+    export KEYCLOAK_DIST="${keycloak}"
     export JAVA_HOME="${jdk21_headless}"
-    export KC_HOME_DIR="$home"
-    export KC_CONF_DIR="$home/conf"
-    export KC_DB_URL_PATH="$data/keycloak"       # dev-file H2 database, outside $home
-    export KC_BOOTSTRAP_ADMIN_USERNAME=admin     # DEV ONLY credentials
-    export KC_BOOTSTRAP_ADMIN_PASSWORD=admin
-    export KC_HTTP_PORT="$port"
-    export KC_HOSTNAME_STRICT=false
-    # JAVA_OPTS: keep the JVM's scratch files in our state dir too.
-    export JAVA_OPTS="-Djava.io.tmpdir=$state_root/tmp"
-    mkdir -p "$state_root/tmp"
-
-    echo "keycloak-dev: http://localhost:$port  (admin/admin)  realm: hollow"
-
-    # We exec the *unwrapped* script from our copy. The store's kc.sh is a tiny binary that
-    # re-execs the store's .kc.sh-wrapped; going through it would put us back in the store.
-    exec "$home/bin/.kc.sh-wrapped" start-dev --http-port "$port" --import-realm
-  '';
+    export HOLLOW_REALM_FILE="''${HOLLOW_REALM_FILE:-${defaultRealmFile}}"
+  '' + builtins.readFile ../scripts/dev/keycloak-dev;
 
   meta = {
     description = "Keycloak dev-mode launcher with mutable state under ./.state/keycloak";

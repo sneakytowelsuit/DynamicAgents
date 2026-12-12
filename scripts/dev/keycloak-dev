@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# keycloak-dev: a dev-mode Keycloak that keeps ALL mutable state in ./.state/keycloak.
+#
+# The single source of truth for the dev Keycloak, shared by:
+#   * Nix:  nix/keycloak-dev.nix wraps this file, sets KEYCLOAK_DIST to the nixpkgs build,
+#           JAVA_HOME to jdk21 and HOLLOW_REALM_FILE to the store copy of the realm.
+#   * mise: `mise run keycloak` / process-compose.yaml find it via [env] _.path = scripts/dev;
+#           the distribution comes from mise.toml's [tools] (Keycloak release tarball + Java 21).
+#
+# Why copy the distribution? `start-dev` re-"augments" itself (rewrites lib/quarkus/*), reads
+# realm files from <home>/data/import and logs under <home>. The Nix store is read-only, and
+# a mise tool install should stay pristine, so we run from a writable copy under .state/.
+# The copy is keyed on the source path: when the version (hence path) changes, it is re-copied.
+# The database lives outside the copy (KC_DB_URL_PATH), so users/sessions survive an upgrade.
+#
+# Environment overrides:
+#   KEYCLOAK_DIST      Keycloak distribution root (has bin/kc.sh). Default: derived from the
+#                      `kc.sh` on PATH (the mise-installed tool).
+#   HOLLOW_REALM_FILE  realm to import (default: keycloak/realm-hollow.json in the repo)
+#   HOLLOW_STATE_DIR   state root (default $PWD/.state)
+#   KEYCLOAK_PORT      HTTP port (default 8180)
+#   JAVA_HOME          Java 21+ runtime (default: `java` on PATH)
+# `keycloak-dev reset` wipes the state (users, sessions; the realm is re-imported next start).
+set -euo pipefail
+
+state_root="${HOLLOW_STATE_DIR:-$PWD/.state}/keycloak"
+port="${KEYCLOAK_PORT:-8180}"
+home="$state_root/home"    # writable copy of the Keycloak distribution
+data="$state_root/data"    # H2 database; survives re-copies of $home
+
+if [ "${1:-}" = "reset" ]; then
+  rm -rf "$state_root"
+  echo "keycloak-dev: removed $state_root"
+  exit 0
+fi
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+realm_file="${HOLLOW_REALM_FILE:-$script_dir/../../keycloak/realm-hollow.json}"
+
+dist="${KEYCLOAK_DIST:-}"
+if [ -z "$dist" ]; then
+  kc="$(command -v kc.sh || true)"
+  if [ -z "$kc" ]; then
+    echo "keycloak-dev: set KEYCLOAK_DIST or put Keycloak's kc.sh on PATH (mise install)" >&2
+    exit 1
+  fi
+  dist="$(cd "$(dirname "$(readlink -f "$kc" 2>/dev/null || echo "$kc")")/.." && pwd)"
+fi
+
+# --- 1. writable copy of the distribution -------------------------------------------
+stamp="$home/.copied-from"
+if [ "$(cat "$stamp" 2>/dev/null || true)" != "$dist" ]; then
+  echo "keycloak-dev: copying $dist -> $home (one-off, ~170MB)"
+  rm -rf "$home"
+  mkdir -p "$home"
+  # Plain `cp -R` (no GNU-only flags: works on macOS). Then make the copy writable, since
+  # Keycloak rewrites lib/quarkus/* during augmentation (Nix store files are read-only).
+  cp -R "$dist/." "$home/"
+  chmod -R u+w "$home"
+  echo "$dist" > "$stamp"
+fi
+
+# --- 2. realm import (only applied when the realm doesn't exist yet) ----------------
+mkdir -p "$home/data/import" "$data"
+cat "$realm_file" > "$home/data/import/realm-hollow.json"
+
+# --- 3. environment ------------------------------------------------------------------
+export KC_HOME_DIR="$home"
+export KC_CONF_DIR="$home/conf"
+export KC_DB_URL_PATH="$data/keycloak"       # dev-file H2 database, outside $home
+export KC_BOOTSTRAP_ADMIN_USERNAME=admin     # DEV ONLY credentials
+export KC_BOOTSTRAP_ADMIN_PASSWORD=admin
+export KC_HTTP_PORT="$port"
+export KC_HOSTNAME_STRICT=false
+export JAVA_OPTS="-Djava.io.tmpdir=$state_root/tmp"   # keep the JVM's scratch files here too
+mkdir -p "$state_root/tmp"
+
+echo "keycloak-dev: http://localhost:$port  (admin/admin)  realm: hollow"
+
+# Nix's kc.sh is a tiny binary that re-execs `.kc.sh-wrapped` from the store; run the unwrapped
+# script from our copy so we stay out of the store. The upstream tarball has only kc.sh.
+if [ -x "$home/bin/.kc.sh-wrapped" ]; then kc_bin="$home/bin/.kc.sh-wrapped"; else kc_bin="$home/bin/kc.sh"; fi
+exec "$kc_bin" start-dev --http-port "$port" --import-realm

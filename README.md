@@ -149,6 +149,18 @@ nix run .#dev                # Postgres, Keycloak, tickets, API and web via proc
 hollow --user alice          # or the REPL
 ```
 
+**mise instead of Nix.** [`mise`](https://mise.jdx.dev) installs the same toolchain (Python 3.13,
+Node 22, Postgres 17, Keycloak, Temporal, ...) from prebuilt binaries on Linux and macOS, and
+`mise.toml` carries the same environment and tasks. Nix stays the primary setup; see
+[`docs/dev-environment-mise.md`](docs/dev-environment-mise.md) for what mise cannot provide
+(bubblewrap, Docker or Podman):
+
+```sh
+mise trust && mise install   # tools from mise.toml
+mise run setup               # uv sync + pnpm install
+mise run dev                 # same stack as `nix run .#dev`;  mise tasks  lists the rest
+```
+
 **Containers (no Nix).** See [`docs/docker.md`](docs/docker.md) for credentials (API key,
 `claude setup-token`, or a mounted login):
 
