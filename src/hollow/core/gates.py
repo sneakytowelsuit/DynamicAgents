@@ -59,8 +59,8 @@ class GateRegistry:
     def __init__(self) -> None:
         self._gates: dict[str, GateSpec] = {}
 
-    def register(self, spec: GateSpec) -> GateSpec:
-        if spec.name in self._gates:
+    def register(self, spec: GateSpec, *, replace: bool = False) -> GateSpec:
+        if spec.name in self._gates and not replace:
             raise ValueError(f"gate {spec.name!r} is already registered")
         self._gates[spec.name] = spec
         return spec
@@ -191,6 +191,9 @@ class GateEngine:
         # built-ins ("Bash"); each MCP server's own `tool_gates` globs over its bare tool names.
         self.tool_gates = {k: tuple(v) for k, v in (tool_gates or {}).items()}
         self.approver_fields: dict[str, tuple[str, ...]] = {}
+        # Extra sources of approver-visible argument fields (e.g. hollow.policy derives them from
+        # an operator AuthZEN mapping). Each maps a call to field names; unioned with the above.
+        self.approver_field_sources: list[Callable[[ToolCall], Sequence[str]]] = []
         self.servers = {s.name: s for s in servers}
         self.skill_gates: dict[str, SkillGateRule] = {}
 
@@ -261,6 +264,8 @@ class GateEngine:
             for pat, fields in self.approver_fields.items():
                 if fnmatchcase(call.name, pat):
                     names.extend(fields)
+        for source in self.approver_field_sources:
+            names.extend(source(call))
         return tuple(dict.fromkeys(names))
 
     def gates_for_tool(self, call: ToolCall, skill: SkillManifest | None) -> tuple[str, ...]:
@@ -382,11 +387,18 @@ class GateEngine:
             out = GateOutcome(name, GateResult.deny(reason), _no_ask(override))
             return self._with_problem(out, gctx, category="error")
         mode = override or spec.on_deny
+        grant: Approval | None = None
+        if spec.reevaluate and mode is OnDeny.ASK:
+            grant = await self._usable_grant(spec, gctx)
+            if grant is not None:
+                gctx = replace(gctx, approval=grant)
         result, failure = await self._call(spec, gctx)
         if failure:
             mode = _no_ask(mode)  # a broken gate must not be bypassable by approval
-        elif result.verdict is Verdict.DENY and mode is OnDeny.ASK:
+        elif result.verdict is Verdict.DENY and mode is OnDeny.ASK and result.approvable:
             result = await self._ask(spec, gctx, result)
+        elif result.verdict is Verdict.ALLOW and grant is not None:
+            result = _grant_result(spec, gctx, grant.id)  # the approval was used: consume it
         return self._with_problem(
             GateOutcome(name, result, mode),
             gctx,
@@ -475,6 +487,38 @@ class GateEngine:
         log.error("gate %s returned %s, expected bool or GateResult", spec.name, type(raw).__name__)
         return GateResult.deny(f"gate '{spec.name}' failed (system problem)"), "error"
 
+    @staticmethod
+    def _approval_key(spec: GateSpec, gctx: GateContext) -> dict[str, Any]:
+        key: dict[str, Any] = {
+            "session_id": gctx.request.session_id,
+            "skill": gctx.skill.name if gctx.skill else None,
+            "gate": spec.name,
+        }
+        if gctx.tool is not None:  # TOOL stage: the grant is for this tool (and these args)
+            key["tool"] = gctx.tool.name
+            key["args_digest"] = gctx.tool.args_digest if spec.scope == "call" else None
+        return key
+
+    async def _usable_grant(self, spec: GateSpec, gctx: GateContext) -> Approval | None:
+        """The granted approval a `reevaluate` gate presents to its policy server: granted,
+        in effect, unused (scope call), unexpired and not stale. Best effort: a store failure
+        simply means no approval is presented (the gate then denies or re-asks)."""
+        store = self.approvals or gctx.request.approvals
+        if store is None:
+            return None
+        try:
+            found = await store.find(**self._approval_key(spec, gctx))
+        except Exception:
+            log.exception("approval lookup failed for gate %s", spec.name)
+            return None
+        if found is None or found.state is not ApprovalState.GRANTED or found.consumed_at:
+            return None
+        if _stale_reason(found, gctx.skill.digest if gctx.skill else None) is not None:
+            return None
+        if found.effective_at is not None and found.effective_at > time.time():
+            return None
+        return found
+
     async def _ask(self, spec: GateSpec, gctx: GateContext, failed: GateResult) -> GateResult:
         store = self.approvals or gctx.request.approvals
         reason = failed.reason or f"gate '{spec.name}' denied"
@@ -482,10 +526,7 @@ class GateEngine:
             return GateResult.deny(f"{reason} (approval required but no approval store configured)")
         req = gctx.request
         skill = gctx.skill.name if gctx.skill else None
-        key: dict[str, Any] = {"session_id": req.session_id, "skill": skill, "gate": spec.name}
-        if gctx.tool is not None:  # TOOL stage: the grant is for this tool (and these args)
-            key["tool"] = gctx.tool.name
-            key["args_digest"] = gctx.tool.args_digest if spec.scope == "call" else None
+        key = self._approval_key(spec, gctx)
         found: Approval | None = await store.find(**key)
         digest = gctx.skill.digest if gctx.skill else None
         cfg = self.approvals_config
@@ -495,6 +536,8 @@ class GateEngine:
             if found.state is ApprovalState.GRANTED and found.consumed_at is not None:
                 reason = f"{reason} (the earlier approval was already used; a new one is required)"
             elif found.state is ApprovalState.GRANTED and stale is None:
+                if spec.reevaluate and gctx.approval is not None:
+                    return failed  # the policy server saw this grant and still said no
                 if found.effective_at is not None and found.effective_at > now:
                     return _scheduled(found)
                 return _grant_result(spec, gctx, found.id)
@@ -513,7 +556,7 @@ class GateEngine:
                     )
                 return GateResult.pending(f"awaiting approval: {reason}", found.id)
         standing = None
-        if self.standing is not None:
+        if self.standing is not None and not spec.reevaluate:  # a re-evaluating gate decides itself
             standing = await self.standing.find_active(
                 requester=req.principal.subject, gate=spec.name, skill=skill, now=now
             )
