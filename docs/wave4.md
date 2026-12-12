@@ -190,5 +190,7 @@ deviations, see `docs/mcp-skills.md` "Deviations"):
 * The server for skill-script tools is `skills` (`mcp__skills__<skill>__<script>`); operator
   `tool_gates` globs match their full name.
 * `Summarizer.summarize` gains optional `tool` / `tool_args` keywords (passed only for tool
-  approvals); the args come from the owner-only `approval_requested` event, never the approval row.
+  approvals); the args come from the owner-only `approval_requested` event, not from the approval row (which since
+  migration 0010 holds the full arguments of a `call` grant for call binding, and never shows them to
+  approvers).
 * `Decision.consume` (tuple of grant ids) and `GateEngine.consume()` were added to the contract.

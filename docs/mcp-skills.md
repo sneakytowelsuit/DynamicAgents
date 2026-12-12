@@ -4,7 +4,8 @@ Layer: reference implementation (the demo skills server section is demonstration
 
 hollow can consume skills from an MCP server that implements
 [SEP-2640](https://modelcontextprotocol.io/seps/2640-skills-extension). The spec of record for
-the behaviour is `docs/wave4.md` section 2; this page is how to run and operate it.
+the behaviour is [`spec/`](../spec/hollow-skill-gating.md) section 7 plus `docs/wave4.md` section 2;
+this page is how to run and operate it.
 
 ```
 skills server ──skills/list, skills/get, resources/read──▶ McpSkillSource ─▶ routing (level 1)
@@ -245,55 +246,6 @@ Chosen or skipped, and unclear points:
 
 ## Deviations
 
-Everything below departs from SEP-2640 on purpose, or is not done yet. `strict` (the default) has
-only the ones marked "all modes". (A later pass folds this into `docs/mcp-compliance.md`.)
-
-**Opt-in trust modes**
-
-* `guarded` is a Chrome-extension-style, escalation-only review: a change that adds no capability
-  applies without anyone seeing it, and a held change leaves the last approved version serving.
-  That violates "a different `resources` set ... MUST be treated as revoked and re-prompt"
-  (content-bound approval) for every text-only edit, and again for stale-serving. It does comply
-  with the `allowed-tools` MUST: every grant is approved (first sight holds anything with tools,
-  and any widening is a change), only by a reviewer rather than a per-user prompt.
-* `trusted` is operator-level pre-approval of the source: the operator's `trust: trusted` is
-  approval for the *source*, not "that grant for that skill", so on its own it would violate the
-  `allowed-tools` MUST. hollow therefore does not auto-grant: a version that adds `allowed-tools`
-  entries or `hollow-mcp` servers beyond the last approved version (or on first sight) is held for
-  review like in `guarded`. Everything else (text, scripts, narrowing) applies without approval,
-  which violates content-bound approval and the "no implicit local execution without per-skill
-  approval" MUST for scripts (they are still sandboxed and gated by hollow, but no one approved
-  that skill's code). Use it only for servers you operate.
-* `instructions` never grants tools (all `allowed-tools`, `hollow-mcp` servers and scripts are
-  stripped, so a skill is instructions only), which satisfies the `allowed-tools` MUST trivially.
-  Like `guarded` it applies text-only changes without approval (content-bound approval deviation).
-
-**All modes**
-
-* **"The user" is a reviewer.** Approval is per deployment: an admin (or the configured
-  `reviewers`) approves for everyone, not each end user separately.
-* **Files are fetched at listing time.** SEP-2640 says hosts "MUST NOT retrieve a skill's files
-  ahead of need, whether on connection, on listing, or at approval". hollow fetches and verifies
-  the files of a new or changed skill at refresh, because its bundle digest, the capability diff
-  and the policy rewrite need the bytes. Nothing is put in front of the model before approval and
-  loading. Fixing this means a manifest-based version identity (digest of the `resources` set) and
-  fetch-on-load, which is a larger change.
-* **Approval is bound to the bundle after policy.** The version digest is `compute_digest` of the
-  files hollow serves (after `allowed_servers` and `hooks` are applied), not of the remote
-  `resources` set. A remote change that policy erases entirely (for example only adding a dropped
-  server) gives the same version and no re-prompt; any other change to the file set does.
-* **Materialization.** hollow writes the approved files to `<workspace>/<skills_subdir>/<name>/`
-  for its harness. The spec wants the path to encode the server identity, wants cached content
-  excluded from filesystem-skill discovery paths, and wants immutable or re-verified cached bytes.
-  The harness needs a normal skill directory, so the path carries the name only; the
-  `SKILL.md` carries the origin banner instead, the cache (`SkillVersionStore`) lives in the
-  database and `fetch()` re-verifies the digest on every access, and the directory is per-session
-  and rewritten each turn.
-* **Identity is `(source, name)`.** The spec keys skills by (server identity, URI). hollow keys by
-  source name and skill name; the first entry of a duplicate name in one listing is kept, the rest
-  are dropped with a log and an audit record (the spec wants collisions disambiguated and
-  surfaced). Same-named skills across sources follow `on_conflict` (use `first` with local sources
-  first so a remote skill cannot shadow a local one; `error` refuses the collision loudly).
-* **Nested skills** are supporting files only, never activated separately.
-* **`"resources": "dynamic"`** skills are declined (the spec allows it).
-* `resources/directory/read`, `ttlMs`/`cacheScope` and list-changed notifications are not used.
+The list of departures from SEP-2640 now lives in one place:
+[`docs/mcp-compliance.md`, "Deviations from SEP-2640"](mcp-compliance.md#deviations-from-sep-2640-skills-over-mcp).
+`strict` (the default) has only the ones marked "all modes" there.
