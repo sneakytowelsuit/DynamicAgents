@@ -55,6 +55,7 @@ from hollow.core.types import (
     server_trusted,
 )
 from hollow.gateway import CapabilityTokens, Gateway, resolve_secret
+from hollow.gateway.sandbox import resolve_sandbox
 from hollow.host.errors import BadRequest, Busy, NotOwner, SessionNotFound
 from hollow.host.stores import Stores
 from hollow.sources.factory import build_sources
@@ -144,6 +145,7 @@ class AgentHost:
             base_uri=config.problems.base_uri,
             on_wait_for_user=self._on_wait_for_user,
             engine=engine,
+            sandbox=resolve_sandbox(config.script_sandbox, network=config.script_sandbox_network),
             **gw_kw,
         )
 

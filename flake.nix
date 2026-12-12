@@ -54,6 +54,7 @@
             python
             pkgs.uv
             pkgs.ruff
+            pkgs.bubblewrap # skill-script sandbox (script_sandbox: auto|bwrap, docs/identity.md)
             pkgs.pyright
 
             # The Agent SDK wheel bundles a prebuilt `claude` binary that can't run on

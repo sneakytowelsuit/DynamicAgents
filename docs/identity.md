@@ -74,3 +74,40 @@ curl -s $K -u hollow-runtime:hollow-runtime-dev-secret \
 ```
 Or paste a token into jwt.io (dev tokens only). Live test: set `HOLLOW_KC_TEST_URL` and run
 `pytest tests/identity/test_live_keycloak.py -s`.
+
+## Skill script isolation and the signing key
+Skill scripts (`mcp__skills__<skill>__<script>`, `hollow.gateway.skilltools`) are subprocesses of
+the gateway. A reviewed-but-malicious script that could read `.state/identity/actor-key.pem` (or
+`HOLLOW_ACTOR_KEY` from `/proc/<gateway pid>/environ`) could forge `agent_for_user` attestations,
+so scripts are sandboxed.
+
+```yaml
+script_sandbox: auto            # auto | bwrap | none
+script_sandbox_network: false   # bwrap only
+```
+
+* `bwrap` (bubblewrap, `hollow.gateway.sandbox`): new user, pid, ipc, uts and (unless
+  `script_sandbox_network`) net namespaces; `--die-with-parent`, `--new-session`, `--clearenv`
+  plus the same scrubbed env. Visible inside: the skill's own directory (read-only, same path),
+  a private tmpfs `/tmp` (also cwd and `HOME`), private `/proc` and `/dev`, and read-only system
+  paths for the interpreter (`/usr`, `/lib*`, `/bin`, `/nix/store`, the interpreter's prefix).
+  Not visible: the repo, `.state/` (key, sessions), the user's home, other skills, the
+  gateway's processes and environment.
+* `auto` uses bwrap when it is on PATH and a probe run succeeds, else falls back to `none` and
+  logs a loud `SKILL SCRIPTS ARE NOT SANDBOXED` warning at startup. `bwrap` refuses to start
+  when it is unusable. `none` runs scripts with the gateway's uid and filesystem.
+* Without bwrap the limit is plain Unix: same uid, so a script can read the key file, the
+  gateway's `/proc/<pid>/environ` and everything else the gateway can. The scrubbed env and
+  workspace cwd only hide secrets from the environment, not from the filesystem. In that mode
+  prefer `HOLLOW_ACTOR_KEY` from a secret store over the dev key file, and keep scripts reviewed.
+* Containers: the image installs bubblewrap, but it needs unprivileged user namespaces. Under the
+  default seccomp profile of docker/rootless podman they are usually blocked, in which case
+  `auto` falls back with the warning above (and `bwrap` would refuse to start). Run the runtime
+  with a profile that allows `clone(CLONE_NEWUSER)` (or `--security-opt seccomp=unconfined`
+  plus `--cap-add SYS_ADMIN` where you accept that) to get the sandbox there.
+* The dev key file is created `0600` atomically (its directory `0700`), a looser existing file
+  is tightened on load with a warning, and the key is read once at startup into the signer. Scripts
+  never receive it in their environment.
+* Residual risks: bwrap shares the kernel (a kernel escape defeats it); `script_sandbox_network:
+  true` lets a script reach whatever the host can; a skill's own directory is readable by its
+  scripts by design.

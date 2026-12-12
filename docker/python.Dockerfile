@@ -32,6 +32,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       $(for e in $EXTRAS; do printf -- '--extra %s ' "$e"; done)
 
 FROM ${PYTHON_IMAGE}
+# bubblewrap sandboxes skill scripts (hollow.yaml script_sandbox: auto). Inside a container it only
+# works if user namespaces are allowed (not under the default seccomp profile of rootless
+# podman/docker); otherwise `auto` falls back to unsandboxed with a loud startup warning.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends bubblewrap \
+ && rm -rf /var/lib/apt/lists/*
 # util-linux's setpriv (already in the base image) lets the entrypoint drop root after fixing
 # volume ownership; the app itself never runs as root.
 RUN groupadd --system --gid 10001 hollow \

@@ -66,6 +66,13 @@ harness:
   permission_mode: default
 
 workspace_root: .state/sessions
+
+# Skill scripts (mcp__skills__*) run as subprocesses of the gateway. With bubblewrap they see only
+# their own skill directory (read-only) and a private /tmp, never the repo, .state/ or the actor
+# signing key (docs/identity.md). auto = bwrap when usable, else unsandboxed with a loud warning;
+# bwrap = refuse to start without it; none = same uid and filesystem as the gateway.
+script_sandbox: auto
+script_sandbox_network: false    # bwrap only: scripts get no network unless true
 gate_timeout_s: 10.0
 skills_subdir: .claude/skills
 

@@ -334,6 +334,11 @@ skill_gates:                      # key: skill name or fnmatch glob (all matchin
 * **Fingerprint.** The overlay is operator config; sources never see it, so changing it does not
   alter a remote skill's capability fingerprint or trigger a skill-update review.
 
+### Skill scripts run sandboxed
+
+Skill scripts run under `script_sandbox: auto | bwrap | none` (hollow.yaml; bubblewrap, no
+repo/`.state`/key access, no network by default). See docs/identity.md "Skill script isolation".
+
 ### Writing gates that return problems
 
 ```python

@@ -28,6 +28,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from hollow.gateway.sandbox import NoSandbox, ScriptSandbox
+
 log = logging.getLogger(__name__)
 
 SERVER_NAME = "skills"
@@ -154,8 +156,15 @@ class RunResult:
     timed_out: bool = False
 
 
-async def run(tool: SkillTool, args: Mapping[str, Any], workspace: Path) -> RunResult:
-    """Run the script in the session workspace: no shell, scrubbed env, timeout, capped output."""
+async def run(
+    tool: SkillTool,
+    args: Mapping[str, Any],
+    workspace: Path,
+    sandbox: ScriptSandbox | None = None,
+) -> RunResult:
+    """Run the script: no shell, scrubbed env, timeout, capped output. Without a sandbox it runs
+    in the session workspace with the gateway's uid and files; with one (`bwrap`) it sees only
+    its own skill directory and a private /tmp (hollow.gateway.sandbox)."""
     # Resolve against the process cwd BEFORE switching cwd to the workspace; relative paths
     # would otherwise be resolved twice.
     workspace = await asyncio.to_thread(workspace.resolve)
@@ -163,13 +172,16 @@ async def run(tool: SkillTool, args: Mapping[str, Any], workspace: Path) -> RunR
     cmd = [sys.executable if script.suffix == ".py" else "bash", str(script)]
     cmd += build_argv(tool, args)
     stdin = render(tool.stdin, args).encode() if tool.stdin is not None else None
+    launch = (sandbox or NoSandbox()).wrap(
+        cmd, skill_dir=script.parent.parent, env=scrubbed_env(workspace), workspace=workspace
+    )
     proc = await asyncio.create_subprocess_exec(
-        *cmd,
+        *launch.argv,
         stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
-        cwd=workspace,
-        env=scrubbed_env(workspace),
+        cwd=launch.cwd,
+        env=launch.env,
         start_new_session=True,
     )
     try:

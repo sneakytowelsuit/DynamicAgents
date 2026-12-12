@@ -69,6 +69,7 @@ from hollow.gateway.problems import (
     model_text,
     problem,
 )
+from hollow.gateway.sandbox import NoSandbox, ScriptSandbox
 from hollow.gateway.session import SessionHandle, SessionProvider
 from hollow.gateway.tokens import Capability, CapabilityTokens, TokenError
 
@@ -99,7 +100,9 @@ class Gateway:
         catalog_ttl_s: float = 300.0,
         on_wait_for_user: WaitHook | None = None,
         engine: GateEngine | None = None,
+        sandbox: ScriptSandbox | None = None,
     ):
+        self.sandbox: ScriptSandbox = sandbox or NoSandbox()
         self.servers: dict[str, McpServerSpec] = {s.name: s for s in servers}
         if SKILLS in self.servers:
             raise ValueError(f"'{SKILLS}' is reserved for the built-in skill-tools server")
@@ -391,7 +394,7 @@ class Gateway:
             return refused
         if decision is not None:
             ids = tuple(sorted({*ids, *decision.consume}))
-        run = await skilltools.run(st, args, handle.workspace)
+        run = await skilltools.run(st, args, handle.workspace, self.sandbox)
         if run.ok:
             await self._audit(
                 handle, cap, SKILLS, tool, args, "allowed", None, None, ids, approvers, t0
