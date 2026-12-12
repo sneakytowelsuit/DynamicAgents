@@ -1,4 +1,4 @@
-"""`Stores`: the eight stores bundled, plus the one cross-store transaction we need."""
+"""`Stores`: the stores bundled, plus the one cross-store transaction we need."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from hollow.core.types import (
     TaskStore,
     TranscriptStore,
 )
+from hollow.store.history import HistoryStore
 
 _Closer = Callable[[], Awaitable[None]]
 
@@ -40,6 +41,7 @@ class Stores:
     skill_versions: SkillVersionStore  # remote (SEP-2640) skill versions + review state
     ledgers: LedgerStore  # durable session ledger (loaded skills + unlocked tools)
     tasks: TaskStore  # durable MCP tasks (SEP-2663/2848)
+    history: HistoryStore  # append-only event history for Dogwood policy gates
     # Backend-specific pieces, filled in by open_stores (not part of the public surface).
     _decide_and_enqueue: Callable[..., Awaitable[Approval]] = field(repr=False, default=None)  # type: ignore[assignment]
     _closer: _Closer | None = field(repr=False, default=None)
@@ -110,6 +112,7 @@ def open_stores(dsn: str | None = None, *, migrate: bool = True) -> _Opening:
 
 
 def _open_memory() -> Stores:
+    from hollow.store.history import MemoryHistoryStore
     from hollow.store.ledger import MemoryLedgerStore
     from hollow.store.memory import (
         MemoryApprovalStore,
@@ -170,5 +173,6 @@ def _open_memory() -> Stores:
         skill_versions=MemorySkillVersionStore(),
         ledgers=MemoryLedgerStore(),
         tasks=MemoryTaskStore(),
+        history=MemoryHistoryStore(),
         _decide_and_enqueue=decide_and_enqueue,
     )

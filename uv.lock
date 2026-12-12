@@ -386,6 +386,22 @@ wheels = [
 ]
 
 [[package]]
+name = "dogwood-aws"
+version = "1.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/7d/e6/c0560a7a44a166dfe25529e4ffb5e551573aa0e493acc5885903d1681859/dogwood_aws-1.2.0.tar.gz", hash = "sha256:53e4c3f6c7833a20dcdf6e4a8045a4ecc11f1e7fa21948a0c065cb2ac3884547", size = 70612, upload-time = "2026-11-24T20:36:21.425Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3b/a3/5541f53c60e40cbf91d7879f632ac4750ac09a37d0bdd07a2f9d783a6dd1/dogwood_aws-1.2.0-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:d8c213ecb14f032d6adffa7afd0ece0acc72addb96d2fd0b0c2a2b765ab8d960", size = 5939005, upload-time = "2026-11-24T20:36:08.676Z" },
+    { url = "https://files.pythonhosted.org/packages/30/f2/840878cedd63070e7c0dc6a20b023edb5cff00f0fbf882fde11667222b7a/dogwood_aws-1.2.0-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:0b97b0f63a1604abedf4ded44715b9e89ab6c061a4b85c923b760d1a362b57ba", size = 5605016, upload-time = "2026-11-24T20:36:10.334Z" },
+    { url = "https://files.pythonhosted.org/packages/59/07/a73c02ad0140f7ba960322de9c0836b2b78dabac68d669c1d18edb9de802/dogwood_aws-1.2.0-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:e80594aab6563f145e961c8d92410233735564df404a6082a49e8f26dc4812b0", size = 5881125, upload-time = "2026-11-24T20:36:12.01Z" },
+    { url = "https://files.pythonhosted.org/packages/39/7b/4acec455bfe89a01704554022613955e71bd0d099810609b4203bcd55af5/dogwood_aws-1.2.0-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:2d0c09e71bd9a936cf8eab5201ea7f786b8cbc540e5731cb19b9fa20c98ad8da", size = 6158525, upload-time = "2026-11-24T20:36:13.44Z" },
+    { url = "https://files.pythonhosted.org/packages/8d/d3/19c7d00b946cc5a26fc9c2dc57a65f10dd289b2ef3c0d458fdde5126ddd2/dogwood_aws-1.2.0-cp39-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:c3912c58bc76250882d46d32bacca311ba6a2bc4a4a2111de3b3baa0ac4ede74", size = 6066722, upload-time = "2026-11-24T20:36:15.076Z" },
+    { url = "https://files.pythonhosted.org/packages/f6/e0/8c44bca9bbb953af72965924ff3516876bbdeb04529394f384b9d4bf5c04/dogwood_aws-1.2.0-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:b7409763e754ba71b7f0d357ad053e868de5020e2dc417306c5a0544e8972176", size = 6395918, upload-time = "2026-11-24T20:36:16.665Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/72/61a2f47864ccd2fc56850360ce4160ac619975dddaf4ba1925a62d024038/dogwood_aws-1.2.0-cp39-abi3-win_amd64.whl", hash = "sha256:d7dc7da63e345be3d7dbd79e849be625338814a0f6de6a65fda3212adcebe467", size = 6019746, upload-time = "2026-11-24T20:36:18.076Z" },
+    { url = "https://files.pythonhosted.org/packages/8d/41/c9169d9fa9899ac78bb86578e4278c52f19fe8ae17de1d76eec0e4d050bd/dogwood_aws-1.2.0-cp39-abi3-win_arm64.whl", hash = "sha256:a4e31cd9ed249e744530bc208dfacbb1a5d0249c22791dde579b21c101d2262e", size = 5537483, upload-time = "2026-11-24T20:36:19.691Z" },
+]
+
+[[package]]
 name = "fastapi"
 version = "0.166.0"
 source = { registry = "https://pypi.org/simple" }
@@ -478,6 +494,9 @@ claude = [
 demo = [
     { name = "mcp" },
 ]
+dogwood = [
+    { name = "dogwood-aws" },
+]
 jev = [
     { name = "typesafe-sdk" },
 ]
@@ -503,7 +522,7 @@ temporal = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "hollow", extra = ["anthropic", "cedar", "claude", "demo", "jev", "policy", "postgres", "repl", "server", "temporal"] },
+    { name = "hollow", extra = ["anthropic", "cedar", "claude", "demo", "dogwood", "jev", "policy", "postgres", "repl", "server", "temporal"] },
     { name = "httpx" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -516,6 +535,7 @@ requires-dist = [
     { name = "cedarpy", marker = "extra == 'cedar'", specifier = ">=4.12.2" },
     { name = "cel-python", marker = "extra == 'policy'", specifier = ">=0.5.0" },
     { name = "claude-agent-sdk", marker = "extra == 'claude'" },
+    { name = "dogwood-aws", marker = "extra == 'dogwood'", specifier = "==1.2.0" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.166.0" },
     { name = "httpx", marker = "extra == 'server'", specifier = ">=0.29.0" },
     { name = "mcp", marker = "extra == 'demo'", specifier = ">=2.3.0" },
@@ -528,11 +548,11 @@ requires-dist = [
     { name = "typesafe-sdk", marker = "extra == 'jev'" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'server'", specifier = ">=0.56.0" },
 ]
-provides-extras = ["claude", "jev", "anthropic", "repl", "server", "postgres", "demo", "temporal", "cedar", "policy"]
+provides-extras = ["claude", "jev", "anthropic", "repl", "server", "postgres", "demo", "temporal", "cedar", "policy", "dogwood"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "hollow", extras = ["claude", "jev", "anthropic", "repl", "server", "postgres", "demo", "temporal", "cedar", "policy"] },
+    { name = "hollow", extras = ["claude", "jev", "anthropic", "repl", "server", "postgres", "demo", "temporal", "cedar", "policy", "dogwood"] },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
