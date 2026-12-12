@@ -14,7 +14,7 @@ pytest.importorskip("cedarpy")
 from hollow_demo.pdp.server import CedarPdp, create_app  # noqa: E402
 
 POLICIES = Path(__file__).resolve().parents[2] / "demo" / "policies"
-KEY = "test-approval-key-0123456789abcdef"
+KEY = "test-approval-key-0123456789abcdef"  # gitleaks:allow (test-only HMAC key)
 
 
 def rig(**gate):
