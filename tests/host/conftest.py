@@ -6,9 +6,10 @@ from pathlib import Path
 import pytest
 from store.conftest import pg_dsn  # noqa: F401  (throwaway-Postgres fixture)
 
+from hollow.adapters.claude_sdk.adapter import default_ledger as SessionLedger
+from hollow.adapters.claude_sdk.profile import CLAUDE_PROFILE
 from hollow.core.config import HollowConfig
 from hollow.core.gates import GateEngine, GateRegistry
-from hollow.core.ledger import SessionLedger
 from hollow.core.types import ApproverPolicy, HollowEvent, Plan, Stage
 from hollow.host import AgentHost
 from hollow.sources import LocalSkillSource
@@ -30,6 +31,7 @@ class FakeHarness:
     whether Bash(echo hi) is permitted by this session's ledger; 'slow' blocks on `release`."""
 
     name = "fake"
+    profile = CLAUDE_PROFILE
 
     def __init__(self, engine: GateEngine):
         self.engine = engine

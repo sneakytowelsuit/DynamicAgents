@@ -16,7 +16,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -215,6 +215,10 @@ class ControlPlane:
         self._gate_approvers = gate_approvers
         # Names of the remote skill sources whose `skill_update` reviews the inbox history shows.
         self.review_sources = tuple(review_sources)
+        # Called with the approval id after every decision (an in-process gateway advances the MCP
+        # tasks waiting on it). A separate gateway process polls / sweeps instead.
+        self.task_hook: Callable[[str], Awaitable[None]] | None = None
+        self.task_sweep: Callable[[], Awaitable[None]] | None = None
         self.known: dict[str, Principal] = {}
         self._sum_locks: dict[str, asyncio.Lock] = {}
         # Set by the app lifespan (hollow.orchestration): told about approval lifecycle changes.
@@ -607,6 +611,9 @@ class ControlPlane:
             if not granted:
                 raise Invalid("auto_approve_s only applies to a grant", "auto_approve_s")
             self._check_duration(auto_approve_s, "auto_approve_s")
+        # An approval an MCP task waits on is delivered through the task (the client polls it),
+        # not by resuming a hollow turn: skip the resume message.
+        has_task = bool(await self.stores.tasks.for_approval(approval_id))
         try:
             decided = await decide_and_enqueue(
                 self.stores,
@@ -615,7 +622,7 @@ class ControlPlane:
                 granted=granted,
                 hierarchy=self.hierarchy,
                 note=note,
-                enqueue=self.auto_resume,
+                enqueue=self.auto_resume and not has_task,
                 effective_at=eff,
                 expires_at=expires,
             )
@@ -628,6 +635,11 @@ class ControlPlane:
         if review:  # no session to continue, nothing for an orchestrator to time
             return await self._view(a, principal)
         await self._hook("on_approval_decided", a)
+        if self.task_hook is not None:
+            try:
+                await self.task_hook(a.id)
+            except Exception:
+                log.exception("task hook failed for approval %s", a.id)
         standing_id = None
         if auto_approve_s is not None:
             st = await self._create_standing_row(
@@ -748,6 +760,7 @@ class ControlPlane:
             tool=a.tool,
             args_digest=a.args_digest,
             call_details=a.call_details,
+            args=a.args,
         )
         await self.stores.notifications.resolve(approval_id=a.id, at=now)  # superseded
         await self._summarize(created)
@@ -1058,6 +1071,11 @@ class ControlPlane:
                 },
             )
         await self.deliver_reminders()
+        if self.task_sweep is not None:  # expiries and runners that died, for MCP tasks
+            try:
+                await self.task_sweep()
+            except Exception:
+                log.exception("task sweep failed")
         return expired
 
 

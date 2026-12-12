@@ -285,10 +285,11 @@ class ToolCall:
     """The call a TOOL-stage gate is judging. `args` are visible to predicates. Approvers see
     only the fields the operator declared (`approver_fields`) plus the requester's summary."""
 
-    name: str  # full harness name: mcp__<server>__<tool>, mcp__skills__<skill>__<script>, or "Bash"
+    name: str  # full harness name (ToolNaming.full(server, tool)), or e.g. "Bash"
     args: Mapping[str, Any] = field(default_factory=dict)
     args_digest: str = ""  # sha256 of canonical JSON args (gateway.app.args_digest)
     server: str | None = None  # MCP server name; None for harness built-ins
+    tool: str | None = None  # the bare tool name on `server` (None for built-ins)
 
 
 @dataclass(frozen=True)
@@ -446,6 +447,10 @@ class Approval:
     # TOOL-stage: the operator-declared argument fields (`approver_fields`) of the call that
     # opened this request, verbatim (truncated). Approvers see this; undeclared args never.
     call_details: Mapping[str, Any] | None = None
+    # scope "call": the FULL arguments the grant is bound to (SEP-2848 call binding). Server-side
+    # only: approvers see `call_details`, never this. `args_digest` is just the lookup index;
+    # consume compares these (as JSON values, RFC 8785) against the call being made.
+    args: Mapping[str, Any] | None = field(default=None, repr=False)  # never logged
 
 
 @runtime_checkable
@@ -473,6 +478,7 @@ class ApprovalStore(Protocol):
         tool: str | None = None,
         args_digest: str | None = None,
         call_details: Mapping[str, Any] | None = None,
+        args: Mapping[str, Any] | None = None,
     ) -> Approval:
         """Idempotent while a REQUESTED approval exists for the key
         (session, skill, gate, tool, args_digest). `kind` is stored, not part of the key."""
@@ -596,6 +602,119 @@ class CapabilityLedger(Protocol):
     def unlocked_by(self) -> Mapping[str, tuple[str, ...]]: ...  # skill -> patterns
 
     def permits(self, tool_name: str, tool_input: Mapping[str, Any]) -> bool: ...
+
+
+@dataclass(frozen=True)
+class LedgerEntry:
+    """One skill a session has loaded: the tool patterns it unlocked (its `allowed-tools`)."""
+
+    skill: str
+    patterns: tuple[str, ...]
+    digest: str | None = None  # SkillManifest.digest at load time
+    loaded_at: float = 0.0
+
+
+@runtime_checkable
+class LedgerStore(Protocol):
+    """Durable session ledger (docs/mcp-compliance.md): which skills a hollow session loaded
+    and which tools each unlocked. The Claude adapter and the gateway both read and write it,
+    so the gateway needs no warm harness session. Keyed by the hollow session id; `owner` is the
+    session owner's subject (the gateway checks it against the capability token's `sub`).
+    `call`-scope approval use is recorded on the approval itself (`Approval.consumed_at`)."""
+
+    async def load(self, session_id: str) -> Sequence[LedgerEntry]: ...
+
+    async def record(self, session_id: str, owner: str, entry: LedgerEntry) -> None:
+        """Upsert one loaded skill (idempotent)."""
+        ...
+
+    async def revoke(self, session_id: str, skill: str) -> None:
+        """Forget a skill (its LOAD gates stopped passing); a no-op when unknown."""
+        ...
+
+
+TaskStatus = Literal["working", "input_required", "completed", "cancelled", "failed"]
+TERMINAL_TASK_STATUSES = frozenset({"completed", "cancelled", "failed"})
+
+
+@dataclass(frozen=True)
+class McpTask:
+    """A durable MCP task (SEP-2663) holding one gated call until an out-of-band decision
+    (SEP-2848). The record IS the call binding: tool, FULL arguments, the originating
+    authorization context (session + owner) and the approvals it waits on. It is never a grant:
+    on a decision the call is re-evaluated, then claimed exactly once, then run."""
+
+    task_id: str
+    session_id: str
+    owner: str  # Principal.subject of the session owner that made the call
+    kind: Literal["tool", "load"]  # a gated tool call, or a pending load_skill
+    name: str  # full tool name (kind "tool") or skill name (kind "load")
+    server: str | None  # gateway server (kind "tool")
+    tool: str | None  # bare tool name on `server` (kind "tool")
+    args: Mapping[str, Any] = field(repr=False, default_factory=dict)  # full call args
+    approval_ids: tuple[str, ...] = ()
+    request_id: str = ""
+    status: TaskStatus = "working"
+    status_message: str | None = None
+    created_at: float = 0.0
+    updated_at: float = 0.0
+    ttl_ms: int | None = None
+    poll_interval_ms: int = 5000
+    claim_token: str | None = None  # set once, atomically: the execution claim
+    claimed_at: float | None = None
+    result: Mapping[str, Any] | None = field(repr=False, default=None)  # CallToolResult (dict)
+    error: Mapping[str, Any] | None = None  # JSON-RPC error object (status "failed")
+    disposition: str | None = None  # io.modelcontextprotocol/tool-approval-disposition
+
+    @property
+    def terminal(self) -> bool:
+        return self.status in TERMINAL_TASK_STATUSES
+
+    @property
+    def pending(self) -> bool:
+        """Not terminal and not yet claimed: the call has not started and nothing ran."""
+        return not self.terminal and self.claim_token is None
+
+
+@runtime_checkable
+class TaskStore(Protocol):
+    """Durable task records. Transitions are compare-and-set: of a claim, a denial, a
+    cancellation and an expiry racing for one pending task exactly one wins."""
+
+    async def create(self, task: McpTask) -> McpTask:
+        """Durable before it returns (the caller then hands the task id to the client)."""
+        ...
+
+    async def get(self, task_id: str) -> McpTask | None: ...
+
+    async def for_approval(self, approval_id: str) -> Sequence[McpTask]:
+        """Open (non-terminal) tasks waiting on this approval."""
+        ...
+
+    async def list_open(self, limit: int = 100) -> Sequence[McpTask]: ...
+
+    async def claim(self, task_id: str, token: str, *, at: float) -> McpTask | None:
+        """Pending -> claimed, once. None when the task is no longer pending (someone else
+        claimed it, or it ended)."""
+        ...
+
+    async def finish(
+        self,
+        task_id: str,
+        *,
+        status: TaskStatus,
+        at: float,
+        claim_token: str | None = None,
+        result: Mapping[str, Any] | None = None,
+        error: Mapping[str, Any] | None = None,
+        disposition: str | None = None,
+        message: str | None = None,
+    ) -> McpTask | None:
+        """-> terminal. With `claim_token` only the claim holder may finish a claimed task;
+        without it only an unclaimed (pending) task can end. None when the guard fails."""
+        ...
+
+    async def set_message(self, task_id: str, message: str | None, *, at: float) -> None: ...
 
 
 # ---------------------------------------------------------------------------

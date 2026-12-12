@@ -83,3 +83,12 @@ async def test_call_details_roundtrip(stores: Stores) -> None:
     assert got is not None and got.call_details == details
     plain = await req(stores, gate="other")
     assert plain.call_details is None
+
+
+async def test_full_args_roundtrip(stores: Stores) -> None:
+    args = {"days": 30, "nested": {"b": [1, 2.5], "a": None}}
+    a = await req(stores, tool="mcp__tickets__close", args_digest="d10", args=args)
+    got = await stores.approvals.get(a.id)
+    assert got is not None and got.args == args
+    plain = await req(stores, tool="mcp__tickets__close", args_digest="d11")
+    assert plain.args is None

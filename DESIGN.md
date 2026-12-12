@@ -162,9 +162,17 @@ Event `data` payloads come from the runtime and the adapter. Each turn starts wi
   * Skills reference servers with `metadata: hollow-mcp: "<names>"`. They grant individual
     tools with `allowed-tools: mcp__<server>__<tool>`.
   * A skill can never define a server or change its identity mode.
-  * For each session, the gateway shows a skill's tools only after that skill has loaded, and
-    sends `tools/list_changed` when the set changes.
-  * The gateway re-checks the ledger, injects credentials, and writes the audit log.
+  * **Amended 2026-12-11 (MCP spec 2026-07-28, docs/mcp-compliance.md).** The gateway is
+    stateless and sessionless: `tools/list` returns every tool the session owner could ever use
+    (identity and config only, never ledger state) plus a `load_skill` tool, and it never sends
+    `tools/list_changed`. A call whose skill is not loaded fails with "Load skill X first
+    (load_skill)" and an actionable-denials envelope. The earlier "show a skill's tools only after
+    it has loaded" design is gone: SEP-2567 forbids lists that change as a side effect of other
+    requests.
+  * The gateway re-checks the ledger (read from the durable `LedgerStore`, so cold sessions work
+    and the gateway can run in its own process), injects credentials, and writes the audit log.
+  * A pending approval from a client that declared the MCP tasks extension becomes a durable task
+    (SEP-2663/2848); other clients get a refusal and the session resumes when it is decided.
 * **Identity modes** are set per server or per tool, and the operator controls them:
   * `user`: on-behalf-of token exchange (RFC 8693) using the user's token.
   * `agent_for_user`: a delegation exchange that produces an `act` claim. This is preview in

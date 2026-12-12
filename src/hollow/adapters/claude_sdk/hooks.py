@@ -19,29 +19,26 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from hollow.adapters.claude_sdk.profile import CLAUDE_PROFILE
 from hollow.adapters.claude_sdk.session import SessionState
 from hollow.core import problems as P
 from hollow.core import toolgate
 from hollow.core.gates import GateEngine
+from hollow.core.loading import NO_BYPASS, load_skill
 from hollow.core.runtime import decision_summary, halted_data
 from hollow.core.toolgate import args_digest
 from hollow.core.types import (
     CapabilityLedger,
-    Decision,
-    SkillManifest,
-    Stage,
     ToolCall,
     Verdict,
 )
 
 log = logging.getLogger(__name__)
 
-SKILL_TOOL = "Skill"
+SKILL_TOOL = CLAUDE_PROFILE.skill_tool or "Skill"
 FILE_TOOLS = frozenset({"Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS"})
 _PATH_KEYS = ("file_path", "path", "notebook_path")
-_NO_BYPASS = (
-    " Do not try to read the skill's files or work around this; tell the user what was blocked."
-)
+_NO_BYPASS = NO_BYPASS
 
 
 def _is_allow(result: Mapping[str, Any]) -> bool:
@@ -62,6 +59,18 @@ def pre_decision(
     return {"hookSpecificOutput": out}
 
 
+def defer_decision(reason: str) -> dict[str, Any]:
+    """PreToolUse `defer`: end the turn with `tool_deferred` so the call is resumed (its hook runs
+    again) once the approval is decided. Precedence in the CLI: deny > defer > ask > allow."""
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "defer",
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
 class HookLogic:
     def __init__(
         self,
@@ -73,7 +82,9 @@ class HookLogic:
         confine_files: bool = True,
         extra_roots: Sequence[Path] = (),
         skills_subdir: str = ".claude/skills",
+        defer_pending: bool = False,
     ):
+        self.defer_pending = defer_pending
         self.state = state
         self.engine = engine
         self.precondition_gates = tuple(precondition_gates)
@@ -91,7 +102,9 @@ class HookLogic:
             if name == SKILL_TOOL:
                 return await self._on_skill(tool_input)
             result = self._on_tool(name, tool_input)
-            if _is_allow(result) and not name.startswith("mcp__"):
+            if not _is_allow(result) and await self._sync_ledger():
+                result = self._on_tool(name, tool_input)  # a skill was loaded through the gateway
+            if _is_allow(result) and not CLAUDE_PROFILE.naming.is_mcp(name):
                 # Harness built-ins: TOOL-stage gates. MCP tools are gated at the gateway
                 # (their call does not reach it twice), so they are not judged here.
                 return await self._tool_gates(name, tool_input)
@@ -103,6 +116,33 @@ class HookLogic:
                 "hollow hook error; blocked (fail closed).",
                 self._tool_problem(P.PROBLEM_INTERNAL, "hook error; blocked (fail closed)"),
             )
+
+    async def _sync_ledger(self) -> bool:
+        """Adopt skills the gateway's `load_skill` unlocked (they are in the durable ledger, not
+        in this warm session's memory). True when something new was unlocked. A skill that is not
+        visible here, or whose digest changed since it was loaded, is not adopted."""
+        st = self.state
+        if st.ledgers is None:
+            return False
+        try:
+            entries = await st.ledgers.load(st.session_id)
+        except Exception:
+            log.exception("could not read the session ledger")
+            return False
+        new = False
+        for e in entries:
+            m = st.visible.get(e.skill)
+            if e.skill in st.loaded or m is None:
+                continue
+            if e.digest and m.digest and e.digest != m.digest:
+                continue
+            st.ledger.unlock(m)
+            st.loaded.add(e.skill)
+            st.emit(
+                "skill_loaded", skill=e.skill, unlocked_tools=list(m.allowed_tools), via="gateway"
+            )
+            new = True
+        return new
 
     async def _tool_gates(self, name: str, tool_input: Mapping[str, Any]) -> dict[str, Any]:
         """TOOL-stage gates for a harness built-in (operator `tool_gates` union the loaded
@@ -116,7 +156,7 @@ class HookLogic:
         skill = toolgate.skill_for_tool(st.ledger, st.visible, name)
         d = await self.engine.evaluate_tool(ctx, skill, call)
         if d.allowed:
-            denied = await self.engine.consume(d, ctx) if d.consume else None
+            denied = await self.engine.consume(d, ctx, call) if d.consume else None
             if denied is None:
                 return pre_decision(True)
             d = denied
@@ -131,6 +171,12 @@ class HookLogic:
             if st.interrupt is not None:
                 asyncio.create_task(st.interrupt())
         text, prob = toolgate.refusal(name, d)
+        if d.verdict is Verdict.PENDING and self.defer_pending:
+            # Hold the call instead of denying it: the turn ends as `tool_deferred` and the call
+            # (hook included) runs again when the approval's resume turn starts.
+            st.deferred = name
+            st.deferred_text = text
+            return defer_decision(text)
         return pre_decision(False, text)
 
     def _tool_problem(self, slug: str, detail: str, **ext: Any) -> Any:
@@ -156,88 +202,24 @@ class HookLogic:
                 msg,
                 self._tool_problem(P.PROBLEM_SKILL_UNAVAILABLE, msg, skill=skill_name),
             )
-        if skill_name in st.loaded:
-            return pre_decision(True)
-        decision = await self.engine.evaluate(Stage.LOAD, st.plan.request, skill)
-        st.emit("gate", **decision_summary(decision))
-        if decision.allowed:
-            st.ledger.unlock(skill)
+        res = await load_skill(
+            self.engine,
+            st.plan.request,
+            skill,
+            st.ledger,
+            st.ledgers,
+            loaded=skill_name in st.loaded,
+        )
+        for type_, data in res.events:
+            st.emit(type_, **data)
+        if res.allowed:
             st.loaded.add(skill_name)
-            st.emit(
-                "skill_loaded",
-                skill=skill_name,
-                unlocked_tools=list(skill.allowed_tools),
-            )
             return pre_decision(True)
-        return await self._refuse_skill(skill, decision)
-
-    async def _refuse_skill(self, skill: SkillManifest, decision: Decision) -> dict[str, Any]:
-        st = self.state
-        reasons = P.model_reasons(decision.reasons, "a gate denied it")
-        if decision.halt:
-            st.halt_reasons = decision.reasons or [reasons]
-            st.emit("halted", **halted_data(st.halt_reasons, [decision], skill=skill.name))
+        if res.halt:
+            st.halt_reasons = res.halt_reasons
             if st.interrupt is not None:
                 asyncio.create_task(st.interrupt())
-            prob = decision.problem()
-            head = P.model_headline(prob) if prob else f"BLOCKED (cannot be approved): {reasons}."
-            return pre_decision(
-                False,
-                f"{head} The request is halted: skill '{skill.name}' failed a required gate."
-                " Tell the user it was blocked, why, and what they can do instead; do not"
-                " suggest asking anyone to approve it.",
-                prob,
-            )
-        if decision.verdict is Verdict.PENDING:
-            for o in decision.outcomes:
-                if o.result.verdict is Verdict.PENDING:
-                    st.emit(
-                        "approval_requested",
-                        approval_id=o.result.approval_id,
-                        skill=skill.name,
-                        gate=o.gate,
-                        reason=o.result.reason,
-                        **({"problem": o.problem.to_dict()} if o.problem else {}),
-                    )
-            ids = ", ".join(
-                sorted({o.result.approval_id for o in decision.outcomes if o.result.approval_id})
-            )
-            prob = decision.problem()
-            head = (
-                P.model_headline(prob)
-                if prob
-                else f"WAITING FOR APPROVAL (approval id {ids}): {reasons}."
-            )
-            return pre_decision(
-                False,
-                f"{head} Skill '{skill.name}' will load once it is approved. Tell the user "
-                "it is waiting for approval and who can approve it, then stop; the session "
-                "continues automatically when it is decided." + _NO_BYPASS,
-                prob,
-            )
-        prob = decision.problem()
-        head = P.model_headline(prob) if prob else f"BLOCKED (cannot be approved): {reasons}."
-        if prob is not None and prob.extensions.get("can_rerequest") is not None:
-            # A REJECTED approval (approvals v2): the user may ask again via the UI.
-            can = bool(prob.extensions.get("can_rerequest"))
-            advice = (
-                "You may suggest they use 'Request again' (optionally with a justification)."
-                if can
-                else "Re-requesting isn't available right now (cooldown or limit reached)."
-            )
-            return pre_decision(
-                False,
-                f"{head} Skill '{skill.name}' was rejected by an approver. Tell the user, "
-                f"and do not retry it yourself. {advice}" + _NO_BYPASS,
-                prob,
-            )
-        return pre_decision(
-            False,
-            f"{head} Skill '{skill.name}' was denied by a gate. Tell the user it was blocked "
-            "and what they can do instead; do not suggest asking anyone to approve it."
-            + _NO_BYPASS,
-            prob,
-        )
+        return pre_decision(False, res.text, res.problem)
 
     def _on_tool(self, name: str, tool_input: Mapping[str, Any]) -> dict[str, Any]:
         st = self.state

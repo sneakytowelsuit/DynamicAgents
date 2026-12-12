@@ -115,3 +115,11 @@ These are the decisions the user made on 2026-12-10. This file is the build spec
   as before. Undeclared arguments and the prompt stay hidden from approvers; the raw args
   still exist only in the owner-only event log. Declare only fields that are safe for
   approvers to read: they are shown verbatim, including to the requester's own view.
+
+## Call-scope approvals bind the full arguments (MCP call binding)
+
+A `call`-scope TOOL approval stores the full arguments of the call that opened it
+(`approvals.args`, never shown to approvers: they still see only `call_details` and the summary).
+`args_digest` is the sha256 of the RFC 8785 canonical JSON and only finds the approval; at use
+(`GateEngine.consume(decision, ctx, call)`) the stored arguments are compared with the call's as
+JSON values, and a mismatch denies without using the grant up. See `docs/mcp-compliance.md`.

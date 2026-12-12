@@ -54,7 +54,7 @@ from hollow.core.types import (
     SkillSource,
     server_trusted,
 )
-from hollow.gateway import CapabilityTokens, Gateway, resolve_secret
+from hollow.gateway import CapabilityTokens, Gateway, StoreSessionResolver, resolve_secret
 from hollow.gateway.sandbox import resolve_sandbox
 from hollow.host.errors import BadRequest, Busy, NotOwner, SessionNotFound
 from hollow.host.stores import Stores
@@ -113,7 +113,9 @@ class AgentHost:
                 config, stores=stores, broker=self.broker, connector=gateway_connector
             )
         factory = getattr(adapter, "factory", None) or (lambda plan: adapter)
-        self.runtime = HollowRuntime(config, sources, engine, router, factory)
+        self.runtime = HollowRuntime(
+            config, sources, engine, router, factory, ledgers=stores.ledgers
+        )
         # Operator tool gates (docs/wave4.md section 3) come from the config the host serves.
         engine.configure_tools(
             config.tool_gates, [m.to_spec() for m in config.mcp_servers], config.approver_fields
@@ -140,15 +142,43 @@ class AgentHost:
         gw_kw: dict[str, Any] = {}
         if gateway_connector is not None:
             gw_kw["connector"] = gateway_connector
+        profile = getattr(adapter, "profile", None)
+        if profile is None:
+            raise ValueError(
+                f"adapter {type(adapter).__name__} has no `profile` (hollow.core.profile."
+                "HarnessProfile): the gateway needs its tool naming"
+            )
+        self.profile = profile
+        # The gateway reads sessions from the stores (cold sessions work; it could run in its own
+        # process). A warm adapter only lends its live turn (user token, event stream).
+        resolver = StoreSessionResolver(
+            sessions=stores.sessions,
+            ledgers=stores.ledgers,
+            approvals=stores.approvals,
+            sources=self.runtime.sources,
+            events=stores.events,
+            ledger_factory=getattr(adapter, "ledger_factory", None) or _no_ledger_factory,
+            base_tools=config.base_tools if config.base_tools is not None else profile.base_tools,
+            workspace_for=self.runtime.workspace_for,
+            skills_subdir=config.skills_subdir,
+            hierarchy=self.hierarchy,
+            trusted_attributes=config.trusted_attributes,
+            base_uri=config.problems.base_uri,
+            live=adapter if hasattr(adapter, "live_turn") else None,
+        )
         self.gateway = Gateway(
             [m.to_spec() for m in config.mcp_servers],
             self.broker,
-            _AdapterSessions(adapter),  # the adapter's warm per-session state
+            resolver,
             self.tokens,
+            naming=profile.naming,
             audit=stores.audit,
             base_uri=config.problems.base_uri,
             on_wait_for_user=self._on_wait_for_user,
             engine=engine,
+            sources=self.runtime.sources,
+            ledgers=stores.ledgers,
+            task_store=stores.tasks,
             sandbox=resolve_sandbox(config.script_sandbox, network=config.script_sandbox_network),
             **gw_kw,
         )
@@ -221,7 +251,7 @@ class AgentHost:
         carries a user token reads (and resolves) it to add the retry hint, and the owner sees
         "session X needs you" in the bell. The gateway callback is sync, so the write is a task."""
         task = asyncio.get_running_loop().create_task(
-            self._note_wait(session_id, f"mcp__{server}__{tool}")
+            self._note_wait(session_id, self.profile.naming.full(server, tool))
         )
         self._bg.add(task)
         task.add_done_callback(self._bg.discard)
@@ -445,13 +475,14 @@ class AgentHost:
         ]
         extra["gateway"] = {
             "base_url": self.gateway_base_url,
-            "token": self.tokens.issue(record.id, req.request_id),
+            "token": self.tokens.issue(record.id, req.request_id, record.owner.subject),
             "servers": [m.name for m in self.config.mcp_servers],
         }
         warm = getattr(self.adapter, "has_session", None)
         if warm is None or not warm(record.id):
             stored = await self.stores.events.since(record.id, 0)
             names = [s.event.data.get("skill") for s in stored if s.event.type == "skill_loaded"]
+            names += [e.skill for e in await self.stores.ledgers.load(record.id)]
             extra["loaded_skills"] = list(dict.fromkeys(n for n in names if n))
         return RequestContext(
             record.id,
@@ -476,14 +507,10 @@ class AgentHost:
                 log.exception("lease heartbeat failed")
 
 
-class _AdapterSessions:
-    """SessionProvider over an adapter that may not offer `gateway_session` (then: always cold)."""
+def _no_ledger_factory(base_tools: Sequence[str]) -> Any:
+    from hollow.core.ledger import SessionLedger
 
-    def __init__(self, adapter: Any):
-        self._fn = getattr(adapter, "gateway_session", None)
-
-    def gateway_session(self, session_id: str) -> Any:
-        return self._fn(session_id) if self._fn is not None else None
+    return SessionLedger(base_tools)
 
 
 class UnconfiguredBroker:

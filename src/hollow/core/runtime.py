@@ -21,6 +21,7 @@ from hollow.core.types import (
     GateOutcome,
     HarnessAdapter,
     HollowEvent,
+    LedgerStore,
     Plan,
     RequestContext,
     Router,
@@ -50,6 +51,8 @@ class HollowRuntime:
         engine: GateEngine,
         router: Router | None,
         adapter_factory: AdapterFactory,
+        *,
+        ledgers: LedgerStore | None = None,
     ):
         self.config = config
         if isinstance(sources, Sequence):
@@ -58,6 +61,7 @@ class HollowRuntime:
         self.engine = engine
         self.router = router
         self.adapter_factory = adapter_factory
+        self.ledgers = ledgers  # durable ledger: rehydration revokes skills whose gates fail
 
     # -- steps 1-3 ---------------------------------------------------------------------
 
@@ -134,11 +138,13 @@ class HollowRuntime:
             m = visible.get(name)
             if m is None:
                 notes.append(f"Skill '{name}' was loaded earlier but is not available now.")
+                await self._revoke(ctx.session_id, name)
                 continue
             d = await self.engine.evaluate(Stage.LOAD, ctx, m)
             if d.allowed:
                 ok.append(name)
                 continue
+            await self._revoke(ctx.session_id, name)
             events.append(ev("gate", **decision_summary(d), rehydrated=True))
             for o in d.outcomes:
                 if o.result.verdict is Verdict.PENDING:
@@ -150,6 +156,14 @@ class HollowRuntime:
             )
         ctx.extra["rehydrated_skills"] = ok
         return replace(plan, context_notes=(*plan.context_notes, *notes)), events
+
+    async def _revoke(self, session_id: str, skill: str) -> None:
+        if self.ledgers is None:
+            return
+        try:
+            await self.ledgers.revoke(session_id, skill)
+        except Exception:
+            log.exception("could not revoke %s from the session ledger", skill)
 
     # -- steps 4-5 ---------------------------------------------------------------------
 

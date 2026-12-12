@@ -10,6 +10,7 @@ from mcp.shared.exceptions import MCPError
 
 from hollow.core.types import ApproverPolicy, IdentityMode
 from hollow.gateway import args_digest
+from hollow.gateway.denials import ENVELOPE_KEY
 from hollow.gateway.tokens import CapabilityTokens
 from hollow.store.memory import MemoryApprovalStore
 
@@ -88,12 +89,19 @@ async def test_ledger_denial(make_rig):
         res = await c.call_tool("whoami", {})
     assert res.is_error
     txt = text_of(res)
-    assert txt.startswith("BLOCKED (not permitted)") and "tool-not-permitted" in txt
+    assert txt.startswith("NOT LOADED: Load skill 'who' first (load_skill)")
+    assert "skill-not-loaded" in txt and "problem+json:" in txt
     assert not rig.downstream.seen
     (rec,) = await rig.audit.query(session_id="s1")
-    assert rec.outcome == "denied" and rec.problem["type"].endswith("tool-not-permitted")
+    assert rec.outcome == "denied" and rec.problem["type"].endswith("skill-not-loaded")
     ev = [d for t, d in rig.sessions.events if t == "gate"]
-    assert ev and ev[0]["problem"]["type"].endswith("tool-not-permitted")
+    assert ev and ev[0]["problem"]["type"].endswith("skill-not-loaded")
+    # SEP-2643 envelope: a remedy exists and the hint names load_skill and the skill
+    env = res.meta[ENVELOPE_KEY]
+    assert env["reason"] == "insufficient_authorization" and env["remediation"] == "available"
+    assert env["remediationHints"] == [
+        {"type": "hollow.load_skill", "tool": "load_skill", "arguments": {"skill": "who"}}
+    ]
 
 
 async def test_unreferenced_tool_denied(make_rig):
@@ -177,9 +185,9 @@ async def test_token_missing_or_garbage(make_rig):
 
 async def test_token_expired_and_wrong_secret(make_rig):
     rig = make_rig(visible=[ECHO], loaded=[ECHO])
-    old = CapabilityTokens(SECRET).issue("s1", "r1", ttl_s=-5)
+    old = CapabilityTokens(SECRET).issue("s1", "r1", "bob", ttl_s=-5)
     assert (await post_list(rig, old)).status_code == 401
-    other = CapabilityTokens("another-secret").issue("s1", "r1")
+    other = CapabilityTokens("another-secret").issue("s1", "r1", "bob")
     assert (await post_list(rig, other)).status_code == 401
     tampered = rig.token("s1").rsplit(".", 1)[0] + ".AAAA"
     assert (await post_list(rig, tampered)).status_code == 401
@@ -189,8 +197,8 @@ async def test_token_for_other_session_cannot_reach_this_one(make_rig):
     rig = make_rig(visible=[ECHO], loaded=[ECHO])  # warm session is s1
     async with rig.client(token=rig.token("s2")) as c:
         res = await c.call_tool("echo", {"text": "x"})
-    # s2 has no live turn: cold-call problem, and nothing reached the downstream
-    assert res.is_error and "session-not-active" in text_of(res)
+    # s2 is not a session of this owner: refused, and nothing reached the downstream
+    assert res.is_error and "session-unknown" in text_of(res)
     assert not rig.downstream.seen
     (rec,) = await rig.audit.query(session_id="s2")
     assert rec.outcome == "denied" and rec.requester == "unknown"
@@ -200,10 +208,10 @@ async def test_cold_session_list_and_call(make_rig):
     rig = make_rig(visible=[ECHO], loaded=[ECHO])
     rig.sessions.handle = None
     async with rig.client() as c:
-        with pytest.raises(MCPError, match="no running turn"):
+        with pytest.raises(MCPError, match="no such session"):
             await c.list_tools()
         res = await c.call_tool("echo", {"text": "x"})
-    assert res.is_error and text_of(res).startswith("FAILED") and "no running turn" in text_of(res)
+    assert res.is_error and "session-unknown" in text_of(res)
 
 
 async def test_unknown_server_path(make_rig):

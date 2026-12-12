@@ -101,7 +101,7 @@ def ctx(session="s1"):
 def tc(tool="close_stale", args=None, server="tix"):
     args = args if args is not None else {"days": 30}
     name = f"mcp__{server}__{tool}" if server else tool
-    return ToolCall(name, args, args_digest(args), server)
+    return ToolCall(name, args, args_digest(args), server, tool if server else None)
 
 
 SK = SkillManifest("admin", "d", "t", digest="d1")
@@ -321,3 +321,23 @@ async def test_approval_holds_no_raw_args():
 
 def test_problem_reserved_members():
     assert {"tool", "scope"} <= P.RESERVED
+
+
+async def test_call_grant_stores_full_args_and_consume_compares_them():
+    eng, store, *_ = make()
+    call = tc(args={"days": 30, "dry_run": False})
+    aid, _ = await pending(eng, call)
+    assert (await store.get(aid)).args == {"days": 30, "dry_run": False}
+    await grant(store, aid)
+    d = await eng.evaluate_tool(ctx(), SK, call)
+    assert d.allowed
+    # same digest INDEX, different arguments (a forged/colliding call): refused, grant unused
+    other = ToolCall(call.name, {"days": 31}, call.args_digest, call.server, call.tool)
+    denied = await eng.consume(d, ctx(), other)
+    assert denied is not None and denied.verdict is Verdict.DENY
+    assert (await store.get(aid)).consumed_at is None
+    # the same value spelled differently is the same call
+    same = ToolCall(
+        call.name, {"dry_run": False, "days": 30.0}, call.args_digest, "tix", "close_stale"
+    )
+    assert await eng.consume(d, ctx(), same) is None

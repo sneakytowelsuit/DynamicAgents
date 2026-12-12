@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from hollow.adapters.claude_sdk.adapter import default_ledger as SessionLedger
 from hollow.adapters.claude_sdk.adapter import tool_names
 from hollow.adapters.claude_sdk.hooks import HookLogic
 from hollow.adapters.claude_sdk.session import SessionState
-from hollow.core.ledger import SessionLedger
 from hollow.core.types import (
     Decision,
     GateOutcome,

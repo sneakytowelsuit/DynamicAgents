@@ -13,6 +13,7 @@ import httpx
 import pytest
 import uvicorn
 
+from hollow.adapters.claude_sdk.profile import CLAUDE_PROFILE
 from hollow.core.config import ApprovalsConfig, HollowConfig
 from hollow.core.gates import GateEngine, GateRegistry
 from hollow.core.types import ApproverPolicy, HollowEvent, Plan, Stage, Verdict
@@ -44,6 +45,7 @@ class FakeAdapter:
     GateEngine (LOAD stage); 'slow' blocks until `release` is set."""
 
     name = "fake"
+    profile = CLAUDE_PROFILE
 
     def __init__(self, engine: GateEngine):
         self.engine = engine

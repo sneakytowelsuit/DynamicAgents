@@ -5,46 +5,21 @@ Pattern grammar (spec `allowed-tools` examples):
   `Bash(git:*)`     tool whose primary argument starts with `git` (word boundary)
   `Bash(ls)`        exact argument; `Read(/docs/*)` fnmatch glob on the argument
   `mcp__srv__*`     glob on the tool name
-Tool names differ per harness, so the argument-extractor table is pluggable.
+Tool names differ per harness, so the argument-extractor table comes from the harness profile
+(hollow.core.profile); without an extractor an `Tool(arg)` pattern never matches.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from fnmatch import fnmatchcase
 from typing import Any
 
+from hollow.core.profile import ArgExtractor
 from hollow.core.types import SkillManifest
 
-ArgExtractor = Callable[[Mapping[str, Any]], str | None]
-
-
-def _first_of(*keys: str) -> ArgExtractor:
-    def extract(tool_input: Mapping[str, Any]) -> str | None:
-        for k in keys:
-            v = tool_input.get(k)
-            if isinstance(v, str):
-                return v
-        return None
-
-    return extract
-
-
-#: Defaults use Claude Code tool names; pass `extractors=` to add/override for other harnesses.
-DEFAULT_EXTRACTORS: Mapping[str, ArgExtractor] = {
-    "Bash": _first_of("command"),
-    "Read": _first_of("file_path", "path"),
-    "Write": _first_of("file_path", "path"),
-    "Edit": _first_of("file_path", "path"),
-    "MultiEdit": _first_of("file_path", "path"),
-    "NotebookEdit": _first_of("notebook_path", "file_path"),
-    "Glob": _first_of("pattern", "path"),
-    "Grep": _first_of("pattern", "path"),
-    "LS": _first_of("path"),
-    "WebFetch": _first_of("url"),
-}
-
+#: Per-harness extractors come from the adapter's `HarnessProfile.extractors`; core has none.
 # Shell constructs that start a new command. Substitution openers are included so the inner
 # command is checked too. Deliberately quote-unaware: a quoted ';' just makes us stricter.
 _SEPARATORS = re.compile(r"&&|\|\||(?<![>&])&(?![>&])|[;|\n`()]")
@@ -99,7 +74,7 @@ class SessionLedger:
     ):
         self._base = frozenset(base_tools)
         self._unlocked: dict[str, tuple[str, ...]] = {}
-        self._extractors: dict[str, ArgExtractor] = {**DEFAULT_EXTRACTORS, **(extractors or {})}
+        self._extractors: dict[str, ArgExtractor] = dict(extractors or {})
 
     def base_tools(self) -> frozenset[str]:
         return self._base

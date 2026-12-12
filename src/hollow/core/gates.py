@@ -17,6 +17,7 @@ from typing import Any
 
 from hollow.core.approvals import rerequest_status
 from hollow.core.config import ApprovalsConfig, SkillGateRule
+from hollow.core.jcs import same_json
 from hollow.core.problems import (
     DEFAULT_BASE_URI,
     PROBLEM_APPROVAL_SCHEDULED,
@@ -255,8 +256,7 @@ class GateEngine:
         names: list[str] = []
         spec = self.servers.get(call.server) if call.server else None
         if spec is not None:
-            prefix = f"mcp__{spec.name}__"
-            bare = call.name[len(prefix) :] if call.name.startswith(prefix) else call.name
+            bare = call.tool if call.tool is not None else call.name
             for pat, fields in spec.approver_fields.items():
                 if fnmatchcase(bare, pat):
                     names.extend(fields)
@@ -275,8 +275,7 @@ class GateEngine:
         names: list[str] = []
         spec = self.servers.get(call.server) if call.server else None
         if spec is not None:
-            prefix = f"mcp__{spec.name}__"
-            bare = call.name[len(prefix) :] if call.name.startswith(prefix) else call.name
+            bare = call.tool if call.tool is not None else call.name
             for pat, gates in spec.tool_gates.items():
                 if fnmatchcase(bare, pat):
                     names.extend(gates)
@@ -321,11 +320,18 @@ class GateEngine:
                 ids.append(o.result.approval_id)
         return replace(d, consume=tuple(sorted(set(ids))))
 
-    async def consume(self, decision: Decision, ctx: RequestContext) -> Decision | None:
+    async def consume(
+        self, decision: Decision, ctx: RequestContext, call: ToolCall | None = None
+    ) -> Decision | None:
         """Use up the `call`-scope grants an ALLOW decision relies on. Call it at the
         enforcement point, immediately before the downstream call and after anything that can
         fail without side effects (credential lookup), so a failed lookup does not burn the
         approval. None = consumed (go ahead); otherwise a DENY Decision to return instead.
+
+        With `call` (always pass it), each grant that stored its full arguments is checked
+        against `call.args` as JSON values (RFC 8785) BEFORE it is used up: the digest only
+        found the approval, the arguments decide (SEP-2848 call binding). A mismatch denies and
+        leaves the grant unused.
 
         `ApprovalStore.consume` is atomic: of two concurrent calls on one grant exactly one
         wins, the other is denied (fail closed). Once consumed the grant counts as absent, so
@@ -337,6 +343,23 @@ class GateEngine:
         store = self.approvals or ctx.approvals
         if store is None:
             return self._consume_denied(decision, ctx, "no approval store configured")
+        if call is not None:
+            for aid in decision.consume:
+                try:
+                    grant = await store.get(aid)
+                except Exception as e:  # store down: fail closed
+                    log.exception("approval lookup failed")
+                    return self._consume_denied(
+                        decision, ctx, f"approval store error ({type(e).__name__})"
+                    )
+                if (
+                    grant is not None
+                    and grant.args is not None
+                    and not same_json(grant.args, call.args)
+                ):
+                    return self._consume_denied(
+                        decision, ctx, "the arguments differ from the ones that were approved"
+                    )
         for aid in decision.consume:
             try:
                 await store.consume(aid, at=time.time())
@@ -568,6 +591,7 @@ class GateEngine:
         created = await store.request(
             **key,
             call_details=call_details,
+            args=dict(gctx.tool.args) if gctx.tool is not None and spec.scope == "call" else None,
             reason=reason,
             requested_by=req.principal.subject,
             approvers=spec.approvers or self.default_approvers,

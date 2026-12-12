@@ -22,6 +22,7 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
     HookMatcher,
+    PermissionResultDeny,
     ResultMessage,
     SystemMessage,
     TextBlock,
@@ -31,26 +32,29 @@ from claude_agent_sdk import (
 )
 
 from hollow.adapters.claude_sdk.hooks import HookLogic
+from hollow.adapters.claude_sdk.profile import CLAUDE_PROFILE
 from hollow.adapters.claude_sdk.session import SessionState
 from hollow.adapters.claude_sdk.transcripts import ClaudeTranscriptBridge
 from hollow.core.gates import GateEngine
 from hollow.core.ledger import SessionLedger
+from hollow.core.loading import entry_for
 from hollow.core.runtime import halted_data
 from hollow.core.skills import mcp_servers_of
 from hollow.core.types import (
     CapabilityLedger,
     HollowEvent,
+    LedgerStore,
     Plan,
     SessionStore,
     TranscriptStore,
 )
 from hollow.gateway import SKILLS as SKILLS_SERVER
-from hollow.gateway import SessionHandle, peek_expiry
+from hollow.gateway import LiveTurn, peek_expiry
 
 log = logging.getLogger(__name__)
 
 DEFAULT_BASE_PROMPT = Path(__file__).resolve().parent.parent / "prompts" / "base.md"
-DEFAULT_BASE_TOOLS = ("Skill", "Read", "Glob", "Grep")
+DEFAULT_BASE_TOOLS = CLAUDE_PROFILE.base_tools
 _TOOL_NAME = re.compile(r"^([A-Za-z0-9_*.\-]+)")
 _END = object()
 HARNESS_KEY = "claude_sdk_session"  # SessionRecord.harness key: hollow session -> SDK session id
@@ -65,27 +69,42 @@ def tool_names(patterns: Sequence[str]) -> list[str]:
         if (
             m
             and "*" not in m.group(1)
-            and not m.group(1).startswith("mcp__")
+            and not CLAUDE_PROFILE.naming.is_mcp(m.group(1))
             and m.group(1) not in out
         ):
             out.append(m.group(1))
     return out
 
 
+async def _deny_fallthrough(tool_name: str, tool_input: dict[str, Any], context: Any) -> Any:
+    return PermissionResultDeny(
+        message=(
+            f"hollow: '{tool_name}' was not approved by a gate (the call fell through to the "
+            "permission flow, which always denies). Tell the user it is not available yet."
+        )
+    )
+
+
+def default_ledger(base_tools: Sequence[str]) -> SessionLedger:
+    return SessionLedger(base_tools, extractors=CLAUDE_PROFILE.extractors)
+
+
 class ClaudeSDKAdapter:
     name = "claude_sdk"
+    #: naming/tool conventions core and the gateway use for this harness
+    profile = CLAUDE_PROFILE
 
     def __init__(
         self,
         engine: GateEngine,
         *,
-        base_tools: Sequence[str] = DEFAULT_BASE_TOOLS,
+        base_tools: Sequence[str] | None = None,
         base_prompt: str | Path | None = None,
         model: str | None = None,
         cli_path: str | Path | None = None,
         precondition_gates: Sequence[str] = (),
         skills_subdir: str = ".claude/skills",
-        ledger_factory: Callable[[Sequence[str]], CapabilityLedger] = SessionLedger,
+        ledger_factory: Callable[[Sequence[str]], CapabilityLedger] = default_ledger,
         confine_files: bool = True,
         extra_read_roots: Sequence[Path] = (),
         permission_mode: str = "default",
@@ -94,10 +113,15 @@ class ClaudeSDKAdapter:
         resume_ids: Mapping[str, str] | None = None,
         transcripts: TranscriptStore | None = None,
         sessions: SessionStore | None = None,
+        ledgers: LedgerStore | None = None,
         idle_ttl_s: float = 1800.0,
+        defer_pending: bool = True,
     ):
         self.engine = engine
-        self.base_tools = tuple(dict.fromkeys(("Skill", *base_tools)))
+        skill_tool = CLAUDE_PROFILE.skill_tool or "Skill"
+        self.base_tools = tuple(
+            dict.fromkeys((skill_tool, *(DEFAULT_BASE_TOOLS if base_tools is None else base_tools)))
+        )
         if base_prompt is None:
             base_prompt = DEFAULT_BASE_PROMPT
         self.base_prompt = (
@@ -119,7 +143,9 @@ class ClaudeSDKAdapter:
         self._resume: dict[str, str] = dict(resume_ids or {})
         self.transcripts = transcripts
         self.sessions = sessions
+        self.ledgers = ledgers
         self.idle_ttl_s = idle_ttl_s
+        self.defer_pending = defer_pending
         self._persisted: dict[str, str] = {}  # hollow session -> sdk id already stored
 
     @classmethod
@@ -139,6 +165,7 @@ class ClaudeSDKAdapter:
             permission_mode=h.get("permission_mode", "default"),
             max_turns=h.get("max_turns"),
             sdk_options=h.get("sdk_options"),
+            defer_pending=h.get("defer_pending", True),
         )
         kw.update(overrides)
         return cls(engine, **kw)
@@ -147,6 +174,7 @@ class ClaudeSDKAdapter:
         """Back the SDK's transcripts and the hollow->SDK session id mapping with the stores."""
         self.transcripts = stores.transcripts
         self.sessions = stores.sessions
+        self.ledgers = stores.ledgers
 
     def has_session(self, session_id: str) -> bool:
         """Warm: this process holds state for the session (False means a cold rebuild)."""
@@ -211,6 +239,7 @@ class ClaudeSDKAdapter:
                 workspace=workspace,
                 skills_dir=workspace / self.skills_subdir,
                 ledger=self.ledger_factory(self.base_tools),
+                ledgers=self.ledgers,
                 sdk_session_id=self._resume.get(sid)
                 or (plan.request.extra.get("harness") or {}).get(HARNESS_KEY),
             )
@@ -219,21 +248,14 @@ class ClaudeSDKAdapter:
 
     # -- MCP gateway ----------------------------------------------------------------------
 
-    def gateway_session(self, session_id: str) -> SessionHandle | None:
-        """SessionProvider for the gateway: the live turn of a warm session, else None (cold,
-        or between turns: the harness only calls MCP tools while a turn runs)."""
+    def live_turn(self, session_id: str) -> LiveTurn | None:
+        """LiveTurns for the gateway: the running turn of a warm session, else None (cold, or
+        between turns). The gateway does not need it (it serves cold sessions from the stores);
+        it only borrows the turn's request context (user token) and event stream."""
         st = self._sessions.get(session_id)
         if st is None or st.plan is None or not st.lock.locked():
             return None
-        return SessionHandle(
-            session_id,
-            st.plan.request,
-            st.ledger,
-            st.workspace,
-            st.skills_dir,
-            dict(st.visible),
-            st.emit,
-        )
+        return LiveTurn(st.plan.request, st.emit, st.workspace)
 
     @staticmethod
     def mcp_server_names(plan: Plan) -> list[str]:
@@ -284,6 +306,10 @@ class ClaudeSDKAdapter:
                 "UserPromptSubmit": [HookMatcher(matcher=None, hooks=[hooks.user_prompt_submit])],
             },
             env={"CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK": "1"},
+            # Anything the PreToolUse hook did not decide falls through to the permission flow;
+            # a `defer` the CLI ignores (it falls through, e.g. with several tool calls in one
+            # turn on some versions) must end as a DENY, never an allow.
+            can_use_tool=_deny_fallthrough,
         )
         mcp = self.mcp_config(plan)
         if mcp:
@@ -314,6 +340,7 @@ class ClaudeSDKAdapter:
             confine_files=self.confine_files,
             extra_roots=self.extra_read_roots,
             skills_subdir=self.skills_subdir,
+            defer_pending=self.defer_pending,
         )
 
     async def _ensure_client(self, st: SessionState, plan: Plan) -> ClaudeSDKClient:
@@ -360,7 +387,7 @@ class ClaudeSDKAdapter:
         async with st.lock:
             st.update_plan(plan)
             st.last_used = time.monotonic()
-            self._restore_loaded(st, req)
+            await self._restore_loaded(st, req)
             while not st.queue.empty():  # stale events from a cancelled turn
                 st.queue.get_nowait()
             reader: asyncio.Task[None] | None = None
@@ -371,8 +398,9 @@ class ClaudeSDKAdapter:
                 async for event in self._drain(st, ev):
                     yield event
                 await self._persist_mapping(st)
-                if st.halt_reasons is not None:
-                    await self._disconnect(st)  # interrupted client: reconnect (resume) next turn
+                if st.halt_reasons is not None or st.deferred is not None:
+                    # interrupted / deferred client: reconnect (resume) next turn
+                    await self._disconnect(st)
             except Exception as e:
                 log.exception("claude_sdk run failed")
                 yield ev("error", message=f"{type(e).__name__}: {e}")
@@ -384,13 +412,19 @@ class ClaudeSDKAdapter:
                     await self._disconnect(st)  # abandoned mid-turn: drop the client
 
     @staticmethod
-    def _restore_loaded(st: SessionState, req: Any) -> None:
-        """Cold start: re-unlock skills whose LOAD gates the runtime re-passed."""
+    async def _restore_loaded(st: SessionState, req: Any) -> None:
+        """Cold start: re-unlock skills whose LOAD gates the runtime re-passed (and write the
+        unlock through to the durable ledger, which the gateway reads)."""
         for name in req.extra.get("rehydrated_skills") or ():
             m = st.visible.get(name)
             if m is not None and name not in st.loaded:
                 st.ledger.unlock(m)
                 st.loaded.add(name)
+                if st.ledgers is not None:
+                    try:
+                        await st.ledgers.record(st.session_id, req.principal.subject, entry_for(m))
+                    except Exception:
+                        log.exception("could not record the rehydrated skill %s", name)
 
     async def _persist_mapping(self, st: SessionState) -> None:
         sid, sdk_id = st.session_id, st.sdk_session_id
@@ -456,6 +490,18 @@ class ClaudeSDKAdapter:
         elif isinstance(msg, ResultMessage):
             st.sdk_session_id = msg.session_id or st.sdk_session_id
             halted = st.halt_reasons is not None
+            deferred = msg.deferred_tool_use
+            if deferred is not None:
+                out.append(
+                    ev(
+                        "text",
+                        text=(
+                            f"'{deferred.name}' is waiting for approval. The session continues "
+                            "by itself when it is decided."
+                        ),
+                        system=True,
+                    )
+                )
             if msg.is_error and not halted and msg.subtype != "error_max_turns":
                 out.append(ev("error", message=f"{msg.subtype}: {msg.result or ''}".strip()))
             out.append(
@@ -469,6 +515,11 @@ class ClaudeSDKAdapter:
                     num_turns=msg.num_turns,
                     duration_ms=msg.duration_ms,
                     sdk_session_id=msg.session_id,
+                    **(
+                        {"deferred": True, "deferred_tool": deferred.name}
+                        if deferred is not None
+                        else {}
+                    ),
                 )
             )
         elif isinstance(msg, SystemMessage):

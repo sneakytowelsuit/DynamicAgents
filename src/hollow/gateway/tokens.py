@@ -1,11 +1,14 @@
 """Capability tokens: bind a harness's MCP connection to one hollow session.
 
-`v1.<b64url(json{sid,rid,exp})>.<b64url(HMAC-SHA256(secret, "v1." + payload))>`
+`v1.<b64url(json{sid,sub,rid,exp})>.<b64url(HMAC-SHA256(secret, "v1." + payload))>`
 
 Issued by the host (the runtime secret), carried by the harness as `Authorization: Bearer`,
 checked by the gateway. Possession proves "this harness process was started by the runtime for
-session `sid`". It does not carry authority itself: the gateway still needs a live turn of that
-session (ledger, user token, approvals) to do anything. `rid` records the turn that minted it.
+session `sid`, on behalf of principal `sub`". It does not carry authority itself: the gateway
+loads the session (ledger, approvals, skills) from the stores and refuses when the session's
+owner is not `sub` (docs/mcp-compliance.md). `rid` records the turn that minted it. The token
+is the per-request authorization the sessionless wire (SEP-2567) carries instead of an
+`Mcp-Session-Id`: the gateway keeps no connection state.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ class TokenError(Exception):
 class Capability:
     session_id: str
     request_id: str
+    subject: str  # the session owner the token was issued for (Principal.subject)
     expires_at: float
 
 
@@ -66,9 +70,12 @@ class CapabilityTokens:
     def _mac(self, payload: str) -> str:
         return _b64(hmac.new(self._key, f"v1.{payload}".encode(), hashlib.sha256).digest())
 
-    def issue(self, session_id: str, request_id: str, *, ttl_s: float | None = None) -> str:
+    def issue(
+        self, session_id: str, request_id: str, subject: str, *, ttl_s: float | None = None
+    ) -> str:
         exp = self._clock() + (self.ttl_s if ttl_s is None else ttl_s)
-        payload = _b64(json.dumps({"sid": session_id, "rid": request_id, "exp": exp}).encode())
+        claims = {"sid": session_id, "sub": subject, "rid": request_id, "exp": exp}
+        payload = _b64(json.dumps(claims).encode())
         return f"v1.{payload}.{self._mac(payload)}"
 
     def verify(self, token: str) -> Capability:
@@ -79,7 +86,7 @@ class CapabilityTokens:
             raise TokenError("bad capability token signature")
         try:
             d = json.loads(_unb64(parts[1]))
-            cap = Capability(str(d["sid"]), str(d["rid"]), float(d["exp"]))
+            cap = Capability(str(d["sid"]), str(d["rid"]), str(d["sub"]), float(d["exp"]))
         except (ValueError, KeyError, TypeError):
             raise TokenError("malformed capability token") from None
         if self._clock() >= cap.expires_at:
