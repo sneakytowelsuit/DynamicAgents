@@ -1,5 +1,7 @@
 # Policy gates: Dogwood policies over the event history
 
+Layer: reference implementation (the demo policies are demonstration). The spec is in [`spec/`](../spec/).
+
 hollow has a gate type that evaluates a [Dogwood](https://github.com/dogwood-policy/dogwood) policy.
 Dogwood is an open, strict superset of Cedar (`permit` / `forbid`, forbid wins, empty policy
 denies) whose rules can look at what happened before: `when temporal { ... }` and

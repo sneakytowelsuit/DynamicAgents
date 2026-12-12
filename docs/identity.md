@@ -1,5 +1,7 @@
 # Identity: who does the downstream server see?
 
+Layer: demonstration. The spec is in [`spec/`](../spec/).
+
 When the agent calls a tool on a downstream MCP server (e.g. `tickets`), the **gateway** asks a
 **credential broker** (`hollow.identity.KeycloakCredentialBroker`) for a token. Which token
 depends on the server's `identity` mode (set by the operator in `hollow.yaml`, optionally per tool).

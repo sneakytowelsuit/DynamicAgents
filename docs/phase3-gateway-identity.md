@@ -1,5 +1,7 @@
 # Phase 3: MCP gateway, identity modes, audit
 
+Layer: reference implementation (identity modes and the tickets demo are demonstration). The spec is in [`spec/`](../spec/).
+
 These are the decisions agreed with the user on 2026-12-09, recorded in DESIGN.md under
 "Phase 3 decisions". This file is the build spec. The contract types (`IdentityMode`,
 `McpServerSpec`, `Credential`, `CredentialUnavailable`, `CredentialBroker`, `AuditRecord`,
@@ -91,7 +93,9 @@ harmless tool (`whoami`) and a dangerous one (`close_stale_tickets`).
   (`stage: "tool"`) and an `approval_requested` event with `tool`, `scope` and `tool_args`. On
   grant the resume continuation says "Approval to run tool X was granted by N. Retry that exact
   tool call ... with exactly the same arguments" (`call` scope) or "Retry that tool call" (`tool`).
-* **Privacy.** The approval row stores `tool` and `args_digest` only. `tool_args` appear solely
+* **Privacy.** The approval row stores `tool` and `args_digest`, plus, for `call` scope, the full
+  arguments for call binding (`approvals.args`, migration 0010; never shown to approvers, never
+  logged) and the operator-declared `call_details`. `tool_args` appear solely
   in the owner-only event log (like `user_prompt`) and are handed to the summarizer, which
   describes the call under the same no-quote/no-PII rules (output is also rejected if it quotes
   the args). Approver and requester views show `tool` and `scope` (`call` = "this exact call,

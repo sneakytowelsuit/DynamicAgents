@@ -1,5 +1,7 @@
 # Dev stack (Keycloak + API + web)
 
+Layer: demonstration. The spec is in [`spec/`](../spec/).
+
 No containers: everything is a Nix-provided process supervised by process-compose.
 All mutable state lives under `./.state/` (gitignored): `.state/keycloak`, `.state/logs`.
 

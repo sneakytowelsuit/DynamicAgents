@@ -1,5 +1,7 @@
 # hollow
 
+Layer: reference implementation. The spec is in [`spec/`](spec/).
+
 A **hollow agent**: a single entry point with only global sensibilities (base prompt, safety,
 house style). For each request it composes a point-in-time agent from
 [Agent Skills](https://agentskills.io/specification) via progressive disclosure. Skills can
@@ -176,8 +178,9 @@ Event `data` payloads come from the runtime and the adapter. Each turn starts wi
     (SEP-2663/2848); other clients get a refusal and the session resumes when it is decided.
 * **Identity modes** are set per server or per tool, and the operator controls them:
   * `user`: on-behalf-of token exchange (RFC 8693) using the user's token.
-  * `agent_for_user`: a delegation exchange that produces an `act` claim. This is preview in
-    Keycloak 26.8; if it doesn't work, fall back to a signed actor attestation.
+  * `agent_for_user`: a delegation that carries an `act` claim (RFC 8693). Keycloak 26.8's native
+    delegation is a preview feature and was not adopted, so hollow uses the signed actor
+    attestation (docs/identity.md, "Delegation finding").
   * `agent`: client credentials for `hollow-agent`.
   * `user_connected`: third-party accounts linked through PKCE. Deferred.
 * **Late resume.** Each gate chooses how work resumes after an approval. The default is to wait

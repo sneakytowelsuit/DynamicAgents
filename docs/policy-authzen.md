@@ -1,5 +1,7 @@
 # Policy gates: asking an AuthZEN PDP
 
+Layer: reference implementation (the demo PDP is demonstration). The spec is in [`spec/`](../spec/).
+
 hollow has a built-in gate type that asks an [OpenID AuthZEN](https://openid.net/specs/authorization-api-1_0.html)
 policy decision point (PDP). Operators declare the gates in `hollow.yaml`; they work everywhere a
 Python gate name does (`hollow-requires`, `hollow-tool-requires`, `tool_gates`, `skill_gates`,

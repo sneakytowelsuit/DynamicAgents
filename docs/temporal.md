@@ -1,5 +1,7 @@
 # Temporal orchestration (optional)
 
+Layer: demonstration. The spec is in [`spec/`](../spec/).
+
 Selectable by config; the Postgres outbox + sweeper remain the default. This is the learning
 implementation promised in DESIGN.md (Phase 3a, "Temporal").
 

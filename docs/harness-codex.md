@@ -1,5 +1,7 @@
 # Codex harness (OpenAI Codex, `codex app-server`)
 
+Layer: reference implementation. The spec is in [`spec/`](../spec/).
+
 The second harness adapter. It exists to show that hollow's gating does not depend on Claude
 Code: the same `hollow.yaml`, the same skills, gates, approvals and ledger work when the model
 runs in OpenAI Codex, because enforcement sits in hollow's MCP gateway, which any MCP client can

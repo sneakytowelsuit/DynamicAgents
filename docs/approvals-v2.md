@@ -1,5 +1,7 @@
 # Approvals v2: re-request, scheduling, standing approvals, private summaries
 
+Layer: demonstration (the call-binding section at the end is reference implementation). The spec is in [`spec/`](../spec/).
+
 These are the decisions the user made on 2026-12-10. This file is the build spec for the
 "approvals v2" wave.
 
