@@ -40,3 +40,19 @@ async def test_jwks_app_serves_and_verifies():
         assert verify_attestation(tok, r.json(), audience="a")["jti"] == jti
         assert (await c.get("/nope")).status_code == 404
         json.dumps(r.json())
+
+
+def test_generated_key_file_is_owner_only_and_tightened(tmp_path):
+    import stat
+
+    from hollow.identity.attestation import ActorSigner
+    from hollow.identity.config import AttestationConfig
+
+    f = tmp_path / "identity" / "actor-key.pem"
+    cfg = AttestationConfig(key_file=str(f))
+    ActorSigner.from_config(cfg, env={})
+    assert stat.S_IMODE(f.stat().st_mode) == 0o600
+    assert stat.S_IMODE(f.parent.stat().st_mode) == 0o700
+    f.chmod(0o644)  # a loose existing key file is tightened on load
+    ActorSigner.from_config(cfg, env={})
+    assert stat.S_IMODE(f.stat().st_mode) == 0o600

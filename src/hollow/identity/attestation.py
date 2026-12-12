@@ -16,7 +16,10 @@ first use for dev; mode 0600). The JWKS is public-key-only.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
+import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable, MutableMapping
@@ -29,6 +32,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from hollow.identity.config import AttestationConfig
 
+log = logging.getLogger(__name__)
 JWKS_PATH = "/.well-known/hollow-jwks.json"
 
 
@@ -46,8 +50,6 @@ class ActorSigner:
     # -- construction -------------------------------------------------------------
     @classmethod
     def from_config(cls, cfg: AttestationConfig, *, env: MutableMapping[str, str] | None = None):
-        import os
-
         env = os.environ if env is None else env
         pem = env.get(cfg.key_env)
         if pem:
@@ -55,18 +57,26 @@ class ActorSigner:
         else:
             path = Path(cfg.key_file)
             if path.exists():
+                if path.stat().st_mode & 0o077:  # key files are owner-only, whatever they were
+                    log.warning(
+                        "actor key file %s was group/other accessible; tightening to 0600", path
+                    )
+                    path.chmod(0o600)
                 key = serialization.load_pem_private_key(path.read_bytes(), password=None)
             else:  # dev convenience: generate once, keep across restarts
                 key = ec.generate_private_key(ec.SECP256R1())
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(
-                    key.private_bytes(
-                        serialization.Encoding.PEM,
-                        serialization.PrivateFormat.PKCS8,
-                        serialization.NoEncryption(),
-                    )
+                with contextlib.suppress(OSError):
+                    path.parent.chmod(0o700)
+                pem = key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
                 )
-                path.chmod(0o600)
+                # Created 0600 from the start (no window where it is readable by others).
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(pem)
         if not isinstance(key, ec.EllipticCurvePrivateKey):
             raise ValueError("actor key must be an EC (P-256) private key")
         return cls(key, cfg)
