@@ -4,6 +4,7 @@ is operator config, not skill content (no fingerprint change)."""
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from hollow.core.config import HollowConfig, SkillGateRule
 from hollow.core.gates import GateEngine, GateRegistry, overlay_for, stricter
@@ -117,7 +118,7 @@ def test_config_shape_and_forbid_extra():
         and ov.on_deny is OnDeny.DENY
         and ov.tool_requires == {"mcp__x__y": ("b",)}
     )
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         HollowConfig.model_validate({"skill_gates": {"x": {"bogus": 1}}})
 
 
